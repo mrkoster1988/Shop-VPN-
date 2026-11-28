@@ -250,6 +250,8 @@ def test_fleet_migration_allows_only_reviewed_empty_tables_and_exact_disabled_po
         'wg_fleet_moves','wg_fleet_nodes','wg_fleet_operations','wg_fleet_placements',
         'wg_fleet_policy','wg_fleet_probe_tokens','wg_fleet_probes','wg_fleet_requests',
         'wg_fleet_revocations','sqlite_sequence',
+        'wg_fleet_endpoint_alternates','wg_fleet_endpoint_probes',
+        'wg_fleet_endpoint_probe_tokens','wg_fleet_endpoint_health',
     }
     with sqlite3.connect(database) as conn:
         assert conn.execute('SELECT * FROM wg_fleet_policy').fetchall()==[(1,0,1,1,0)]

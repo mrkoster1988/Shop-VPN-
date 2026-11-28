@@ -344,6 +344,8 @@ def test_primary_and_device_wireguard_urls_do_not_resurrect_after_restore(source
     execute("INSERT INTO flow_wireguard_device_links VALUES (?,?,?,1,5)",(did,'device-fixture',c.encrypt('old-device')))
     execute("INSERT INTO flow_wireguard_versions VALUES (?,?,?)",(sid,'primary-revision',7))
     execute("INSERT INTO flow_wireguard_device_versions VALUES (?,?,?)",(did,'device-revision',9))
+    execute("INSERT INTO flow_wireguard_v2_versions VALUES (?,?,?)",(sid,'primary-v2-revision',11))
+    execute("INSERT INTO flow_wireguard_device_v2_versions VALUES (?,?,?)",(did,'device-v2-revision',13))
     create(source)
     recovered=tmp_path/'wireguard-recovered'
     b.restore(output,PASSWORD,recovered)
@@ -352,6 +354,8 @@ def test_primary_and_device_wireguard_urls_do_not_resurrect_after_restore(source
         assert conn.execute('SELECT enabled,version,token_hash,token_secret FROM flow_wireguard_device_links').fetchone()==(0,6,None,None)
         assert conn.execute('SELECT revision FROM flow_wireguard_versions').fetchone()==(7,)
         assert conn.execute('SELECT revision FROM flow_wireguard_device_versions').fetchone()==(9,)
+        assert conn.execute('SELECT revision FROM flow_wireguard_v2_versions').fetchone()==(11,)
+        assert conn.execute('SELECT revision FROM flow_wireguard_device_v2_versions').fetchone()==(13,)
         assert conn.execute('PRAGMA foreign_key_check').fetchall()==[]
     managed=tmp_path/'wireguard-managed'
     b.restore(output,PASSWORD,managed,preserve_device_links=True)

@@ -1,0 +1,126 @@
+"""Endpoint timer installation is independent from v1 and preserves identity."""
+import importlib.util
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from test_wg_fleet_endpoint_probe_runner import config, private
+
+
+SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
+sys.path.insert(0, str(SCRIPTS))
+import wg_fleet_probe_service as legacy
+import wg_fleet_endpoint_probe_service as wrapper
+
+
+@pytest.fixture
+def host(tmp_path, monkeypatch):
+    service = wrapper.implementation()
+    settings, state, units = [tmp_path / name for name in ('settings', 'state', 'units')]
+    for folder in (settings, state, units):
+        folder.mkdir(mode=0o700)
+    token = private(settings / 'token', b'endpoint-observer-token-' + b'a' * 32)
+    data = config(tmp_path)
+    data.update(token_file=str(token), state_file=str(state / 'sequence.json'))
+    config_path = private(settings / 'config.json', json.dumps(data).encode())
+    source = private(tmp_path / 'source.py', (SCRIPTS / 'wg_fleet_endpoint_probe.py').read_bytes())
+    service.probe.next_sequence(data)
+    monkeypatch.setattr(service, 'UNIT_DIR', units)
+    monkeypatch.setattr(service, 'SEARCH_DIRS', [units])
+    monkeypatch.setattr(service, 'WORK_ROOT', tmp_path / 'endpoint-managed')
+    monkeypatch.setattr(service, 'PRIVATE_TMP_ROOTS', (tmp_path / 'hidden',))
+    monkeypatch.setattr(service, 'SOURCE', source)
+    monkeypatch.setattr(service, '_root', lambda: None)
+    h = SimpleNamespace(service=service, config=data, config_path=config_path, token=token,
+                        units=units, calls=[], enabled=False, active=False)
+    def systemctl(args):
+        h.calls.append(list(args))
+        if args[0] == 'show':
+            path = units / args[1]
+            found = path.is_file()
+            info = {'LoadState': 'loaded' if found else 'not-found', 'FragmentPath': str(path) if found else '',
+                    'DropInPaths': '', 'UnitFileState': 'enabled' if h.enabled else 'disabled' if found else '',
+                    'ActiveState': 'active' if args[1].endswith('.timer') and h.active else 'inactive',
+                    'Result': 'success', 'ExecMainStatus': '0', 'ExecMainStartTimestamp': ''}
+            return '\n'.join(key + '=' + value for key, value in info.items())
+        if args[0] == 'enable':
+            h.enabled = h.active = True
+        elif args[0] == 'disable':
+            h.enabled = h.active = False
+        else:
+            assert args[0] in ('daemon-reload', 'stop')
+        return ''
+    monkeypatch.setattr(service, '_systemctl', systemctl)
+    return h
+
+
+def operator_files(host):
+    return {path: path.read_bytes() for path in (host.config_path, host.token, Path(host.config['state_file']))}
+
+
+def test_private_implementation_does_not_mutate_imported_v1_service():
+    before = legacy.WORK_ROOT, legacy.SOURCE, legacy.MARK, legacy.probe
+    endpoint = wrapper.implementation()
+    assert (legacy.WORK_ROOT, legacy.SOURCE, legacy.MARK, legacy.probe) == before
+    assert endpoint.WORK_ROOT != legacy.WORK_ROOT
+    assert endpoint._locations('same')[1]['service'] != legacy._locations('same')[1]['service']
+    assert endpoint.probe is not legacy.probe
+
+
+def test_install_repeat_and_remove_keep_v1_units_and_operator_state(host):
+    service = host.service
+    legacy_unit = host.units / 'pushok-wg-probe-wg1.service'
+    private(legacy_unit, b'operator-owned legacy observer\n')
+    old = operator_files(host)
+    assert service.plan('wg1', host.config_path)[0]['state'] == 'planned'
+    assert not service.WORK_ROOT.exists()
+    assert all(call[0] == 'show' for call in host.calls)
+    assert service.install('wg1', host.config_path)['health'] == 'not_verified_by_installer'
+    work, paths = service._locations('wg1')
+    assert paths['service'].name == 'pushok-wg-endpoint-probe-wg1.service'
+    assert paths['runner'].read_bytes() == service.SOURCE.read_bytes()
+    text = paths['service'].read_text()
+    assert '--require-state' in text and 'ProtectSystem=strict' in text
+    assert 'PrivateNetwork' not in text and host.token.read_text() not in text
+    mutations = [call for call in host.calls if call[0] != 'show']
+    assert service.install('wg1', host.config_path)['state'] == 'already_installed'
+    assert [call for call in host.calls if call[0] != 'show'] == mutations
+    assert service.remove('wg1')['configuration_and_sequence'] == 'preserved'
+    assert not work.exists() and not paths['service'].exists()
+    assert operator_files(host) == old
+    assert legacy_unit.read_bytes() == b'operator-owned legacy observer\n'
+
+
+def test_changed_binding_or_missing_sequence_cannot_install_or_reset(host):
+    service = host.service
+    counter = Path(host.config['state_file'])
+    before = counter.read_bytes()
+    host.config['generation'] += 1
+    private(host.config_path, json.dumps(host.config).encode())
+    with pytest.raises(service.Rejected, match='InitializeSequenceWithNoSubmitFirst'):
+        service.install('wg1', host.config_path)
+    assert counter.read_bytes() == before
+    assert not service.WORK_ROOT.exists()
+    counter.unlink()
+    with pytest.raises((OSError, service.Rejected, service.probe.ProbeFailure)):
+        service.install('wg1', host.config_path)
+    assert not counter.exists()
+
+
+def test_foreign_endpoint_service_and_modified_runner_fail_closed(host):
+    service = host.service
+    _, paths = service._locations('wg1')
+    private(paths['service'], b'foreign service\n')
+    with pytest.raises(service.Rejected):
+        service.install('wg1', host.config_path)
+    assert paths['service'].read_bytes() == b'foreign service\n'
+    paths['service'].unlink()
+    service.install('wg1', host.config_path)
+    paths['runner'].write_text('changed runner\n')
+    before = operator_files(host)
+    with pytest.raises(service.Rejected):
+        service.remove('wg1')
+    assert operator_files(host) == before and paths['service'].exists()

@@ -6,6 +6,7 @@ work is retried with the same identity; only confirmed configs enter the feed.
 """
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -84,6 +85,9 @@ def create_schema(conn):
     health.create_schema(conn)
     from . import wg_fleet_dns
     wg_fleet_dns.create_schema(conn)
+    from . import wg_fleet_endpoints, wg_fleet_endpoint_probes
+    wg_fleet_endpoints.create_schema(conn)
+    wg_fleet_endpoint_probes.create_schema(conn)
 
 
 def policy(conn):
@@ -135,14 +139,26 @@ def render_config(server_id, config):
         return config
     if node['dns_state'] != 'ready' or not node['endpoint_ip']:
         raise RuntimeError('FleetDnsNotReady')
-    matches = list(re.finditer(r'(?mi)^\s*Endpoint\s*=\s*(\[[^\]]+\]|[^\s:]+):(\d+)\s*$', config))
-    if len(matches)!=1 or not 1<=int(matches[0][2])<=65535:
+    matches = list(re.finditer(r'(?mi)^[ \t]*Endpoint[ \t]*=[ \t]*([^\r\n]*)', config))
+    if len(matches) != 1:
         raise RuntimeError('FleetEndpointInvalid')
     match = matches[0]
-    host = match[1].strip('[]')
+    endpoint = re.fullmatch(r'(\[[^\]\s]+\]|[^\s:\[\]]+):([0-9]{1,5})[ \t]*', match[1])
+    if endpoint is None or not 1 <= int(endpoint[2]) <= 65535:
+        raise RuntimeError('FleetEndpointInvalid')
+    host = endpoint[1]
+    if host.startswith('['):
+        # The panel may expand or change the case of an IPv6 literal. Compare
+        # its address value without accepting scoped or malformed endpoints.
+        if '%' in host:
+            raise RuntimeError('FleetEndpointInvalid')
+        try:
+            host = str(ipaddress.IPv6Address(host[1:-1]))
+        except ValueError:
+            raise RuntimeError('FleetEndpointInvalid') from None
     if host not in (node['domain'],node['endpoint_ip']):
         raise RuntimeError('FleetEndpointMismatch')
-    return config[:match.start()] + f'Endpoint = {node["domain"]}:{match[2]}\n' + config[match.end():]
+    return config[:match.start(1)] + f'{node["domain"]}:{endpoint[2]}' + config[match.end(1):]
 
 
 def _identity_hash(identity):

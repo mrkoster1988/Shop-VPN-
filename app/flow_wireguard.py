@@ -11,7 +11,7 @@ import time
 
 from fastapi import HTTPException
 
-from . import config as c
+from . import config as c, flow_wireguard_v2 as v2
 from .db import db
 
 
@@ -40,10 +40,11 @@ def discover(user_id: int) -> dict:
     return {"subscriptions": items}
 
 
-def _feed_locked(conn, user_id: int, subscription_id: str) -> dict:
+def _feed_locked(conn, user_id: int, subscription_id: str, *, version=1) -> dict:
     """Читать состояние и публиковать ревизию в одной транзакции записи."""
     if not conn.in_transaction:
         raise RuntimeError('Flow feed requires transaction')
+    ledger_table = v2.ledger_table(version)
     now = int(time.time())
     row = conn.execute("""
         SELECT id, protocol, state, expires, primary_key_state, secret
@@ -77,19 +78,21 @@ def _feed_locked(conn, user_id: int, subscription_id: str) -> dict:
         state = 'revoked' if row['state'] == 'revoked' else 'expired'
         profiles = []
     expiry = max(1, int(row['expires']))
+    if version == 2:
+        profiles = v2.profiles(conn, subscription_id, profiles, expiry, now=now)
     # Revisions are per subscription, not per access token or HTTP request.
     # A changed config/expiry/state increments the revision exactly once.
     canonical = json.dumps([state, expiry, profiles], ensure_ascii=False,
                            separators=(',', ':')).encode('utf-8')
     digest = hashlib.sha256(canonical).hexdigest()
     current = conn.execute(
-        'SELECT fingerprint,revision FROM flow_wireguard_versions WHERE subscription_id=?',
+        f'SELECT fingerprint,revision FROM {ledger_table} WHERE subscription_id=?',
         (subscription_id,),
     ).fetchone()
     if current is None:
         revision = 1
         conn.execute(
-            'INSERT INTO flow_wireguard_versions(subscription_id,fingerprint,revision) VALUES (?,?,?)',
+            f'INSERT INTO {ledger_table}(subscription_id,fingerprint,revision) VALUES (?,?,?)',
             (subscription_id, digest, revision),
         )
     elif current['fingerprint'] == digest:
@@ -99,12 +102,12 @@ def _feed_locked(conn, user_id: int, subscription_id: str) -> dict:
         if revision > 9007199254740991:
             raise HTTPException(503, 'Версия подписки недоступна')
         conn.execute(
-            'UPDATE flow_wireguard_versions SET fingerprint=?,revision=? WHERE subscription_id=?',
+            f'UPDATE {ledger_table} SET fingerprint=?,revision=? WHERE subscription_id=?',
             (digest, revision, subscription_id),
         )
     return {
         'schema': 'pushok-flow-subscription',
-        'version': 1,
+        'version': version,
         'revision': revision,
         'state': state,
         'expires_at': expiry,
@@ -112,10 +115,10 @@ def _feed_locked(conn, user_id: int, subscription_id: str) -> dict:
     }
 
 
-def feed_for_owned_subscription(user_id: int, subscription_id: str) -> dict:
+def feed_for_owned_subscription(user_id: int, subscription_id: str, *, version=1) -> dict:
     with db() as conn:
         conn.execute('BEGIN IMMEDIATE')
-        return _feed_locked(conn, user_id, subscription_id)
+        return _feed_locked(conn, user_id, subscription_id, version=version)
 
 def _require_owned_wg(conn, user_id: int, subscription_id: str, *, active: bool):
     row = conn.execute(
@@ -203,7 +206,7 @@ def change_link(user_id: int, subscription_id: str, action: str,
     return link_for_user(user_id, subscription_id)
 
 
-def feed_for_link(token: str) -> dict:
+def feed_for_link(token: str, *, version=1) -> dict:
     from .security import digest
     import re
     if not isinstance(token, str) or re.fullmatch(r'[A-Za-z0-9_-]{43}', token) is None:
@@ -219,4 +222,4 @@ def feed_for_link(token: str) -> dict:
         ).fetchone()
         if row is None:
             raise HTTPException(404, 'Ссылка не найдена')
-        return _feed_locked(conn, row['user_id'], row['subscription_id'])
+        return _feed_locked(conn, row['user_id'], row['subscription_id'], version=version)

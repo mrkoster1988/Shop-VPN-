@@ -83,8 +83,9 @@ async def lifespan(app):
             await task
 
 app = FastAPI(title='Pushok VPN', lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-from . import wg_fleet_management
+from . import wg_fleet_management, wg_fleet_endpoint_probes, flow_wireguard_v2
 app.include_router(wg_fleet_management.router)
+app.include_router(wg_fleet_endpoint_probes.router)
 @app.exception_handler(RequestValidationError)
 async def safe_validation(request, exc):
     if request.url.path.removeprefix(c.BASE_PATH).startswith('/api/partner/'):
@@ -120,7 +121,9 @@ async def safety(request, call_next):
     if private_feed or path.startswith('/api/'):
         ip = request.client.host if request.client else 'unknown'
         category='sub' if private_feed else 'id_approval' if path=='/api/auth/pushok-id/approve' else 'id_auth' if path.startswith('/api/auth/pushok-id/') else 'auth' if path.startswith('/api/auth/') else 'api'
-        if path in ('/api/admin/wg-fleet/probes/assignment','/api/admin/wg-fleet/probes/report'):
+        if path in ('/api/admin/wg-fleet/probes/assignment','/api/admin/wg-fleet/probes/report',
+                    '/api/admin/wg-fleet/endpoint-probes/assignment',
+                    '/api/admin/wg-fleet/endpoint-probes/report'):
             # Many enrolled probes may share one monitoring host/NAT. Bound
             # their rate independently; authentication is still mandatory.
             credential=request.headers.get('authorization','')[:220]
@@ -1183,10 +1186,11 @@ async def flow_wireguard_link_change(sid: str, data: FlowWireGuardLinkAction,
 
 @app.get('/flow/wireguard/{token}')
 async def flow_wireguard_public_feed(request: Request, token: str):
-    document = wg_client_platform.feed(request,flow_wireguard.feed_for_link(token))
+    document = wg_client_platform.feed(request,flow_wireguard.feed_for_link(token,
+        version=flow_wireguard_v2.requested_version(request)))
     return JSONResponse(document, headers={'Cache-Control':'no-store',
         'Pragma':'no-cache','X-Robots-Tag':'noindex, nofollow, noarchive',
-        'Referrer-Policy':'no-referrer'})
+        'Referrer-Policy':'no-referrer','Vary':flow_wireguard_v2.HEADER})
 
 
 # Device feeds reuse the existing per-device provisioning lifecycle.
@@ -1203,15 +1207,18 @@ async def flow_device_link_change(did: str,data: FlowWireGuardLinkAction,user=De
 
 @app.get('/api/flow/wireguard/devices/{did}')
 async def flow_device_feed(request: Request, did: str,user=Depends(current_user)):
-    return JSONResponse(wg_client_platform.feed(request,flow_wireguard_devices.feed_for_user(user['id'],did)),
-        headers={'Cache-Control':'no-store','Pragma':'no-cache','X-Robots-Tag':'noindex, nofollow, noarchive'})
+    return JSONResponse(wg_client_platform.feed(request,flow_wireguard_devices.feed_for_user(user['id'],did,
+        version=flow_wireguard_v2.requested_version(request))),
+        headers={'Cache-Control':'no-store','Pragma':'no-cache','X-Robots-Tag':'noindex, nofollow, noarchive',
+                 'Vary':flow_wireguard_v2.HEADER})
 
 
 @app.get('/flow/wireguard/device/{token}')
 async def flow_device_public_feed(request: Request, token: str):
-    return JSONResponse(wg_client_platform.feed(request,flow_wireguard_devices.feed_for_link(token)),
+    return JSONResponse(wg_client_platform.feed(request,flow_wireguard_devices.feed_for_link(token,
+        version=flow_wireguard_v2.requested_version(request))),
         headers={'Cache-Control':'no-store','Pragma':'no-cache','X-Robots-Tag':'noindex, nofollow, noarchive',
-                 'Referrer-Policy':'no-referrer'})
+                 'Referrer-Policy':'no-referrer','Vary':flow_wireguard_v2.HEADER})
 
 
 # Owner-enabled, bounded starter access for registered Shop users.
@@ -1257,9 +1264,11 @@ async def flow_wireguard_connections(user=Depends(current_user)):
 
 @app.get('/api/flow/wireguard/subscriptions/{sid}')
 async def flow_wireguard_feed(request: Request, sid: str, user=Depends(current_user)):
-    document = wg_client_platform.feed(request,flow_wireguard.feed_for_owned_subscription(user['id'], sid))
+    document = wg_client_platform.feed(request,flow_wireguard.feed_for_owned_subscription(user['id'], sid,
+        version=flow_wireguard_v2.requested_version(request)))
     return JSONResponse(document, headers={'Cache-Control': 'no-store',
-        'Pragma': 'no-cache', 'X-Robots-Tag': 'noindex, nofollow, noarchive'})
+        'Pragma': 'no-cache', 'X-Robots-Tag': 'noindex, nofollow, noarchive',
+        'Vary':flow_wireguard_v2.HEADER})
 
 @app.get('/api/subscriptions/{sid}/config')
 async def config_file(sid: str, user=Depends(current_user)):

@@ -7,7 +7,7 @@ import time
 
 from fastapi import HTTPException
 
-from . import config as c
+from . import config as c, flow_wireguard_v2 as v2
 from .db import db
 from .security import digest
 
@@ -50,9 +50,10 @@ def _config(row):
     return value
 
 
-def _feed_locked(conn, user_id, device_id):
+def _feed_locked(conn, user_id, device_id, *, version=1):
     if not conn.in_transaction:
         raise RuntimeError('Device feed requires a transaction')
+    ledger_table = v2.ledger_table(version, device=True)
     row = _owned_locked(conn,user_id,device_id)
     state = _state(row,int(time.time()))
     expiry = max(1,min(int(row['expires']),int(row['parent_expires'])))
@@ -64,28 +65,30 @@ def _feed_locked(conn, user_id, device_id):
         profiles=wg_fleet.feed_profiles(conn,row['subscription_id'],profiles,expiry,device_id=device_id)
         if wg_fleet.revocation_requested(conn,row['subscription_id']):
             state,profiles='revoked',[]
+    if version == 2:
+        profiles = v2.profiles(conn, row['subscription_id'], profiles, expiry, device_id=device_id)
     fingerprint = hashlib.sha256(json.dumps([state,expiry,profiles],ensure_ascii=False,
                                     separators=(',',':')).encode('utf-8')).hexdigest()
     ledger = conn.execute(
-        'SELECT fingerprint,revision FROM flow_wireguard_device_versions WHERE device_id=?',
+        f'SELECT fingerprint,revision FROM {ledger_table} WHERE device_id=?',
         (device_id,)).fetchone()
     revision = ledger['revision'] if ledger else 0
     if not ledger or ledger['fingerprint']!=fingerprint:
         revision += 1
         if revision>9007199254740991:
             raise HTTPException(503,'Версия подписки недоступна')
-        conn.execute("""INSERT INTO flow_wireguard_device_versions(device_id,fingerprint,revision)
+        conn.execute(f"""INSERT INTO {ledger_table}(device_id,fingerprint,revision)
             VALUES (?,?,?) ON CONFLICT(device_id) DO UPDATE SET
             fingerprint=excluded.fingerprint,revision=excluded.revision""",
             (device_id,fingerprint,revision))
-    return {'schema':'pushok-flow-subscription','version':1,'revision':revision,
+    return {'schema':'pushok-flow-subscription','version':version,'revision':revision,
             'state':state,'expires_at':expiry,'profiles':profiles}
 
 
-def feed_for_user(user_id, device_id):
+def feed_for_user(user_id, device_id, *, version=1):
     with db() as conn:
         conn.execute('BEGIN IMMEDIATE')
-        return _feed_locked(conn,user_id,device_id)
+        return _feed_locked(conn,user_id,device_id,version=version)
 
 
 def _metadata(row):
@@ -155,7 +158,7 @@ def change_link(user_id,device_id,action,expected_version):
         return _metadata(_link_row(conn,device_id))
 
 
-def feed_for_link(token):
+def feed_for_link(token, *, version=1):
     if not isinstance(token,str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}',token):
         raise HTTPException(404,'Ссылка не найдена')
     with db() as conn:
@@ -165,4 +168,4 @@ def feed_for_link(token):
             WHERE l.token_hash=? AND l.enabled=1""",(digest(token),)).fetchone()
         if not row:
             raise HTTPException(404,'Ссылка не найдена')
-        return _feed_locked(conn,row['user_id'],row['device_id'])
+        return _feed_locked(conn,row['user_id'],row['device_id'],version=version)
