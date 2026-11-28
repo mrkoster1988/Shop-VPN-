@@ -2,6 +2,7 @@
 const basePath = document.querySelector('meta[name="shop-base"]').content;
 const $ = id => document.getElementById(id);
 const telegramApp = window.Telegram?.WebApp;
+const vpnOnly = document.body?.dataset?.vpnMiniapp === 'true';
 const telegramDialogStack = [];
 let miniappCurrentRoute = 'home';
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -118,6 +119,7 @@ function protocolName(id) { return ({wg:'Pushok Flow',xui:'VLESS',vmess:'VMess',
 function profileAllowance(limit,unlimited=false) { return unlimited ? 'Подписка аккаунта · без лимита устройств' : limit===0 ? 'Только основной профиль' : 'Основной + до '+limit+' дополнительных профилей'; }
 function displayOrderStatus(order) { if(order.progress?.title)return order.progress.title; return order.method==='free'&&order.status==='paid'?'Бесплатный доступ готовится':order.kind==='referral'&&order.status==='paid'?'Добавляем бонусные дни':order.kind==='referral'&&order.status==='active'?'Бонусные дни добавлены':order.kind==='trial'&&order.status==='paid'?'Готовим пробный VPN':order.kind==='trial'&&order.status==='active'?'Пробник выдан':statusLabel[order.status] || order.status; }
 function renderAppearance(){
+ if(vpnOnly)return;
  const config=catalog?.appearance;
  if(!config)return;
  const textFields=[['brand',config.brand_name==='pushok.vpn'?'':config.brand_name],['headline',config.headline],['description',config.description]];
@@ -193,6 +195,7 @@ function clearPayment() {
   paymentOrder=null;paymentRequest++;paymentBusy=false;checkoutPolicyVersion=null;$('payment-result').replaceChildren();$('checkout-submit').disabled=false;
 }
 function clearAds() {
+  if(vpnOnly)return;
   adsRequest++;adsMutation++;adsPolicy=null;adsPage=1;adsIntent.clear();
   for(const id of ['ads-channel','ads-comment'])$(id).value='';
   for(const id of ['ads-status','ads-offer','ads-page'])$(id).textContent='';
@@ -200,7 +203,7 @@ function clearAds() {
 }
 function clearPrivate(clearPromoIntent=true) {
   if(clearPromoIntent){$('pushok-id-dialog').close();clearPushokIdentity();$('pushok-id-account').hidden=true;$('pushok-id-link-state').textContent='';}
-  $('ads-dialog').close();clearAds();
+  $('ads-dialog')?.close();clearAds();
   if(clearPromoIntent)promoIntent='';
   clearPayment();
   clearPassword(); $('password-settings').hidden=true; $('password-settings').open=false;
@@ -224,6 +227,11 @@ async function refreshMe() {
   if (me && me.id !== customer?.id) { sessionEpoch++; clearPrivate(); }
   else if (!customer) clearPrivate(false);
   me = customer; catalog = nextCatalog; renderPlans();
+  if(vpnOnly){
+    const ready=Boolean(me?.telegram_id);
+    document.body.dataset.vpnReady=String(ready);
+    if(!ready)$('vpn-login-notice').textContent='Сессия завершена. Заново откройте Pushok Flow из Telegram.';
+  }
   $('account-label').textContent = me ? 'Мой кабинет ↗' : 'Войти';
   if (connection) {
     const current = me?.subscriptions.find(s=>s.id===connection.id);
@@ -244,7 +252,7 @@ async function refreshMe() {
   }
   if (me) renderAccount();
   updateGuestVisibility();
-  if (!me && !guestState && catalog.guest_access) void refreshGuest();
+  if (!vpnOnly && !me && !guestState && catalog.guest_access) void refreshGuest();
   if (deviceSubscription) await refreshDevices();
 }
 function renderAccount() {
@@ -282,7 +290,7 @@ function renderAccount() {
       '<div class="subscription-primary">'+flow+configure+renewal+'</div>'+
       (options.length?'<details class="subscription-options" data-subscription-options="'+esc(s.id)+'"'+(expanded.has(s.id)?' open':'')+'><summary>Управление подключением</summary><div class="actions">'+options.join('')+'</div></details>':'')+'</article>';
   }).join('') : '<article class="account-empty"><h3>Подключений пока нет</h3><p>Выберите тариф, чтобы получить настройки для вашего устройства.</p><button type="button" class="small" data-account-plans>Выбрать тариф</button></article>';
-  $('orders').innerHTML = me.orders.length ? me.orders.map(o => `<div class="order"><div><b>${esc(protocolName(o.protocol))} · ${o.kind==='referral'?'Бонус · '+o.days+' дней':o.kind==='trial'?'Без оплаты':money(o.amount,o.currency)}</b><br><code>${esc(o.id)}</code><br>${date(o.created)}</div><div><span class="status ${esc(o.status)} ${esc(o.progress?.stage || '')}">${esc(displayOrderStatus(o))}</span><p>${esc(o.progress?.message || '')}</p><br><button class="text-link" data-order="${esc(o.id)}">${o.status==='pending'?'Оплатить / реквизиты':'Статус и помощь'}</button></div></div>`).join('') : '<p>Заказов пока нет.</p>';
+  $('orders').innerHTML = me.orders.length ? me.orders.map(o => `<div class="order"><div><b>${esc(protocolName(o.protocol))} · ${o.kind==='referral'?'Бонус · '+o.days+' дней':o.kind==='trial'?'Без оплаты':money(o.amount,o.currency)}</b><br><code>${esc(o.id)}</code><br>${date(o.created)}</div><div><span class="status ${esc(o.status)} ${esc(o.progress?.stage || '')}">${esc(displayOrderStatus(o))}</span><p>${esc(o.progress?.message || '')}</p><br><button class="text-link" data-order="${esc(o.id)}">${o.status==='pending'&&(!vpnOnly||o.method==='stars')?'Оплатить':'Статус и помощь'}</button></div></div>`).join('') : '<p>Заказов пока нет.</p>';
   refreshSupportCases().catch(e=>{ $('support-status').textContent=e.message; });
 }
 async function refreshSupportCases(){
@@ -347,9 +355,9 @@ function paymentResult(order) {
   $('payment-result').replaceChildren();
   const paragraph = document.createElement('p');
   paragraph.className='payment-summary';
-  paragraph.textContent = `Заказ: ${order.id}\nТариф: ${order.plan_name || protocolName(order.protocol)} · ${order.days} дней\n${profileAllowance(order.device_limit ?? 4,order.unlimited_devices||(order.protocol==='wg'&&catalog?.wireguard_account_access))}\nСумма: ${order.kind==='referral'?'Бонусные дни':order.kind==='trial'?'Без оплаты':order.amount===0?'Бесплатно':money(order.amount,order.currency)}\n${displayOrderStatus(order)}${order.promo_code?'\nПромокод: '+order.promo_code+' · скидка '+money(order.discount,order.currency)+' от '+money(order.base_amount,order.currency):''}\n\n${order.progress?.message || ''}\n${order.instructions || ''}`;
+  paragraph.textContent = `Заказ: ${order.id}\nТариф: ${order.plan_name || protocolName(order.protocol)} · ${order.days} дней\n${profileAllowance(order.device_limit ?? 4,order.unlimited_devices||(order.protocol==='wg'&&catalog?.wireguard_account_access))}\nСумма: ${order.kind==='referral'?'Бонусные дни':order.kind==='trial'?'Без оплаты':order.amount===0?'Бесплатно':money(order.amount,order.currency)}\n${displayOrderStatus(order)}${order.promo_code?'\nПромокод: '+order.promo_code+' · скидка '+money(order.discount,order.currency)+' от '+money(order.base_amount,order.currency):''}\n\n${order.progress?.message || ''}\n${(!vpnOnly || order.method==='stars') ? (order.instructions || '') : ''}`;
   $('payment-result').append(paragraph);
-  if (order.payment_url && order.status === 'pending') {
+  if (order.payment_url && order.status === 'pending' && (!vpnOnly || order.method==='stars')) {
     const link = document.createElement('a');
     let url;try{url=new URL(order.payment_url);}catch{}
     if (url?.protocol === 'https:') { link.href = url.href; link.textContent = order.method==='sbp'?'Оплатить через СБП ↗':order.method==='platega'?'Оплатить через Platega ↗':'Перейти к оплате ↗'; link.className = 'button'; link.target = '_blank'; link.rel = 'noopener noreferrer'; if(order.method==='stars' && window.Telegram?.WebApp?.initData) { link.onclick=event=>{event.preventDefault(); window.Telegram.WebApp.openInvoice(url.href,()=>refreshMe());}; } $('payment-result').append(link); }
@@ -974,6 +982,7 @@ $('logout').onclick = async () => {
   logoutPending=true; $('logout').disabled=true;
   const pending=Promise.allSettled([passwordOperation,pushokIdFinish]);
   sessionEpoch++; meRequest++; clearPrivate();
+  if(vpnOnly){document.body.dataset.vpnReady='false';$('vpn-login-notice').textContent='Сессия завершена. Заново откройте Pushok Flow из Telegram.';}
   try { if(pending)await pending; await api('/api/auth/logout',{}); catalog=await api('/api/catalog'); renderPlans(); }
   catch(e) { toast('Не удалось подтвердить выход. '+e.message); }
   finally {logoutPending=false;$('logout').disabled=false;}
@@ -981,6 +990,12 @@ $('logout').onclick = async () => {
 (async () => {
   try {
     let resumed = null;
+    if(vpnOnly){
+      if(!telegramApp?.initData)return;
+      $('vpn-login-notice').textContent='Проверяем аккаунт Telegram…';
+      try { await api('/api/auth/vpn-miniapp',{init_data:telegramApp.initData}); }
+      catch(error){$('vpn-login-notice').textContent=error.message;return;}
+    }
     if (new URLSearchParams(location.search).get('view') === 'account') {
       try {
         const saved = JSON.parse(sessionStorage.getItem('shop-paid-wg-return'));
@@ -989,14 +1004,14 @@ $('logout').onclick = async () => {
       } catch {}
     }
     catalog=await api('/api/catalog'); protocol=paidRenewal?'wg':defaultConnection(); renderPlans(); $('support').textContent=catalog.support;
-    $('shop-ai-help').hidden=!catalog.mtproxy_login;
-    $('auth-mtproxy').hidden=!catalog.mtproxy_login;
-    $('auth-methods').textContent=catalog.mtproxy_login?'Подтвердите вход в кабинете MTProxy или войдите по email.':catalog.bot_username?'Войдите по email или откройте магазин из Telegram-бота.':'Войдите по email.';
+    $('shop-ai-help').hidden=vpnOnly||!catalog.mtproxy_login;
+    $('auth-mtproxy').hidden=vpnOnly||!catalog.mtproxy_login;
+    $('auth-methods').textContent=vpnOnly?'Заново откройте Pushok Flow в Telegram.':catalog.mtproxy_login?'Подтвердите вход в кабинете MTProxy или войдите по email.':catalog.bot_username?'Войдите по email или откройте магазин из Telegram-бота.':'Войдите по email.';
     if(catalog.bot_username) { for(const id of ['bot-link','auth-bot']) { $(id).href='https://t.me/'+encodeURIComponent(catalog.bot_username); $(id).hidden=false; } }
     const tg=window.Telegram?.WebApp;
     if(tg?.initData) {
       tg.ready(); tg.expand(); syncTelegramTheme(); tg.onEvent?.('themeChanged',syncTelegramTheme);
-      try { await api('/api/auth/telegram',{init_data:tg.initData}); }
+      try { if(!vpnOnly)await api('/api/auth/telegram',{init_data:tg.initData}); }
       catch(e) {
         // A Mini App opened by MTProxy has a different bot signature. Only the
         // separately authenticated Shop cookie can resume the cabinet here.
@@ -1005,6 +1020,7 @@ $('logout').onclick = async () => {
       setupMiniappNavigation();
     }
     await refreshMe();
+    if(vpnOnly&&!me?.telegram_id)return;
     // Переход из уведомления не даёт прав: вход уже проверен выше.
     if (paidRenewal) {
       $('plans').scrollIntoView({block:'start'});
@@ -1017,7 +1033,7 @@ $('logout').onclick = async () => {
       promoIntent=incomingPromo;toast('В ссылке есть промокод. Выберите тариф и примените его перед оформлением.');
     }
     if(/^[a-f0-9]{24}$/.test(new URLSearchParams(location.search).get('ref') || '')) {if(me)setShopAccountPane('referrals-panel');show(me?'account-dialog':'auth-dialog');toast('Примите приглашение в кабинете до первого заказа или пробника.');}
-    if(new URLSearchParams(location.search).has('payment')) { if(me)setShopAccountPane('orders');history.replaceState(null,'',basePath+'/'); show(me?'account-dialog':'auth-dialog'); }
+    if(new URLSearchParams(location.search).has('payment')) { if(me)setShopAccountPane('orders');history.replaceState(null,'',basePath+(vpnOnly?'/vpn':'/')); show(me?'account-dialog':'auth-dialog'); }
     setInterval(async()=>{ if(me && ( $('account-dialog').open || $('checkout-dialog').open || $('config-dialog').open || $('devices-dialog').open )) { try { await refreshMe(); await refreshPaymentOrder(true); } catch {} } },15000);
   } catch(e) { toast(e.message); }
 })();
@@ -1079,6 +1095,7 @@ async function refreshAds() {
   $('ads-page').textContent='Страница '+page+' · всего '+listing.total;
   $('ads-prev').disabled=page===1;$('ads-next').disabled=page*listing.page_size>=listing.total;
 }
+if(!vpnOnly){
 $('ads-dialog').addEventListener('close',clearAds);
 $('ads-open').onclick=async()=>{
   if(!me || logoutPending)return;
@@ -1109,6 +1126,8 @@ $('ads-list').onclick=async event=>{
   catch(e){if(epoch===sessionEpoch && request===adsRequest && $('ads-dialog').open)$('ads-status').textContent=e.message;}
   finally{b.disabled=false;}
 };
+
+}
 
 // Compact account workspace: only one panel is shown at a time. Navigation
 // changes presentation only; existing subscription/order/support APIs remain.
@@ -1180,7 +1199,7 @@ if('IntersectionObserver' in window){
 
 let guestState = null, guestBusy = false, guestTimer;
 function updateGuestVisibility() {
-  const showGuest = !me && guestState && guestState.status !== 'disabled';
+  const showGuest = !vpnOnly && !me && guestState && guestState.status !== 'disabled';
   $('guest-home').hidden = !showGuest;
   $('auth-guest').hidden = !showGuest;
   if (me) {
@@ -1208,7 +1227,7 @@ function renderGuest(reply) {
   button.textContent = reply.status === 'available' ? 'Без Telegram · 7 суток' : 'Проверить доступ';
 }
 async function refreshGuest(activate = false) {
-  if (me || guestBusy) return;
+  if (vpnOnly || me || guestBusy) return;
   guestBusy = true;
   const epoch = sessionEpoch;
   clearTimeout(guestTimer);
