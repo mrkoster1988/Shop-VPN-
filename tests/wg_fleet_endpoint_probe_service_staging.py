@@ -16,6 +16,28 @@ import tempfile
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 
 
+def failure_kind(stderr):
+    """Expose a bounded category, never commands, keys or raw subprocess text."""
+    sample = stderr[:4096].lower()
+    for phrase, code in (
+        ('key is not the correct length or format', 'invalid_key_format'),
+        ('address family for hostname not supported', 'endpoint_family_unavailable'),
+        ('address family not supported by protocol', 'endpoint_family_unavailable'),
+        ('no address associated with hostname', 'endpoint_resolution_failed'),
+        ('name or service not known', 'endpoint_resolution_failed'),
+        ('temporary failure in name resolution', 'endpoint_resolution_failed'),
+        ('operation not permitted', 'permission_denied'),
+        ('permission denied', 'permission_denied'),
+        ('no such file or directory', 'file_unavailable'),
+        ('no such device', 'interface_unavailable'),
+        ('protocol not supported', 'protocol_unavailable'),
+        ('invalid argument', 'invalid_argument'),
+    ):
+        if phrase in sample:
+            return code
+    return 'command_failed'
+
+
 def run(label, arguments, *, allowed=(0,), timeout=30, stdin=None):
     try:
         result = subprocess.run(arguments, input=stdin, capture_output=True,
@@ -23,8 +45,17 @@ def run(label, arguments, *, allowed=(0,), timeout=30, stdin=None):
     except (OSError, subprocess.SubprocessError):
         raise RuntimeError(label + ': unavailable or timed out') from None
     if result.returncode not in allowed:
-        raise RuntimeError(label + ': exit ' + str(result.returncode))
+        raise RuntimeError(label + ': exit ' + str(result.returncode) + ' (' + failure_kind(result.stderr) + ')')
     return result.stdout.strip()
+
+
+def configure_identity(namespace, key_file, peer_key):
+    # Distinct labels identify the failed setup operation. No diagnostic
+    # contains the private key, raw command or any unfiltered stderr.
+    base = ['ip', 'netns', 'exec', namespace, 'wg', 'set', 'wgcheck']
+    run('Set disposable private key', [*base, 'private-key', str(key_file)])
+    run('Set disposable public peer', [*base, 'peer', peer_key, 'allowed-ips', '192.0.2.1/32'])
+    run('Set disposable IPv6 endpoint', [*base, 'peer', peer_key, 'endpoint', '[2606:4700:4700::1111]:51820'])
 
 
 def child(config_file, outside):
@@ -119,9 +150,7 @@ def main():
             # Deliberately no IP addresses, routes or persistent keepalive.
             # Setting this fixture's endpoint creates no traffic; both route
             # checks fail before any DNS/HTTPS packet can be attempted.
-            run('Configure disposable identity', ['ip', 'netns', 'exec', namespace, 'wg', 'set', 'wgcheck',
-                'private-key', str(key_file), 'peer', peer_key, 'endpoint', '[2606:4700:4700::1111]:51820',
-                'allowed-ips', '192.0.2.1/32'])
+            configure_identity(namespace, key_file, peer_key)
             run('Enable synthetic interface', ['ip', '-n', namespace, 'link', 'set', 'wgcheck', 'up'])
             content = service._units('sandbox-' + nonce, config_file, config['state_file'], 60)['service'].decode()
             section = content.split('[Service]\n', 1)[1]
