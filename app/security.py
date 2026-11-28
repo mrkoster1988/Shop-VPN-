@@ -60,7 +60,7 @@ def admin(request: Request):
     from .staff import authorize
     return authorize(request)
 
-def telegram_user(raw):
+def telegram_user(raw, *, max_age=3600):
     try:
         pairs = parse_qsl(raw, keep_blank_values=True, strict_parsing=True)
         data = dict(pairs)
@@ -73,7 +73,7 @@ def telegram_user(raw):
         if not hmac.compare_digest(expected, received):
             raise ValueError()
         age = time.time() - int(data['auth_date'])
-        if age < -30 or age > 3600:
+        if age < -30 or age > max_age:
             raise ValueError()
         user = json.loads(data['user'])
         if not isinstance(user['id'], int) or user['id'] <= 0:
