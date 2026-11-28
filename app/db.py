@@ -49,6 +49,10 @@ def init_db():
           session_hash TEXT PRIMARY KEY REFERENCES sessions(token) ON DELETE CASCADE,
           user_id INTEGER NOT NULL REFERENCES users(id),config_hash TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS shop_id_sessions_user ON shop_id_sessions(user_id);
+        CREATE TABLE IF NOT EXISTS vpn_miniapp_proofs (
+          proof_hash TEXT PRIMARY KEY, session_hash TEXT NOT NULL, expires INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS vpn_miniapp_proof_expiry ON vpn_miniapp_proofs(expires);
+        CREATE INDEX IF NOT EXISTS vpn_miniapp_session ON vpn_miniapp_proofs(session_hash);
         CREATE TABLE IF NOT EXISTS tickets (
           token TEXT PRIMARY KEY, user_id INTEGER REFERENCES users(id), expires INTEGER);
         CREATE TABLE IF NOT EXISTS password_reset_tokens (
