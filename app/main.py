@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field, field_validator, ValidationError, model_v
 from starlette.applications import Starlette
 from starlette.routing import Mount
 from . import ads_bookings as bookings, ads_finance as finance
-from . import bank_review, platega
+from . import bank_review, platega, vpn_miniapp
 from . import wg_client_platform
 from . import support as support_cases
 from . import shop_settings, runtime_settings, payment_policy, shop_finance, platforms, protocols, bot_menu as menu_editor, payment_events
@@ -43,7 +43,7 @@ logging.getLogger('httpcore').setLevel(logging.WARNING)
 STATIC = Path(__file__).parent / 'static'
 # Content fingerprints prevent older cached CSS/JS from surviving a deployment.
 ASSET_VERSIONS = {name: hashlib.sha256((STATIC / name).read_bytes()).hexdigest()[:16]
-                  for name in ('style.css', 'storefront.css', 'admin.js', 'app.js', 'flow-links.js', 'wg-fleet.js', 'wg-fleet.css')}
+                  for name in ('style.css', 'storefront.css', 'admin.js', 'app.js', 'flow-links.js', 'wg-fleet.js', 'wg-fleet.css', 'vpn-miniapp.css')}
 
 @asynccontextmanager
 async def lifespan(app):
@@ -105,6 +105,8 @@ hits = defaultdict(deque)
 async def safety(request, call_next):
     path = request.url.path.removeprefix(c.BASE_PATH)
     private_feed = path.startswith(('/sub/', '/flow/wireguard/'))
+    if path.startswith('/api/ads/') and vpn_miniapp.scoped_session(request):
+        return JSONResponse({'detail':'В этом кабинете доступны только VPN-подписки.'}, status_code=403)
     if os.getenv('MAINTENANCE_MODE')=='true' and path!='/health':
         headers={'Retry-After':'60','Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff'}
         if private_feed or path.startswith(('/api/','/login')):
@@ -300,8 +302,10 @@ async def platform_catalog():
 async def protocol_catalog():
     return protocols.catalog()
 
-def html_page(name, *, staff_cookie=False):
+def html_page(name, *, staff_cookie=False, vpn_only=False):
     html = (STATIC / name).read_text()
+    if vpn_only:
+        html = vpn_miniapp.page_html(html)
     for asset, fingerprint in ASSET_VERSIONS.items():
         marker = '__BASE_PATH__/static/' + asset + '"'
         html = html.replace(marker, marker[:-1] + '?v=' + fingerprint + '"')
@@ -315,6 +319,12 @@ def html_page(name, *, staff_cookie=False):
 @app.get('/')
 async def index():
     return html_page('index.html')
+
+@app.get('/vpn')
+@app.get('/vpn/')
+async def vpn_page():
+    vpn_miniapp.require_enabled()
+    return html_page('index.html', vpn_only=True)
 
 @app.get('/admin')
 async def admin_page(request: Request):
@@ -1717,6 +1727,7 @@ async def retry(oid: str):
         conn.execute("UPDATE orders SET next_attempt=0 WHERE id IN (?,?)", (first['id'],oid))
     return {'ok': True}
 
+app.include_router(vpn_miniapp.router)
 app.include_router(bank_review.router)
 app.mount('/static', StaticFiles(directory=STATIC), name='static')
 
