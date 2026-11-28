@@ -1,6 +1,6 @@
 'use strict';
 window.pushokWgFleet = (() => {
-  const states = {active:'Принимает подключения',draining:'Выводится из работы',maintenance:'Обслуживание',disabled:'Выключен'};
+  const states = {active:'Активный режим',draining:'Выводится из работы',maintenance:'Обслуживание',disabled:'Выключен'};
   const phases = {pending:'В очереди',queued:'В очереди',running:'Перенос выполняется',migrating:'Перенос выполняется',
     preparing:'Готовятся новые подключения',revoking:'Отключаются прежние подключения',waiting:'Ожидает подтверждения',waiting_clients:'Ожидает обновления клиентов',partial:'Часть подключений ожидает переноса',
     completed:'Перенос завершён',complete:'Перенос завершён',failed:'Нужен повтор',error:'Нужен повтор',cancelled:'Остановлен'};
@@ -33,7 +33,10 @@ window.pushokWgFleet = (() => {
     wg_fleet_policy_disabled:'Сначала включите распределение подключений в этом разделе.',
     wg_fleet_unknown_error:'Сервер не подтвердил действие. Проверьте его состояние и повторите запрос.',
     wg_fleet_role_required:'Изменять серверы может только разработчик.',
-    wg_fleet_tls_required:'Для управления серверами требуется защищённое подключение Shop.'
+    wg_fleet_tls_required:'Для управления серверами требуется защищённое подключение Shop.',
+    wg_fleet_observer_changed:'Наблюдатель уже изменился. Обновите состояние и откройте действие заново.',
+    wg_fleet_observer_inactive:'Наблюдатель не подключён или его доступ отозван.',
+    wg_fleet_observer_receipt_unavailable:'Этот доступ уже заменён или отозван. Обновите состояние перед новой выдачей.'
   };
   function el(tag,text,cls){const node=document.createElement(tag);if(text!==undefined)node.textContent=text;if(cls)node.className=cls;return node;}
   async function fleetApi(path,{method='GET',body}={}){
@@ -91,10 +94,11 @@ window.pushokWgFleet = (() => {
   // Keep the id of an uncertain request until that same intent is confirmed.
   function mutation(){
     let intent=null;
-    return async (kind,payload) => {
+    return async (kind,payload,accept) => {
       const fingerprint=JSON.stringify([kind,payload]);
       if(!intent||intent.fingerprint!==fingerprint)intent={fingerprint,request_id:crypto.randomUUID()};
       const result=await fleetApi('/vpn/fleet/'+kind,{method:'POST',body:{request_id:intent.request_id,payload}});
+      if(accept&&!accept(result))throw new Error(messages.wg_fleet_change_unconfirmed);
       intent=null;
       return result;
     };
@@ -141,20 +145,93 @@ window.pushokWgFleet = (() => {
     return form;
   }
 
+
+  const readinessMessages = {
+    archived:'Узел архивирован.',operation_pending:'Завершите перенос и отзыв прежних подключений.',
+    expiry_unconfigured:'Настройте окончание доступа и часовой пояс панели.',profile_invalid:'Проверьте настройки подключения к WGDashboard.',
+    api_unchecked:'Проверьте панель WGDashboard.',api_failed:'Панель WGDashboard не ответила на проверку.',
+    dns_unconfigured:'Укажите IP подключения и настройте DNS.',dns_pending:'Дождитесь подтверждения DNS.',dns_failed:'Проверка DNS не прошла.',
+    probe_unregistered:'Подключите независимый наблюдатель.',probe_never_reported:'Дождитесь первого отчёта наблюдателя.',
+    probe_stale:'Свежий отчёт наблюдателя не получен.',probe_configuration_changed:'После изменения узла подключите наблюдатель заново.',
+    probe_unhealthy:'Проверка трафика или нагрузки не прошла.',probe_revoked:'Доступ наблюдателя отозван.',
+    policy_disabled:'Распределение подключений выключено.',node_inactive:'Выберите активный режим узла.',
+    assignments_disabled:'Выдача новых подключений для этого узла выключена.',capacity_full:'Все места для подключений заняты.',
+    load_full:'Достигнут предел нагрузки сервера или канала.',unknown:'Готовность пока не подтверждена.'
+  };
+  const observerStates = {unregistered:'Наблюдатель не подключён',never_reported:'Ожидается первый отчёт',
+    configuration_changed:'Параметры узла изменились',stale:'Свежий отчёт не получен',healthy:'Свежая проверка успешна',
+    unhealthy:'Проверка завершилась с ошибкой',revoked:'Доступ наблюдателя отозван'};
+  const probeFailures = {namespace_unavailable:'Среда независимой проверки недоступна.',interface_mismatch:'Интерфейс проверки не совпадает с настройкой.',
+    peer_mismatch:'Проверка использует другой ключ сервера.',route_mismatch:'Маршрут проверки не проходит через нужный туннель.',
+    dns_failed:'Не прошла проверка DNS через туннель.',https_failed:'Не прошла проверка HTTPS через туннель.',
+    handshake_missing:'Не подтверждён обмен ключами.',handshake_stale:'Обмен ключами устарел.',traffic_missing:'Не подтверждён ответный трафик.',
+    metrics_failed:'Не получены данные о нагрузке сервера.',probe_failed:'Независимая проверка не завершена.'};
+  function paintReadiness(host,row){
+    const ready=row.readiness,valid=ready&&typeof ready.can_activate==='boolean'&&typeof ready.eligible_for_new==='boolean';
+    host.dataset.ready=valid?String(ready.eligible_for_new):'unknown';
+    host.replaceChildren(el('h4',!valid?'Готовность не получена':ready.eligible_for_new?'Готов к новым подключениям':
+      ready.can_activate?'Проверки пройдены · выдача приостановлена':'Узел пока не готов','wg-fleet-readiness-title'));
+    if(!valid){host.append(el('p','Обновите состояние. Доступность панели сама по себе не подтверждает готовность узла.','wg-fleet-note'));return;}
+    const scope=ready.configuration_scope==='guest'?'Гостевой пул':ready.configuration_scope==='standard'?'Основной пул':'Пул не определён';
+    host.append(el('p',scope,'wg-fleet-note'));
+    const activation=Array.isArray(ready.activation_blockers)?ready.activation_blockers:['unknown'];
+    const allocation=(Array.isArray(ready.allocation_blockers)?ready.allocation_blockers:['unknown']).filter(code=>!activation.includes(code));
+    for(const [title,codes] of [['Для включения',activation],['Для новых подключений',allocation]]){
+      if(!codes.length)continue;const box=el('div'),list=el('ul');box.append(el('p',title,'wg-fleet-check-title'));
+      for(const code of codes)list.append(el('li',readinessMessages[code]||readinessMessages.unknown));box.append(list);host.append(box);
+    }
+  }
+  function paintObserver(host,row){
+    const current=row.observer;host.replaceChildren(el('h4','Наблюдатель'));
+    host.append(el('p',observerStates[current?.status]||'Сведения о наблюдателе пока не получены','wg-fleet-observer-status'));
+    if(current?.failure_code)host.append(el('p',probeFailures[current.failure_code]||probeFailures.probe_failed,'wg-fleet-error'));
+    const facts=el('dl',undefined,'wg-fleet-observer-facts');
+    facts.append(fact('Проверка завершена',when(current?.checked_at)),fact('Отчёт получен',when(current?.received_at)),fact('Проверка действует до',when(current?.report_expires_at)));
+    host.append(facts);
+  }
+  function publicSetup(value){
+    if(!value||value.schema_version!==1||!value.config_template||typeof value.config_template!=='object')return null;
+    const keys=['schema_version','server_id','server_version','generation','probe_id','namespace','interface','server_public_key','dns_server',
+      'https_url','https_status','bandwidth_capacity_bps','report_url','token_file','state_file'];
+    const config={};for(const key of keys)if(Object.hasOwn(value.config_template,key))config[key]=value.config_template[key];
+    config.metrics_ssh={};for(const key of ['host','port','user','private_key_file','known_hosts_file','interface'])
+      if(Object.hasOwn(value.config_template.metrics_ssh||{},key))config.metrics_ssh[key]=value.config_template.metrics_ssh[key];
+    return {schema_version:1,report_url:value.report_url,assignment_url:value.assignment_url,config_template:config,
+      required_inputs:Array.isArray(value.required_inputs)?value.required_inputs.filter(item=>typeof item==='string'):[],
+      instructions:Array.isArray(value.instructions)?value.instructions.filter(item=>typeof item==='string'):[]};
+  }
+  function setupPanel(value,alive){
+    const setup=publicSetup(value),box=el('details',undefined,'wg-fleet-setup');box.append(el('summary','Шаблон настройки наблюдателя'));
+    if(!setup){box.append(el('p','Шаблон не получен. Обновите состояние и повторите запрос.','wg-fleet-note'));return box;}
+    const instructions=el('ol');for(const item of setup.instructions)instructions.append(el('li',item));
+    const template=JSON.stringify(setup.config_template,null,2),pre=el('pre',template),notice=feedback();
+    const copy=action('Скопировать шаблон',async()=>{if(!alive())return;try{await navigator.clipboard.writeText(template);if(alive())notice.textContent='Шаблон скопирован без секретов.';}
+      catch{if(alive())notice.textContent='Не удалось скопировать. Выделите текст шаблона.';}});
+    box.append(el('p','Шаблон не запускает наблюдатель. Заполните отмеченные поля на независимом узле проверки. Готовность подтвердит свежий отчёт.','wg-fleet-note'),instructions,pre,copy,notice);
+    return box;
+  }
+
   function nodeCard(initial,canManage,done,alive){
-    let row=initial;
+    let row=initial,shownSecret=null,revokeGuard=null,probeActions=null,pendingEnrollment=null;
     const tile=el('article',undefined,'wg-fleet-card');tile.dataset.nodeId=row.id;
     const head=el('div',undefined,'wg-fleet-card-heading'),identity=el('div'),name=el('h3'),domain=el('span',undefined,'wg-fleet-domain'),state=el('span',undefined,'wg-fleet-pill');
     identity.append(name,domain);head.append(identity,state);
     const health=el('p',undefined,'wg-fleet-health'),detail=el('p',undefined,'wg-fleet-health-detail');
     const facts=el('dl',undefined,'wg-fleet-facts'),capacityBox=el('div',undefined,'wg-fleet-capacity'),capacityLabel=el('span'),meter=el('meter');meter.min=0;meter.max=1;meter.setAttribute('aria-label','Заполнение сервера');capacityBox.append(capacityLabel,meter);
     const problem=el('p',undefined,'wg-fleet-error'),editor=el('div',undefined,'wg-fleet-editor'),status=feedback();
-    tile.append(head,health,detail,facts,capacityBox,problem);
+    const readinessBox=el('section',undefined,'wg-fleet-readiness'),observerBox=el('section',undefined,'wg-fleet-observer');
+    function replaceEditor(...children){editor.querySelectorAll('input[type=password]').forEach(node=>{node.value='';});shownSecret=null;revokeGuard=null;editor.replaceChildren(...children);}
+    tile.append(head,readinessBox,health,detail,observerBox,facts,capacityBox,problem);
     function paint(next){
-      row=next;name.textContent=row.name||'Сервер';domain.textContent=[row.location,row.domain||'Домен ещё не назначен'].filter(Boolean).join(' · ');
+      row=next;
+      if(shownSecret&&(!row.observer?.registered||row.observer.status==='configuration_changed'||row.observer.status==='revoked'||row.observer.probe_id!==shownSecret.probe_id||row.observer.generation!==shownSecret.generation))replaceEditor();
+      if(revokeGuard&&!revokeGuard.matches(revokeGuard.target)){revokeGuard.confirm.disabled=true;revokeGuard.notice.textContent='Наблюдатель уже изменился. Откройте отзыв заново.';}
+      paintReadiness(readinessBox,row);paintObserver(observerBox,row);delete tile.dataset.snapshotStale;
+      if(probeActions)probeActions.refresh();
+      name.textContent=row.name||'Сервер';domain.textContent=[row.location,row.domain||'Домен ещё не назначен'].filter(Boolean).join(' · ');
       state.textContent=row.archived?'Архив':states[row.state]||'Состояние уточняется';state.dataset.state=row.archived?'archived':row.state||'unknown';
       tile.dataset.archived=String(!!row.archived);
-      if(row.archived){editor.querySelectorAll('input[type=password]').forEach(node=>{node.value='';});editor.replaceChildren();}
+      if(row.archived)replaceEditor();
       health.dataset.health=row.health||'unknown';
       health.textContent=((({ok:'Панель отвечает',error:'Проверка панели не прошла',unknown:'Панель ещё не проверена'})[row.health])||'Состояние панели неизвестно')+' · '+when(row.api_checked_at);
       const dns=({pending:'DNS ожидает настройки',ready:'DNS настроен',error:'Ошибка DNS',unconfigured:'DNS не настроен'})[row.dns_state]||'DNS не проверен';
@@ -175,16 +252,16 @@ window.pushokWgFleet = (() => {
         catch(error){if(alive()){status.textContent=error.message;status.classList.add('wg-fleet-error');}}
         finally{check.disabled=false;}
       });
-      const edit=action('Изменить',()=>{editor.replaceChildren(connectionForm({...row},done,()=>editor.replaceChildren(),alive));});
+      const edit=action('Изменить',()=>{replaceEditor(connectionForm({...row},done,()=>replaceEditor(),alive));});
       const mode=action('Режим',()=>{
         const base={...row},form=el('form',undefined,'wg-fleet-form'),select=el('select'),notice=feedback();
-        for(const [key,label] of Object.entries(states)){const item=el('option',label);item.value=key;select.append(item);}select.value=base.state;
+        for(const [key,label] of Object.entries(states)){const item=el('option',label);item.value=key;if(key==='active')item.disabled=base.readiness?.can_activate!==true;select.append(item);}select.value=base.state;
         const submit=el('button','Применить режим','ui-button');submit.type='submit';const sendState=mutation();
         form.append(field('Режим сервера',select),el('p','Активный узел получает новые подключения после проверки. Для переноса существующих выберите «Перенести пользователей».','wg-fleet-note'),submit,notice);
-        form.onsubmit=async event=>{event.preventDefault();if(submit.disabled||!alive())return;submit.disabled=true;notice.textContent='Применяем режим…';
+        form.onsubmit=async event=>{event.preventDefault();if(submit.disabled||!alive())return;if(select.value==='active'&&row.readiness?.can_activate!==true){notice.textContent='Сначала устраните причины, указанные в готовности узла.';return;}submit.disabled=true;notice.textContent='Применяем режим…';
           try{const result=await sendState('state',{id:base.id,version:base.version,state:select.value});if(alive())await done(result,'Режим сервера обновлён.');}
           catch(error){if(alive())notice.textContent=error.message;}finally{submit.disabled=false;}};
-        editor.replaceChildren(form);
+        replaceEditor(form);
       });
       const drain=action('Перенести пользователей',()=>{
         const base={...row},form=el('form',undefined,'wg-fleet-form'),hours=integer(24,1,720),lost=input('', 'checkbox'),notice=feedback();
@@ -194,30 +271,92 @@ window.pushokWgFleet = (() => {
         form.onsubmit=async event=>{event.preventDefault();if(submit.disabled||!alive()||!form.reportValidity())return;submit.disabled=true;notice.textContent='Ставим перенос в очередь…';
           try{const result=await sendDrain('drain',{id:base.id,version:base.version,deadline_hours:Number(hours.value),lost:lost.checked});if(alive())await done(result,phases[result.operation.state]||'Перенос принят. Следите за состоянием операции.');}
           catch(error){if(alive())notice.textContent=error.message;}finally{submit.disabled=false;}};
-        editor.replaceChildren(form);
+        replaceEditor(form);
       });
-      const enroll=action('Подключить проверку трафика',async()=>{
-        if(!alive()||enroll.disabled)return;const before={...row};enroll.disabled=true;status.textContent='Создаём доступ для узла проверки…';
+
+      let sendEnroll=mutation();const sendRevoke=mutation(),sendSetup=mutation();
+      let observerBusy=false;
+      function currentObserver(target){return row.observer?.registered===true&&row.observer.status!=='revoked'&&row.version===target.version&&
+        row.observer.probe_id===target.probe_id&&row.observer.generation===target.generation;}
+      function refreshProbeActions(){
+        const available=!!row.observer&&!row.archived;
+        enroll.disabled=!available||observerBusy;setupButton.disabled=!available||observerBusy||row.observer?.registered!==true;
+        revoke.disabled=setupButton.disabled;cancelRetry.hidden=!pendingEnrollment||observerBusy;
+        enroll.textContent=pendingEnrollment?'Повторить получение доступа':row.observer?.registered?'Заменить доступ проверки':'Подключить проверку трафика';
+      }
+      async function performEnrollment(){
+        if(!alive()||observerBusy||!pendingEnrollment)return;
+        observerBusy=true;refreshProbeActions();status.textContent='Получаем доступ для наблюдателя…';status.classList.remove('wg-fleet-error');
+        let result;
         try{
-          const credentials=await api('wg-fleet/probes/enroll',{method:'POST',data:{id:before.id,version:before.version}});
-          if(!alive())return;
-          if(typeof credentials.token!=='string'||!credentials.token||typeof credentials.probe_id!=='string')throw new Error('wg_fleet_change_unconfirmed');
-          if(numeric(credentials.server_version))row={...row,version:credentials.server_version};
-          const box=el('div',undefined,'wg-fleet-form'),secret=input(credentials.token,'password');secret.readOnly=true;secret.autocomplete='off';
-          const message=feedback(),copy=action('Скопировать реквизиты проверки',async()=>{
-            try{await navigator.clipboard.writeText(JSON.stringify({server_id:credentials.server_id,server_version:credentials.server_version,probe_id:credentials.probe_id,generation:credentials.generation,token:secret.value},null,2));message.textContent='Реквизиты скопированы.';}
-            catch{message.textContent='Не удалось скопировать. Выделите и скопируйте секрет вручную.';secret.focus();secret.select();}
+          result=await sendEnroll('probe_enroll',pendingEnrollment,value=>{
+            const entry=value?.enrollment,node=value?.node,template=publicSetup(value?.setup)?.config_template;
+            return node?.id===pendingEnrollment.id&&entry?.server_id===node.id&&Number.isInteger(entry.server_version)&&entry.server_version===node.version&&
+              typeof entry.probe_id==='string'&&Number.isInteger(entry.generation)&&entry.generation>0&&node.observer?.registered===true&&
+              entry.probe_id===node.observer.probe_id&&entry.generation===node.observer.generation&&
+              typeof entry.token==='string'&&/^[a-zA-Z0-9_-]{32,200}$/.test(entry.token)&&!!template&&
+              ['server_id','server_version','probe_id','generation'].every(key=>template[key]===entry[key]);
           });
-          box.append(el('h3','Доступ для независимой проверки'),el('p','Секрет выдаётся один раз. Сохраните реквизиты на узле проверки и настройте агент. Повторная выдача заменяет предыдущий доступ.','wg-fleet-note'),
-            el('p','Сервер: '+credentials.server_id+' · проверка: '+credentials.probe_id+' · поколение: '+credentials.generation,'wg-fleet-note'),field('Секрет проверки',secret),copy,
-            action('Закрыть реквизиты',()=>{secret.value='';editor.replaceChildren();}),message);
-          editor.replaceChildren(box);status.textContent='Доступ создан. Подтверждение трафика появится после реальной проверки.';
-        }catch(error){if(alive())status.textContent=messages[aliases[error.message]||error.message]||messages.wg_fleet_change_unconfirmed;}
-        finally{enroll.disabled=false;}
+          if(!alive())return;
+          const entry=result.enrollment,identity={server_id:entry.server_id,server_version:entry.server_version,probe_id:entry.probe_id,generation:entry.generation};
+          pendingEnrollment=null;paint(result.node);replaceEditor();
+          const box=el('div',undefined,'wg-fleet-form'),secret=input(entry.token,'password');secret.readOnly=true;secret.autocomplete='off';
+          delete entry.token;shownSecret={probe_id:identity.probe_id,generation:identity.generation};
+          const message=feedback(),copy=action('Скопировать реквизиты проверки',async()=>{
+            if(!alive()||!secret.value)return;
+            try{await navigator.clipboard.writeText(JSON.stringify({...identity,token:secret.value},null,2));if(alive()&&secret.isConnected)message.textContent='Реквизиты скопированы.';}
+            catch{if(alive()&&secret.isConnected){message.textContent='Не удалось скопировать. Выделите и скопируйте секрет вручную.';secret.focus();secret.select();}}
+          });
+          box.append(el('h3','Доступ для независимой проверки'),el('p','Сохраните реквизиты на узле проверки. После закрытия секрет не показывается в списке серверов.','wg-fleet-note'),
+            field('Секрет проверки',secret),copy,setupPanel(result.setup,alive),action('Закрыть реквизиты',()=>replaceEditor()),message);
+          editor.replaceChildren(box);status.textContent='Доступ создан. Ожидается реальная проверка трафика.';
+        }catch(error){if(alive()){status.textContent=error.message;status.classList.add('wg-fleet-error');}}
+        finally{if(result?.enrollment)delete result.enrollment.token;observerBusy=false;if(alive())refreshProbeActions();}
+      }
+      const enroll=action('Подключить проверку трафика',()=>{
+        if(!alive()||enroll.disabled)return;
+        if(pendingEnrollment){void performEnrollment();return;}
+        const base={id:row.id,version:row.version};
+        if(row.observer?.registered){
+          const target={...base,probe_id:row.observer.probe_id,generation:row.observer.generation},form=el('div',undefined,'wg-fleet-form'),notice=feedback();
+          const confirm=action('Выдать новый доступ',()=>{if(!alive()||!currentObserver(target)){notice.textContent='Наблюдатель уже изменился. Обновите состояние.';return;}
+            pendingEnrollment=base;void performEnrollment();});
+          form.append(el('p','Предыдущий доступ перестанет принимать отчёты. Подключите наблюдатель с новыми реквизитами.','wg-fleet-note'),confirm,action('Отмена',()=>replaceEditor()),notice);
+          replaceEditor(form);
+        }else{pendingEnrollment=base;void performEnrollment();}
       });
-      tools.append(check,edit,mode,drain,enroll);tile.append(tools,status,editor);
+      const setupButton=action('Настройка наблюдателя',async()=>{
+        if(!alive()||setupButton.disabled)return;observerBusy=true;refreshProbeActions();status.textContent='Получаем шаблон настройки…';
+        try{const result=await sendSetup('probe_setup',{id:row.id,version:row.version},value=>!!publicSetup(value?.setup));
+          if(alive()){replaceEditor(setupPanel(result.setup,alive),action('Закрыть настройку',()=>replaceEditor()));editor.querySelector('details').open=true;status.textContent='Шаблон получен. Доступ наблюдателя не изменён.';}}
+        catch(error){if(alive())status.textContent=error.message;}
+        finally{observerBusy=false;if(alive())refreshProbeActions();}
+      });
+      const revoke=action('Отозвать доступ проверки',()=>{
+        if(!alive()||revoke.disabled)return;
+        const target={id:row.id,version:row.version,probe_id:row.observer.probe_id,generation:row.observer.generation};
+        const form=el('div',undefined,'wg-fleet-form'),notice=feedback(),confirm=action('Подтвердить отзыв',async()=>{
+          if(!alive()||confirm.disabled)return;
+          if(!currentObserver(target)){notice.textContent='Наблюдатель уже изменился. Откройте отзыв заново.';confirm.disabled=true;return;}
+          observerBusy=true;refreshProbeActions();confirm.disabled=true;notice.textContent='Отзываем доступ…';
+          try{const result=await sendRevoke('probe_revoke',target,value=>value?.node?.id===target.id&&
+              (value.node.observer?.registered===false||(value.node.observer?.registered===true&&
+                (value.node.observer.probe_id!==target.probe_id||value.node.observer.generation!==target.generation))));
+            if(alive()){paint(result.node);replaceEditor();status.textContent=result.node.observer.registered?
+              'Предыдущий отзыв завершён. Сейчас подключён другой наблюдатель; его доступ сохранён.':
+              'Доступ наблюдателя отозван. Для новых проверок подключите его заново.';}}
+          catch(error){if(alive())notice.textContent=error.message;}
+          finally{observerBusy=false;if(alive()){refreshProbeActions();confirm.disabled=!currentObserver(target);}}
+        });
+        form.append(el('p','Наблюдатель перестанет отправлять отчёты. Новые подключения требуют подтверждённой свежей проверки узла.','wg-fleet-note'),confirm,action('Отмена',()=>replaceEditor()),notice);
+        replaceEditor(form);revokeGuard={target,confirm,notice,matches:currentObserver};
+      });
+      const cancelRetry=action('Отменить повтор',()=>{pendingEnrollment=null;sendEnroll=mutation();status.textContent='Повтор отменён. Проверьте текущее состояние наблюдателя.';refreshProbeActions();});
+      probeActions={refresh:refreshProbeActions};
+      tools.append(check,edit,mode,drain,enroll,setupButton,revoke,cancelRetry);tile.append(tools,status,editor);
     }
-    paint(initial);return {tile,paint};
+    function markStale(){tile.dataset.snapshotStale='true';readinessBox.dataset.ready='unknown';const title=readinessBox.querySelector('h4');if(title)title.textContent='Статус требует обновления';}
+    paint(initial);return {tile,paint,markStale};
   }
 
   function renderOperations(host,operations,nodes,canManage,done,alive){
@@ -283,7 +422,7 @@ window.pushokWgFleet = (() => {
       content.append(nodes,operations,live);
       const cards=new Map();
       function updateSnapshot(next){
-        summary.replaceChildren(fact('Всего узлов',String(next.nodes.length)),fact('Панель отвечает',String(next.nodes.filter(node=>node.health==='ok').length)),fact('Активных',String(next.nodes.filter(node=>node.state==='active').length)));
+        summary.replaceChildren(fact('Всего узлов',String(next.nodes.length)),fact('Панель отвечает',String(next.nodes.filter(node=>node.health==='ok').length)),fact('Готовы к выдаче',String(next.nodes.filter(node=>node.readiness?.eligible_for_new===true).length)));
         for(const row of next.nodes){
           if(cards.has(row.id))cards.get(row.id).paint(row);
           else{const card=nodeCard(row,canManage,done,alive);cards.set(row.id,card);nodes.append(card.tile);}
@@ -300,7 +439,7 @@ window.pushokWgFleet = (() => {
         if(document.hidden||polling){pollTimer=setTimeout(poll,12000);return;}
         polling=true;
         try{const next=await fleetApi('/vpn/fleet');if(alive()){if(next.can_manage!==data.can_manage){await show(target);return;}updateSnapshot(next);live.textContent='';live.classList.remove('wg-fleet-warning');}}
-        catch(error){if(alive()){live.textContent='Автообновление приостановлено: '+error.message;live.classList.add('wg-fleet-warning');}}
+        catch(error){if(alive()){for(const card of cards.values())card.markStale();live.textContent='Автообновление приостановлено: '+error.message;live.classList.add('wg-fleet-warning');}}
         finally{polling=false;if(alive())pollTimer=setTimeout(poll,12000);}
       };
       pollTimer=setTimeout(poll,12000);

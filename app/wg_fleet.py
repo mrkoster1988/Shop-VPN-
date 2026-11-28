@@ -164,7 +164,12 @@ def counts(conn, sid, now=None):
 
 
 def candidates(conn, *, exclude=(), now=None, guest=False):
-    """Ordered strict minimum selection, random among exact ties only."""
+    """Technical admission, strict minimum selection and exact random ties.
+
+    The caller owns the global allocation policy; previously accepted work and
+    revocation must retain their existing behavior when that switch is off.
+    """
+    from . import wg_fleet_readiness as readiness
     now = int(time.time()) if now is None else now
     rows = []
     for raw in conn.execute("""SELECT s.*,COALESCE(r.accept_new,1) AS accept_new,
@@ -173,18 +178,12 @@ def candidates(conn, *, exclude=(), now=None, guest=False):
         LEFT JOIN server_routing_nodes r ON r.server_id=s.id
         WHERE s.protocol='wg' AND s.state='active'"""):
         row = dict(raw)
-        if row['id'] in exclude or row['archived'] or not row['accept_new']:
+        if row['id'] in exclude:
             continue
-        if row['domain'] and row['dns_state'] != 'ready':
+        admission = readiness.evaluate(conn, row, now=now, include_policy=False)
+        if not admission['eligible_for_new']:
             continue
-        try:
-            profile = servers.decode(row)
-        except Exception:
-            continue
-        if (profile.get('api') != 'wgdashboard' or not profile.get('schedule_expiry')
-                or not profile.get('panel_timezone')):
-            continue
-        dedicated=profile.get('configuration') == servers.GUEST_CONFIGURATION
+        dedicated = admission['configuration_scope'] == 'guest'
         if guest is not None and dedicated != guest:
             continue
         row.update(counts(conn, row['id'], now))

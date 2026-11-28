@@ -7,17 +7,21 @@ import re
 import secrets
 import time
 import uuid
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from . import config as c, providers, servers, service, wg_fleet as fleet
 from . import wg_fleet_health as health
+from . import wg_fleet_readiness as readiness
 from .db import db
 from .security import admin
 
 router = APIRouter(prefix='/api/admin/wg-fleet')
-MUTATIONS = frozenset(('create','update','check','state','drain','retry','policy'))
+MUTATIONS = frozenset(('create','update','check','state','drain','retry','policy','probe_enroll','probe_revoke'))
+DEVELOPER_ACTIONS = MUTATIONS | {'probe_setup'}
+ENROLLMENT_RECEIPT = 'encrypted-probe-enrollment-v1'
 
 
 class Fields(BaseModel):
@@ -69,6 +73,17 @@ class Envelope(Command):
     actor_role: str
 
 
+class ProbeNode(BaseModel):
+    model_config = {'extra': 'forbid'}
+    id: str = Field(min_length=1,max_length=100)
+    version: int = Field(ge=1,strict=True)
+
+
+class ProbeRevoke(ProbeNode):
+    probe_id: str = Field(min_length=1,max_length=100)
+    generation: int = Field(ge=1,strict=True)
+
+
 def snapshot(conn, *, developer=False):
     nodes = []
     for raw in conn.execute("""SELECT s.*,n.domain,n.endpoint_ip,n.dns_state,
@@ -76,7 +91,11 @@ def snapshot(conn, *, developer=False):
         LEFT JOIN wg_fleet_nodes n ON n.server_id=s.id WHERE s.protocol='wg'
         ORDER BY s.created,s.id"""):
         row = dict(raw)
-        if servers.decode(row).get('api') != 'wgdashboard':
+        try:
+            profile = servers.decode(row)
+        except Exception:
+            profile = {}
+        if profile.get('api') != 'wgdashboard' and not row['domain']:
             continue
         counts = fleet.counts(conn, row['id'])
         state = health.health_summary(conn, row['id'], row['version'])
@@ -92,9 +111,10 @@ def snapshot(conn, *, developer=False):
             'load_score': score,
             'occupied': counts['occupied'] + counts['reserved'],
             'primary_count': counts['primary_count'], 'standby_count': counts['standby_count'],
+            'readiness': readiness.evaluate(conn,row),
+            'observer': readiness.observer(conn,row['id'],row['version']),
         })
         if developer:
-            profile = servers.decode(row)
             item['settings'] = {key: profile.get(key) for key in ('api','url','configuration','schedule_expiry','panel_timezone')}
             item['settings']['token_configured'] = bool(profile.get('token'))
         nodes.append(item)
@@ -130,15 +150,17 @@ def _load_node(conn, payload):
 
 
 def _activate(conn, row):
-    meta = conn.execute('SELECT * FROM wg_fleet_nodes WHERE server_id=?', (row['id'],)).fetchone()
-    if meta and meta['archived']:
+    blockers = readiness.evaluate(conn,row)['activation_blockers']
+    if 'archived' in blockers:
         raise HTTPException(409, 'Сервер архивирован. Для новой машины добавьте новый узел.')
-    if meta and meta['domain'] and meta['dns_state'] != 'ready':
+    if any(code.startswith('dns_') for code in blockers):
         raise HTTPException(409, 'Сначала подтвердите DNS WireGuard.')
-    if row['health'] != 'ok' or not health.health_summary(conn, row['id'], row['version'])['healthy']:
-        raise HTTPException(409, 'Нужны успешная проверка API и свежая проверка трафика WireGuard.')
-    if conn.execute("SELECT 1 FROM wg_fleet_operations WHERE source_server_id=? AND state!='completed'", (row['id'],)).fetchone():
+    if 'operation_pending' in blockers:
         raise HTTPException(409, 'Сначала завершите перенос и отзыв прежних подключений.')
+    if 'profile_invalid' in blockers or 'expiry_unconfigured' in blockers:
+        raise HTTPException(409, 'Для узла нужен WGDashboard с заданием окончания доступа и часовым поясом.')
+    if blockers:
+        raise HTTPException(409, 'Нужны успешная проверка API и свежая проверка трафика WireGuard.')
 
 
 def _profile(settings):
@@ -146,6 +168,134 @@ def _profile(settings):
     if profile.get('api')!='wgdashboard' or not profile.get('schedule_expiry') or not profile.get('panel_timezone'):
         raise HTTPException(422, 'Для узла нужен WGDashboard с заданием окончания доступа и часовым поясом.')
     return profile
+
+
+def _probe_tls():
+    if not c.SECURE_COOKIE or urlsplit(c.PUBLIC_URL).scheme != 'https':
+        raise HTTPException(409,'Передача ключа проверки требует HTTPS.')
+
+
+def _probe_setup(conn, row):
+    """An intentionally incomplete template, never an assertion of traffic."""
+    _probe_tls()
+    registration = conn.execute('SELECT * FROM wg_fleet_probes WHERE server_id=?', (row['id'],)).fetchone()
+    token = conn.execute('SELECT probe_id FROM wg_fleet_probe_tokens WHERE server_id=?', (row['id'],)).fetchone()
+    meta = conn.execute('SELECT archived FROM wg_fleet_nodes WHERE server_id=?', (row['id'],)).fetchone()
+    if (not registration or registration['revoked_at'] is not None
+            or not token or token['probe_id'] != registration['probe_id'] or (meta and meta['archived'])):
+        raise HTTPException(409,'wg_fleet_observer_inactive')
+    if registration['server_version'] != row['version']:
+        raise HTTPException(409,'wg_fleet_observer_changed')
+    report_url = c.PUBLIC_URL.rstrip('/') + '/api/admin/wg-fleet/probes/report'
+    return {
+        'schema_version': 1,
+        'report_url': report_url,
+        'assignment_url': c.PUBLIC_URL.rstrip('/') + '/api/admin/wg-fleet/probes/assignment',
+        'config_template': {
+            'schema_version': 1, 'server_id': row['id'], 'server_version': row['version'],
+            'probe_id': registration['probe_id'], 'generation': registration['generation'],
+            'namespace': '<EXISTING_PROBE_NAMESPACE>', 'interface': '<EXISTING_WG_INTERFACE>',
+            'server_public_key': '<WG_SERVER_PUBLIC_KEY>', 'dns_server': '<DNS_IP>',
+            'https_url': '<HTTPS_CONTROL_URL>', 'https_status': 200,
+            'bandwidth_capacity_bps': '<MEASURED_CHANNEL_CAPACITY_BPS>',
+            'metrics_ssh': {
+                'host': '<METRICS_SSH_HOST>', 'port': 22, 'user': '<METRICS_SSH_USER>',
+                'private_key_file': '<PRIVATE_SSH_KEY_FILE>',
+                'known_hosts_file': '<PINNED_KNOWN_HOSTS_FILE>', 'interface': '<SERVER_NETWORK_INTERFACE>',
+            },
+            'report_url': report_url, 'token_file': '<PRIVATE_PROBE_TOKEN_FILE>',
+            'state_file': '<PERSISTENT_SEQUENCE_STATE_FILE>',
+        },
+        'required_inputs': [
+            'namespace','interface','server_public_key','dns_server','https_url','bandwidth_capacity_bps',
+            'metrics_ssh.host','metrics_ssh.user','metrics_ssh.private_key_file',
+            'metrics_ssh.known_hosts_file','metrics_ssh.interface','token_file','state_file',
+        ],
+        'instructions': [
+            'Заполните поля шаблона фактическими параметрами отдельного технического peer на внешнем хосте мониторинга.',
+            'Namespace и WireGuard-интерфейс должны быть заранее подготовлены; шаблон не создаёт туннель и не меняет маршруты.',
+            'Сохраните токен отдельно в приватном файле 0600. Не помещайте токен, SSH-ключ или WG private key в этот шаблон.',
+            'Сохраняйте файл sequence при каждом перезапуске и повторной установке того же наблюдателя.',
+            'Настройте периодический запуск по docs/WG-FLEET-PROBE.md; готовность появится после свежего успешного отчёта.',
+        ],
+    }
+
+
+def _enroll_probe(conn, payload):
+    data = ProbeNode.model_validate(payload)
+    _probe_tls()
+    row = _load_node(conn,data.model_dump())
+    _version(payload,row)
+    meta = conn.execute('SELECT archived FROM wg_fleet_nodes WHERE server_id=?', (row['id'],)).fetchone()
+    if meta and meta['archived']:
+        raise HTTPException(409,'Сервер архивирован. Для новой машины добавьте новый узел.')
+    old = conn.execute('SELECT generation FROM wg_fleet_probes WHERE server_id=?', (row['id'],)).fetchone()
+    token, probe_id = secrets.token_urlsafe(48), str(uuid.uuid4())
+    enrollment = health.register_probe(conn,row['id'],row['version'],probe_id,old['generation']+1 if old else 1)
+    conn.execute('DELETE FROM wg_fleet_failures WHERE server_id=?', (row['id'],))
+    conn.execute('''INSERT INTO wg_fleet_probe_tokens VALUES (?,?,?,?)
+        ON CONFLICT(server_id) DO UPDATE SET probe_id=excluded.probe_id,
+        token_hash=excluded.token_hash,created=excluded.created''',
+        (row['id'],probe_id,hashlib.sha256(token.encode()).hexdigest(),int(time.time())))
+    return {'node':_node(conn,row['id']), 'enrollment':{**enrollment,'token':token},
+            'setup':_probe_setup(conn,row)}
+
+
+def _revoke_probe(conn, payload):
+    data = ProbeRevoke.model_validate(payload)
+    row = _load_node(conn,data.model_dump())
+    _version(payload,row)
+    current = conn.execute('SELECT * FROM wg_fleet_probes WHERE server_id=?', (row['id'],)).fetchone()
+    if not current or current['probe_id'] != data.probe_id or current['generation'] != data.generation:
+        raise HTTPException(409,'wg_fleet_observer_changed')
+    health.revoke_probe(conn,row['id'],data.probe_id,data.generation)
+    conn.execute('DELETE FROM wg_fleet_probe_tokens WHERE server_id=?', (row['id'],))
+    conn.execute('DELETE FROM wg_fleet_failures WHERE server_id=?', (row['id'],))
+    return {'node':_node(conn,row['id'])}
+
+
+def _stored_response(action, result):
+    if action == 'probe_enroll':
+        return json.dumps({'receipt_format':ENROLLMENT_RECEIPT,
+                           'ciphertext':c.encrypt(json.dumps(result))})
+    return json.dumps(result)
+
+
+def _cached_response(conn, data, fingerprint, cached):
+    if not hmac.compare_digest(cached['fingerprint'],fingerprint):
+        raise HTTPException(409,'Этот request_id уже использован для другого действия.')
+    if data.action == 'probe_enroll':
+        _probe_tls()
+        try:
+            receipt = json.loads(cached['response'])
+            if receipt.get('receipt_format') != ENROLLMENT_RECEIPT:
+                raise ValueError('UnknownReceipt')
+            result = json.loads(c.decrypt(receipt['ciphertext']))
+            enrollment = result['enrollment']
+            sid, probe_id, generation = (enrollment[key] for key in ('server_id','probe_id','generation'))
+            token_hash = hashlib.sha256(enrollment['token'].encode()).hexdigest()
+        except Exception:
+            raise HTTPException(409,'wg_fleet_observer_receipt_unavailable') from None
+        row = conn.execute("SELECT * FROM servers WHERE id=? AND protocol='wg'", (sid,)).fetchone()
+        registration = conn.execute('SELECT * FROM wg_fleet_probes WHERE server_id=?', (sid,)).fetchone()
+        token = conn.execute('SELECT * FROM wg_fleet_probe_tokens WHERE server_id=?', (sid,)).fetchone()
+        meta = conn.execute('SELECT archived FROM wg_fleet_nodes WHERE server_id=?', (sid,)).fetchone()
+        if (not row or not registration or registration['revoked_at'] is not None
+                or registration['probe_id'] != probe_id or registration['generation'] != generation
+                or registration['server_version'] != row['version']
+                or not token or token['probe_id'] != probe_id
+                or not hmac.compare_digest(token['token_hash'],token_hash) or (meta and meta['archived'])):
+            raise HTTPException(409,'wg_fleet_observer_receipt_unavailable')
+        # Metadata-only edits rebase the same identity. Re-export current metadata
+        # while keeping the acknowledged token and generation exactly unchanged.
+        return {'node':_node(conn,sid),
+                'enrollment':{**enrollment,'server_version':row['version']},
+                'setup':_probe_setup(conn,dict(row))}
+    if data.action == 'probe_revoke':
+        # A completed request is a no-op even if a replacement was enrolled.
+        # Returning its current safe snapshot avoids hiding that replacement.
+        return {'node':_node(conn,_required_id(data.payload))}
+    return json.loads(cached['response'])
 
 
 def _create(conn, payload):
@@ -221,6 +371,15 @@ def _execute(conn, action, payload):
         return _create(conn,payload)
     if action=='update':
         return _update(conn,payload)
+    if action=='probe_enroll':
+        return _enroll_probe(conn,payload)
+    if action=='probe_revoke':
+        return _revoke_probe(conn,payload)
+    if action=='probe_setup':
+        data = ProbeNode.model_validate(payload)
+        row = _load_node(conn,data.model_dump())
+        _version(payload,row)
+        return {'setup':_probe_setup(conn,row)}
     if action=='migration':
         return {'operation':fleet.operation(conn,_required_id(payload))}
     if action=='retry':
@@ -258,9 +417,9 @@ def _execute(conn, action, payload):
 
 
 async def command(data, actor, *, developer):
-    if data.action in MUTATIONS and not developer:
+    if data.action in DEVELOPER_ACTIONS and not developer:
         raise HTTPException(403, 'Управление узлами доступно разработчику.')
-    if data.action not in MUTATIONS | {'snapshot','migration'}:
+    if data.action not in MUTATIONS | {'snapshot','migration','probe_setup'}:
         raise HTTPException(422, 'Неизвестное действие.')
     if data.action in MUTATIONS and data.request_id is None:
         raise HTTPException(422, 'Для действия требуется request_id UUID.')
@@ -268,11 +427,12 @@ async def command(data, actor, *, developer):
     rid = str(data.request_id) if data.request_id else None
     async with service.lock:
         with db() as conn:
+            # A receipt must be checked against one consistent registration;
+            # concurrent enrollment in another worker cannot race its replay.
+            conn.execute('BEGIN IMMEDIATE')
             cached = conn.execute('SELECT fingerprint,response FROM wg_fleet_requests WHERE actor=? AND request_id=?', (actor,rid)).fetchone() if rid else None
             if cached:
-                if not hmac.compare_digest(cached['fingerprint'],fingerprint):
-                    raise HTTPException(409,'Этот request_id уже использован для другого действия.')
-                return json.loads(cached['response'])
+                return _cached_response(conn,data,fingerprint,cached)
         check = None
         if data.action=='check':
             with db() as conn:
@@ -289,9 +449,7 @@ async def command(data, actor, *, developer):
                 # Protect also against a second process using the same bridge.
                 cached = conn.execute('SELECT fingerprint,response FROM wg_fleet_requests WHERE actor=? AND request_id=?', (actor,rid)).fetchone() if rid else None
                 if cached:
-                    if cached['fingerprint']!=fingerprint:
-                        raise HTTPException(409,'Этот request_id уже использован.')
-                    return json.loads(cached['response'])
+                    return _cached_response(conn,data,fingerprint,cached)
                 if data.action=='snapshot':
                     result = snapshot(conn,developer=developer)
                 elif check:
@@ -302,7 +460,7 @@ async def command(data, actor, *, developer):
                 else:
                     result = _execute(conn,data.action,data.payload)
                 if data.action in MUTATIONS:
-                    conn.execute('INSERT INTO wg_fleet_requests VALUES (?,?,?,?,?)', (actor,rid,fingerprint,json.dumps(result),int(time.time())))
+                    conn.execute('INSERT INTO wg_fleet_requests VALUES (?,?,?,?,?)', (actor,rid,fingerprint,_stored_response(data.action,result),int(time.time())))
                     target = data.payload.get('id') or result.get('node',{}).get('id')
                     conn.execute('INSERT INTO wg_fleet_audit(actor,action,target,created) VALUES (?,?,?,?)', (actor,data.action,target,int(time.time())))
                 return result
@@ -318,12 +476,14 @@ async def get_fleet(actor=Depends(admin)):
 
 
 @router.post('/commands')
-async def local_command(data: Command, actor=Depends(admin)):
+async def local_command(data: Command, response: Response, actor=Depends(admin)):
+    response.headers['Cache-Control'] = 'private, no-store'
     return await command(data,'shop:'+str(actor.get('id','owner')),developer=actor.get('role')=='owner')
 
 
 @router.post('/bridge')
-async def bridge(request: Request):
+async def bridge(request: Request, response: Response):
+    response.headers['Cache-Control'] = 'private, no-store'
     raw = await request.body()
     if len(raw)>16384:
         raise HTTPException(413,'Слишком большой запрос.')
@@ -347,39 +507,26 @@ async def bridge(request: Request):
     return await command(data,'miniapp:'+str(data.actor),developer=data.actor_role=='developer')
 
 
-class Enrollment(BaseModel):
-    model_config={'extra':'forbid'}
-    id: str = Field(min_length=1,max_length=100)
-    version: int = Field(ge=1,strict=True)
+class Enrollment(ProbeNode):
+    request_id: uuid.UUID | None = None
 
 
 @router.post('/probes/enroll')
-async def enroll(data: Enrollment, actor=Depends(admin)):
-    if actor.get('role')!='owner':
-        raise HTTPException(403,'Регистрация проверки доступна разработчику.')
-    if not c.SECURE_COOKIE:
-        raise HTTPException(409,'Передача ключа проверки требует HTTPS.')
-    async with service.lock:
-        with db() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            node=_load_node(conn,data.model_dump())
-            _version(data.model_dump(),node)
-            old=conn.execute('SELECT generation FROM wg_fleet_probes WHERE server_id=?',(node['id'],)).fetchone()
-            token,probe_id=secrets.token_urlsafe(48),str(uuid.uuid4())
-            enrollment=health.register_probe(conn,node['id'],node['version'],probe_id,old['generation']+1 if old else 1)
-            conn.execute('DELETE FROM wg_fleet_failures WHERE server_id=?',(node['id'],))
-            conn.execute('''INSERT INTO wg_fleet_probe_tokens VALUES (?,?,?,?)
-                ON CONFLICT(server_id) DO UPDATE SET probe_id=excluded.probe_id,
-                token_hash=excluded.token_hash,created=excluded.created''',
-                (node['id'],probe_id,hashlib.sha256(token.encode()).hexdigest(),int(time.time())))
-            return {**enrollment,'token':token}
+async def enroll(data: Enrollment, response: Response, actor=Depends(admin)):
+    response.headers['Cache-Control'] = 'private, no-store'
+    result = await command(Command(action='probe_enroll',payload=data.model_dump(exclude={'request_id'}),
+                                   request_id=data.request_id or uuid.uuid4()),
+                           'shop:'+str(actor.get('id','owner')),developer=actor.get('role')=='owner')
+    return {**result['enrollment'],'setup':result['setup']}
 
 
 def _probe_auth(conn,request):
     header=request.headers.get('authorization','')
     if not header.startswith('Bearer ') or not 32<=len(header[7:])<=200:
         raise HTTPException(401,'Недействительный ключ проверки.')
-    row=conn.execute('SELECT * FROM wg_fleet_probe_tokens WHERE token_hash=?',
+    row=conn.execute('''SELECT t.* FROM wg_fleet_probe_tokens t
+        JOIN wg_fleet_probes p ON p.server_id=t.server_id AND p.probe_id=t.probe_id
+        WHERE token_hash=? AND p.revoked_at IS NULL''',
                      (hashlib.sha256(header[7:].encode()).hexdigest(),)).fetchone()
     if row is None:
         raise HTTPException(401,'Недействительный ключ проверки.')
@@ -392,7 +539,7 @@ async def probe_assignment(request: Request):
         source=_probe_auth(conn,request)
         row=conn.execute('SELECT server_id,server_version,probe_id,generation FROM wg_fleet_probes WHERE server_id=?', (source['server_id'],)).fetchone()
         node=conn.execute('SELECT version FROM servers WHERE id=?',(source['server_id'],)).fetchone()
-        if not row or row['server_version']!=node['version']:
+        if not row or not node or row['server_version']!=node['version']:
             raise HTTPException(409,'После изменения профиля зарегистрируйте проверку заново.')
         return dict(row)
 
