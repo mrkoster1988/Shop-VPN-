@@ -35,7 +35,7 @@ class Login(BaseModel):
 def login(data: Login, request: Request):
     require_enabled()
     # The existing verifier checks HMAC, duplicates and Telegram auth date.
-    tg = security.telegram_user(data.init_data)
+    tg = security.telegram_user(data.init_data, max_age=604800)
     if type(tg['id']) is not int or not 0 < tg['id'] < 2**52:
         raise HTTPException(401, 'Некорректный аккаунт Telegram')
     fields = dict(parse_qsl(data.init_data, keep_blank_values=True, strict_parsing=True))
