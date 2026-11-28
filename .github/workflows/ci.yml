@@ -134,6 +134,9 @@ jobs:
       - name: Verify observer in the actual systemd and network namespace sandbox
         run: |
           sudo python3 tests/wg_fleet_probe_service_staging.py --disposable --report "$RUNNER_TEMP/shop-wg-probe-sandbox.json"
+      - name: Verify alternate endpoint observer in an isolated network namespace
+        run: |
+          sudo python3 tests/wg_fleet_endpoint_probe_service_staging.py --disposable --report "$RUNNER_TEMP/shop-wg-endpoint-probe-sandbox.json"
 
   installer-staging:
     runs-on: ubuntu-24.04

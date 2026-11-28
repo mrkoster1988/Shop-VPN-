@@ -14,13 +14,15 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from . import config as c, providers, servers, service, wg_fleet as fleet
 from . import wg_fleet_health as health
+from . import wg_fleet_endpoints as endpoints
 from . import wg_fleet_readiness as readiness
 from .db import db
 from .security import admin
 
 router = APIRouter(prefix='/api/admin/wg-fleet')
-MUTATIONS = frozenset(('create','update','check','state','drain','retry','policy','probe_enroll','probe_revoke'))
-DEVELOPER_ACTIONS = MUTATIONS | {'probe_setup'}
+MUTATIONS = frozenset(('create','update','check','state','drain','retry','policy','probe_enroll','probe_revoke',
+                       'endpoint_update','endpoint_probe_enroll','endpoint_probe_revoke'))
+DEVELOPER_ACTIONS = MUTATIONS | {'probe_setup','endpoint_probe_setup'}
 ENROLLMENT_RECEIPT = 'encrypted-probe-enrollment-v1'
 
 
@@ -84,7 +86,15 @@ class ProbeRevoke(ProbeNode):
     generation: int = Field(ge=1,strict=True)
 
 
+class EndpointUpdate(ProbeNode):
+    endpoint_version: int = Field(ge=0,le=endpoints.MAX_VERSION,strict=True)
+    address: str = Field(min_length=1,max_length=45)
+    port: int = Field(ge=1,le=65535,strict=True)
+    enabled: bool = Field(strict=True)
+
+
 def snapshot(conn, *, developer=False):
+    from . import wg_fleet_endpoint_health
     nodes = []
     for raw in conn.execute("""SELECT s.*,n.domain,n.endpoint_ip,n.dns_state,
             COALESCE(n.archived,0) AS archived FROM servers s
@@ -113,7 +123,11 @@ def snapshot(conn, *, developer=False):
             'primary_count': counts['primary_count'], 'standby_count': counts['standby_count'],
             'readiness': readiness.evaluate(conn,row),
             'observer': readiness.observer(conn,row['id'],row['version']),
+            'endpoints': endpoints.inventory(conn,row['id']),
         })
+        for endpoint in item['endpoints']:
+            if not endpoint['is_default']:
+                endpoint['health'] = wg_fleet_endpoint_health.summary(conn,endpoint['id'])
         if developer:
             item['settings'] = {key: profile.get(key) for key in ('api','url','configuration','schedule_expiry','panel_timezone')}
             item['settings']['token_configured'] = bool(profile.get('token'))
@@ -255,7 +269,7 @@ def _revoke_probe(conn, payload):
 
 
 def _stored_response(action, result):
-    if action == 'probe_enroll':
+    if action in ('probe_enroll','endpoint_probe_enroll'):
         return json.dumps({'receipt_format':ENROLLMENT_RECEIPT,
                            'ciphertext':c.encrypt(json.dumps(result))})
     return json.dumps(result)
@@ -264,6 +278,20 @@ def _stored_response(action, result):
 def _cached_response(conn, data, fingerprint, cached):
     if not hmac.compare_digest(cached['fingerprint'],fingerprint):
         raise HTTPException(409,'Этот request_id уже использован для другого действия.')
+    if data.action in ('endpoint_probe_enroll','endpoint_probe_revoke'):
+        from . import wg_fleet_endpoint_probes
+        if data.action == 'endpoint_probe_enroll':
+            _probe_tls()
+            try:
+                receipt = json.loads(cached['response'])
+                if receipt.get('receipt_format') != ENROLLMENT_RECEIPT:
+                    raise ValueError('UnknownReceipt')
+                result = json.loads(c.decrypt(receipt['ciphertext']))
+            except Exception:
+                raise HTTPException(409,'wg_fleet_endpoint_observer_receipt_unavailable') from None
+        else:
+            result = json.loads(cached['response'])
+        return wg_fleet_endpoint_probes.cached_response(conn,data.action,result)
     if data.action == 'probe_enroll':
         _probe_tls()
         try:
@@ -342,6 +370,7 @@ def _update(conn, payload):
     if endpoint_changed:
         if bound:
             raise HTTPException(409, 'Изменение IP занятого узла выполняется через добавление и перенос.')
+        endpoints.validate_primary_change(conn,row['id'],data.endpoint_ip)
         conn.execute("UPDATE wg_fleet_nodes SET endpoint_ip=?,dns_state='pending' WHERE server_id=?", (data.endpoint_ip,row['id']))
     changed_profile = replacement != old_profile or endpoint_changed
     state = data.state or row['state']
@@ -371,6 +400,16 @@ def _execute(conn, action, payload):
         return _create(conn,payload)
     if action=='update':
         return _update(conn,payload)
+    if action=='endpoint_update':
+        data = EndpointUpdate.model_validate(payload)
+        row = _load_node(conn,data.model_dump())
+        endpoints.update(conn,row['id'],server_version=data.version,
+                         endpoint_version=data.endpoint_version,address=data.address,
+                         port=data.port,enabled=data.enabled)
+        return {'node':_node(conn,row['id'])}
+    if action in ('endpoint_probe_enroll','endpoint_probe_revoke','endpoint_probe_setup'):
+        from . import wg_fleet_endpoint_probes
+        return wg_fleet_endpoint_probes.execute(conn,action,payload)
     if action=='probe_enroll':
         return _enroll_probe(conn,payload)
     if action=='probe_revoke':
@@ -419,7 +458,7 @@ def _execute(conn, action, payload):
 async def command(data, actor, *, developer):
     if data.action in DEVELOPER_ACTIONS and not developer:
         raise HTTPException(403, 'Управление узлами доступно разработчику.')
-    if data.action not in MUTATIONS | {'snapshot','migration','probe_setup'}:
+    if data.action not in MUTATIONS | {'snapshot','migration','probe_setup','endpoint_probe_setup'}:
         raise HTTPException(422, 'Неизвестное действие.')
     if data.action in MUTATIONS and data.request_id is None:
         raise HTTPException(422, 'Для действия требуется request_id UUID.')

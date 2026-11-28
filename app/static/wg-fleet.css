@@ -35,7 +35,7 @@
 .wg-fleet-note {font-size:12px;line-height:1.5;color:var(--muted,#a4bac8);overflow-wrap:anywhere}
 .wg-fleet-add>summary {cursor:pointer;font-weight:650;min-height:26px}
 .wg-fleet-add[open]>div {margin-top:14px}
-.wg-fleet-feedback {font-size:13px;white-space:pre-line;overflow-wrap:anywhere;min-height:1.3em}
+.wg-fleet-feedback,.wg-fleet-endpoint-feedback {font-size:13px;white-space:pre-line;overflow-wrap:anywhere;min-height:1.3em}
 .wg-fleet-editor:not(:empty) {border-top:1px solid var(--line-soft,#294252);padding-top:12px}
 .wg-fleet-operation h3 {font-size:14px}
 .wg-fleet-operation-meta {display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--muted,#a4bac8)}
@@ -79,3 +79,14 @@
 .shop-admin-ui .wg-fleet-readiness[data-ready=unknown] {border-left-color:#8b99a2;background:#f7fafb}
 .shop-admin-ui .wg-fleet-observer {background:#fafcfd}
 .shop-admin-ui .wg-fleet-setup {background:#f7fafb}
+
+.wg-fleet-endpoints,.wg-fleet-endpoint-list,.wg-fleet-endpoint,.wg-fleet-endpoint-editor {display:grid;gap:10px}
+.wg-fleet-endpoints {border:1px solid var(--line-soft,#294252);border-radius:11px;padding:12px}
+.wg-fleet-endpoint+.wg-fleet-endpoint {border-top:1px solid var(--line-soft,#294252);padding-top:10px}
+.wg-fleet-endpoint-title {font-size:13px;font-weight:650}
+.wg-fleet-endpoint-address {font-family:monospace;font-size:13px;overflow-wrap:anywhere}
+.wg-fleet-endpoint-health {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.wg-fleet-endpoint-health dd {font-size:12px;line-height:1.5;font-weight:500}
+.wg-fleet-endpoint-status {font-size:12px;line-height:1.5;overflow-wrap:anywhere}
+.wg-fleet-endpoint-editor:not(:empty) {border-top:1px solid var(--line-soft,#294252);padding-top:12px}
+@media(max-width:430px){.wg-fleet-endpoint-health{grid-template-columns:minmax(0,1fr)}.wg-fleet-endpoints{padding:10px}}

@@ -5,6 +5,7 @@ const root=path.resolve(__dirname,'..'),output=process.env.PANEL_UI_OUTPUT||'/tm
 const origin='https://pushok.test',base='/shop',clone=value=>JSON.parse(JSON.stringify(value));
 const panelToken='fixture-panel-key-not-a-real-secret-12345';
 const probeToken='fixture-probe-key-not-a-real-secret-67890';
+const endpointToken='fixture-endpoint-probe-key-not-a-real-secret-24680';
 const assets=new Set(['admin.js','style.css','wg-fleet.js','wg-fleet.css']);
 fs.mkdirSync(output,{recursive:true});
 
@@ -17,7 +18,7 @@ function fixture(){
   observer:{registered:true,probe_id:'probe-1',generation:7,status:'unhealthy',failure_code:'https_failed',checked_at:1800000000,received_at:1800000001,report_expires_at:1800000180},
   settings:{api:'wgdashboard',url:'https://panel.example.invalid',configuration:'wg0',
    panel_timezone:'Europe/Moscow',schedule_expiry:true,token_configured:true}};
- return {nodes:[node,{...clone(node),id:'server-2',name:'Хельсинки',location:'Финляндия',domain:'wg2.pushok.shop',
+ const result={nodes:[node,{...clone(node),id:'server-2',name:'Хельсинки',location:'Финляндия',domain:'wg2.pushok.shop',
   state:'disabled',health:'unknown',probe_status:'unregistered',capacity:0,load_score:null,
   dns_state:'pending',checked_at:null,api_checked_at:null,
   readiness:{can_activate:false,eligible_for_new:false,activation_blockers:['api_unchecked','dns_pending','probe_unregistered'],allocation_blockers:['node_inactive'],configuration_scope:'standard'},
@@ -25,6 +26,9 @@ function fixture(){
   operations:[{id:'move-1',source_server_id:'server-1',state:'revoking',total:7,completed:7,failed:0,
    error:'RemoteRevokeUnconfirmed',pending_revocations:3,deadline:1800086400,lost:false}],
   policy:{enabled:true,standby_count:1,version:1}};
+ for(const node of result.nodes)node.endpoints=[{id:'primary',server_id:node.id,version:node.version,
+  family:4,address:node.endpoint_ip,port:null,enabled:true,is_default:true}];
+ return result;
 }
 
 function setup(node){
@@ -34,6 +38,23 @@ function setup(node){
    namespace:'<NAMESPACE>',interface:'<INTERFACE>',server_public_key:'<PUBLIC_KEY>',dns_server:'<DNS>',https_url:'<HTTPS_URL>',https_status:200,
    bandwidth_capacity_bps:'<CAPACITY>',metrics_ssh:{host:'<HOST>',port:22,user:'<USER>',private_key_file:'<KEY_FILE>',known_hosts_file:'<HOSTS_FILE>',interface:'<INTERFACE>'},
    report_url:report,token_file:'<TOKEN_FILE>',state_file:'<STATE_FILE>'},required_inputs:['namespace','token_file'],instructions:['Заполните шаблон на независимом узле проверки.']};
+}
+
+function endpointHealth(node,endpoint,changes={}){
+ const unknown={healthy:false,status:'unknown',failure_code:null,checked_at:null,expires_at:null};
+ return {endpoint_id:endpoint.id,endpoint_version:endpoint.version,server_id:node.id,server_version:node.version,
+  probe_id:null,generation:null,status:'unregistered',outer_verified:false,failure_code:null,checked_at:null,
+  received_at:null,expires_at:null,inner_ipv4:clone(unknown),inner_ipv6:clone(unknown),...changes};
+}
+function endpointSetup(node,endpoint){
+ const state=endpoint.health,report=origin+base+'/api/admin/wg-fleet/endpoint-probes/report';
+ return {schema_version:2,report_url:report,assignment_url:origin+base+'/api/admin/wg-fleet/endpoint-probes/assignment',
+  config_template:{schema_version:2,server_id:node.id,server_version:node.version,endpoint_id:endpoint.id,endpoint_version:endpoint.version,
+   probe_id:state.probe_id,generation:state.generation,endpoint:{family:endpoint.family,address:endpoint.address,port:endpoint.port,private_key:endpointToken},
+   namespace:'<NAMESPACE>',interface:'<INTERFACE>',server_public_key:'<SERVER_PUBLIC_KEY>',client_public_key:'<DEDICATED_PUBLIC_KEY>',
+   inner_ipv4:{dns_server:'<IPV4_DNS_SERVER>',https_url:'<HTTPS_CONTROL_URL>',https_status:200,token:endpointToken},inner_ipv6:null,
+   report_url:report,token_file:'<TOKEN_FILE>',state_file:'<STATE_FILE>',token:endpointToken},
+  instructions:['Подготовьте отдельный технический peer и namespace для этого дополнительного адреса.']};
 }
 
 async function count(page,selector,expected){
@@ -52,10 +73,12 @@ async function layout(page){
 
 async function run(browser,width){
  const context=await browser.newContext({viewport:{width,height:900},locale:'ru-RU',timezoneId:'Europe/Moscow',reducedMotion:'reduce'});
- const page=await context.newPage();page.setDefaultTimeout(10000);await page.clock.install();
+ const page=await context.newPage();page.setDefaultTimeout(10000);await page.clock.install({time:new Date(1800000010000)});
  const errors=[],unexpected=[],writes=[],consoleText=[];
  const state=fixture(),creates=new Map(),enrollmentReceipts=new Map(),revocations=new Map();
+ const endpointWrites=new Map(),endpointEnrollments=new Map();
  let actorRole='owner',snapshots=0,firstCreate=true,enrollments=0,firstEnroll=true,mixedEnrollment=true,failSnapshot=false,replaceDuringRevoke=false;
+ let firstEndpointUpdate=true,firstEndpointEnroll=true,mixedEndpointEnroll=true;
  page.on('pageerror',error=>errors.push(error.message));
  page.on('console',message=>consoleText.push(message.text()));
  await page.route('**/*',async route=>{
@@ -78,6 +101,40 @@ async function run(browser,width){
   if(p===base+'/api/admin/wg-fleet/commands'&&method==='POST'){
    const body=request.postDataJSON();writes.push(body);const {action,payload}=body;
    if(actorRole!=='owner')return route.fulfill({status:403,json:{detail:'Управление узлами доступно разработчику.'}});
+   if(action==='endpoint_update'){
+    if(endpointWrites.has(body.request_id)){
+     const saved=endpointWrites.get(body.request_id);assert.deepEqual(saved.payload,payload);return route.fulfill({json:saved.result});
+    }
+    const node=state.nodes.find(row=>row.id===payload.id),saved=node.endpoints.find(row=>!row.is_default);
+    if(payload.version!==node.version||payload.endpoint_version!==(saved?.version||0))return route.fulfill({status:409,json:{detail:'Версия дополнительного адреса изменилась. Обновите список.'}});
+    const endpoint={id:saved?.id||'endpoint-'+node.id,server_id:node.id,version:(saved?.version||0)+1,family:6,
+     address:payload.address,port:payload.port,enabled:payload.enabled,is_default:false,created:1800000000,updated:1800000000};
+    endpoint.health=endpointHealth(node,endpoint);node.endpoints=[node.endpoints[0],endpoint];
+    const result={node:clone(node)};endpointWrites.set(body.request_id,{payload:clone(payload),result});
+    if(firstEndpointUpdate){firstEndpointUpdate=false;return route.abort('timedout');}
+    return route.fulfill({json:result});
+   }
+   if(action.startsWith('endpoint_probe_')){
+    const node=state.nodes.find(row=>row.id===payload.id),endpoint=node?.endpoints.find(row=>!row.is_default);
+    if(!endpoint||payload.version!==node.version||payload.endpoint_id!==endpoint.id||payload.endpoint_version!==endpoint.version)return route.fulfill({status:409,json:{detail:'wg_fleet_endpoint_observer_changed'}});
+    if(action==='endpoint_probe_setup')return route.fulfill({json:{setup:endpointSetup(node,endpoint)}});
+    if(action==='endpoint_probe_enroll'){
+     if(!endpointEnrollments.has(body.request_id)){
+      endpoint.health=endpointHealth(node,endpoint,{probe_id:'endpoint-probe-'+(endpointEnrollments.size+1),generation:(endpoint.health.generation||0)+1,status:'never_reported'});
+      endpointEnrollments.set(body.request_id,{payload:clone(payload),probe_id:endpoint.health.probe_id,generation:endpoint.health.generation});
+     }
+     const receipt=endpointEnrollments.get(body.request_id);assert.deepEqual(receipt.payload,payload);
+     const result={endpoint_probe:clone(endpoint.health),enrollment:{server_id:node.id,server_version:node.version,endpoint_id:endpoint.id,endpoint_version:endpoint.version,
+      probe_id:receipt.probe_id,generation:receipt.generation,token:endpointToken},setup:endpointSetup(node,endpoint)};
+     if(firstEndpointEnroll){firstEndpointEnroll=false;return route.abort('timedout');}
+     if(mixedEndpointEnroll){mixedEndpointEnroll=false;result.setup.config_template.endpoint_id='wrong-endpoint';}
+     return route.fulfill({json:result});
+    }
+    if(action==='endpoint_probe_revoke'){
+     if(payload.probe_id!==endpoint.health.probe_id||payload.generation!==endpoint.health.generation)return route.fulfill({status:409,json:{detail:'wg_fleet_endpoint_observer_changed'}});
+     endpoint.health={...endpoint.health,status:'revoked',outer_verified:false};return route.fulfill({json:{endpoint_probe:clone(endpoint.health)}});
+    }
+   }
    if(action==='probe_setup'){
     const node=state.nodes.find(row=>row.id===payload.id);return route.fulfill({json:{setup:setup(node)}});
    }
@@ -112,6 +169,7 @@ async function run(browser,width){
       primary_count:0,standby_count:0,occupied:0,domain:'wg'+(state.nodes.length+1)+'.pushok.shop',version:1,
       readiness:clone(state.nodes[1].readiness),observer:clone(state.nodes[1].observer),settings:{...payload.settings,token_configured:true}};
      delete node.settings.token;state.nodes.push(node);creates.set(body.request_id,node);
+     node.endpoints=[{id:'primary',server_id:node.id,version:node.version,family:4,address:node.endpoint_ip,port:null,enabled:true,is_default:true}];
     }
     if(firstCreate){firstCreate=false;return route.abort('timedout');}
     return route.fulfill({status:201,json:{node:clone(creates.get(body.request_id))}});
@@ -177,6 +235,29 @@ async function run(browser,width){
   assert.equal((await secret.inputValue())===probeToken,true,'Enrollment must show the one-time fixture value');
   assert.equal(await page.evaluate(value=>document.body.textContent.includes(value)||
    JSON.stringify({...localStorage,...sessionStorage}).includes(value),probeToken),false,'Probe credentials must not be stored or rendered as text');
+  return secret.elementHandle();
+ }
+ async function alternateEnrollment(){
+  const missed=firstEndpointEnroll,box=page.locator('[data-node-id="server-1"] .wg-fleet-endpoints');
+  await box.getByRole('button',{name:/^(Подключить проверку адреса|Заменить проверку адреса)$/}).click();
+  const confirm=box.getByRole('button',{name:'Выдать доступ для адреса',exact:true});if(await confirm.isVisible())await confirm.click();
+  if(missed){
+   await contains(page,'[data-node-id="server-1"] .wg-fleet-endpoint-feedback','не подтвердил');
+   await page.clock.runFor(12050);await contains(page,'[data-node-id="server-1"] .wg-fleet-endpoint-status','Ожидается первый отчёт');
+   await box.getByRole('button',{name:'Повторить доступ адреса',exact:true}).click();
+   await contains(page,'[data-node-id="server-1"] .wg-fleet-endpoint-feedback','не подтвердил');
+   assert.equal(await box.getByLabel('Секрет проверки адреса',{exact:true}).count(),0,'A different endpoint must not expose a token');
+   assert.equal(await box.locator('.wg-fleet-setup').count(),0,'A mismatched endpoint must not expose a setup');
+   await box.getByRole('button',{name:'Повторить доступ адреса',exact:true}).click();
+   const attempts=writes.filter(row=>row.action==='endpoint_probe_enroll');assert.equal(attempts.length,3);
+   for(const attempt of attempts){assert.equal(attempt.request_id,attempts[0].request_id);assert.deepEqual(attempt.payload,attempts[0].payload);}
+   assert.equal(endpointEnrollments.size,1);
+  }
+  const secret=box.getByLabel('Секрет проверки адреса',{exact:true});await secret.waitFor({state:'visible'});
+  assert.equal(await secret.getAttribute('type'),'password');assert.equal(await secret.inputValue(),endpointToken);
+  assert.ok(await secret.evaluate(input=>input.readOnly));
+  assert.equal(await page.evaluate(value=>document.body.textContent.includes(value)||JSON.stringify({...localStorage,...sessionStorage}).includes(value),endpointToken),false,
+   'Endpoint credential fields must not leak through nested setup fields, text or storage');
   return secret.elementHandle();
  }
 
@@ -283,6 +364,84 @@ async function run(browser,width){
   await first.getByRole('button',{name:'Настройка наблюдателя',exact:true}).click();await first.locator('.wg-fleet-setup[open]').waitFor({state:'visible'});
   assert.equal(await page.getByLabel('Секрет проверки',{exact:true}).count(),0);await layout(page);
   await page.screenshot({path:path.join(output,'wg-fleet-'+width+'-observer-setup.png'),fullPage:true});
+
+  const endpointBox=first.locator('.wg-fleet-endpoints');
+  assert.match(await endpointBox.locator('[data-endpoint-kind="primary"]').textContent(),/Отдельная проверка семейства внешнего адреса: нет данных/);
+  const beforeEndpoint=clone(state.nodes[0]);delete beforeEndpoint.endpoints;const policyBeforeEndpoint=clone(state.policy);
+  await endpointBox.getByRole('button',{name:'Добавить IPv6',exact:true}).click();const endpointForm=endpointBox.locator('form');
+  assert.equal(await endpointForm.getByLabel('UDP-порт дополнительного адреса',{exact:true}).inputValue(),'','A port must be provided explicitly');
+  await endpointForm.getByLabel('Дополнительный IPv6',{exact:true}).fill('8.8.4.4');
+  await endpointForm.getByLabel('UDP-порт дополнительного адреса',{exact:true}).fill('51820');
+  await endpointForm.getByRole('button',{name:'Сохранить дополнительный адрес',exact:true}).click();
+  await contains(page,'[data-node-id="server-1"] .wg-fleet-endpoint-editor .wg-fleet-feedback','другого семейства');
+  assert.equal(writes.filter(row=>row.action==='endpoint_update').length,0);
+  await endpointForm.getByLabel('Дополнительный IPv6',{exact:true}).fill('2606:4700:4700:0:0:0:0:1111');
+  assert.equal(await endpointForm.getByLabel('Использовать после проверки',{exact:true}).isChecked(),true);
+  await endpointForm.getByRole('button',{name:'Сохранить дополнительный адрес',exact:true}).click();
+  await contains(page,'[data-node-id="server-1"] .wg-fleet-endpoint-editor .wg-fleet-feedback','не подтвердил');
+  await page.clock.runFor(12050);await contains(page,'[data-node-id="server-1"] .wg-fleet-endpoint-address','8.8.8.8');
+  await endpointForm.getByRole('button',{name:'Сохранить дополнительный адрес',exact:true}).click();
+  await contains(page,'#wg-fleet-status','Дополнительный адрес сохранён');
+  const endpointAttempts=writes.filter(row=>row.action==='endpoint_update');assert.equal(endpointAttempts.length,2);
+  assert.equal(endpointAttempts[0].request_id,endpointAttempts[1].request_id);assert.deepEqual(endpointAttempts[0].payload,endpointAttempts[1].payload);
+  assert.equal(endpointAttempts[0].payload.address,'2606:4700:4700::1111');assert.equal(endpointWrites.size,1);
+  const afterEndpoint=clone(state.nodes[0]);delete afterEndpoint.endpoints;assert.deepEqual(afterEndpoint,beforeEndpoint,'Occupied node, legacy observer and version must remain unchanged');
+  assert.deepEqual(state.policy,policyBeforeEndpoint);
+  assert.match(await endpointBox.locator('.wg-fleet-endpoint-health').textContent(),/IPv6 внутри туннеляНет данных/);
+
+  await endpointBox.getByRole('button',{name:'Изменить дополнительный адрес',exact:true}).click();
+  await endpointBox.getByLabel('Дополнительный IPv6',{exact:true}).fill('2606:4700:4700::1001');
+  let alternate=state.nodes[0].endpoints[1];alternate.version++;alternate.health=endpointHealth(state.nodes[0],alternate);
+  await endpointBox.getByRole('button',{name:'Сохранить дополнительный адрес',exact:true}).click();
+  await contains(page,'[data-node-id="server-1"] .wg-fleet-endpoint-editor .wg-fleet-feedback','уже изменились');
+  assert.equal(alternate.address,'2606:4700:4700::1111','Stale endpoint CAS cannot change its address');
+  await endpointBox.getByRole('button',{name:'Отмена',exact:true}).click();await page.clock.runFor(12050);
+  await page.waitForFunction(version=>document.querySelector('[data-node-id="server-1"] [data-endpoint-kind="alternate"]')?.dataset.endpointVersion===String(version),alternate.version);
+
+  let endpointSecret=await alternateEnrollment();await layout(page);
+  assert.deepEqual(state.nodes[0].observer,beforeEndpoint.observer,'Alternate enrollment cannot replace the legacy observer');
+  await endpointBox.locator('.wg-fleet-setup > summary').click();await layout(page);
+  await page.screenshot({path:path.join(output,'wg-fleet-'+width+'-endpoint-setup.png'),fullPage:true});
+  await endpointBox.getByRole('button',{name:'Закрыть доступ адреса',exact:true}).click();
+  assert.equal(await endpointSecret.evaluate(input=>input.value),'');await endpointSecret.dispose();
+  endpointSecret=await alternateEnrollment();alternate=state.nodes[0].endpoints[1];alternate.version++;
+  alternate.health={...alternate.health,endpoint_version:alternate.version,status:'configuration_changed',outer_verified:false};
+  await page.clock.runFor(12050);await page.waitForFunction(input=>input.value==='',endpointSecret);
+  assert.equal(await endpointSecret.evaluate(input=>input.value),'');await endpointSecret.dispose();
+  await endpointBox.getByRole('button',{name:'Отозвать проверку адреса',exact:true}).click();
+  const endpointConfirm=endpointBox.getByRole('button',{name:'Подтвердить отзыв адреса',exact:true}),endpointRevokes=writes.filter(row=>row.action==='endpoint_probe_revoke').length;
+  state.nodes[0].version++;alternate.health.server_version=state.nodes[0].version;
+  await page.clock.runFor(12050);await contains(page,'[data-node-id="server-1"] .wg-fleet-endpoint-editor .wg-fleet-feedback','уже изменился');
+  assert.equal(await endpointConfirm.isDisabled(),true);assert.equal(writes.filter(row=>row.action==='endpoint_probe_revoke').length,endpointRevokes);
+  await endpointBox.getByRole('button',{name:'Отмена',exact:true}).click();
+  alternate.enabled=false;alternate.version++;alternate.health={...alternate.health,endpoint_version:alternate.version,status:'disabled'};
+  await page.clock.runFor(12050);await page.waitForFunction(version=>document.querySelector('[data-node-id="server-1"] [data-endpoint-kind="alternate"]')?.dataset.endpointVersion===String(version),alternate.version);
+  assert.equal(await endpointBox.getByRole('button',{name:'Отозвать проверку адреса',exact:true}).isEnabled(),true,'Disabled address must still allow access revocation');
+  assert.equal(await endpointBox.getByRole('button',{name:'Настройка проверки адреса',exact:true}).isDisabled(),true);
+  const beforeEndpointRevoke=clone(state.nodes[0].observer),versionBeforeEndpointRevoke=state.nodes[0].version;
+  await endpointBox.getByRole('button',{name:'Отозвать проверку адреса',exact:true}).click();
+  await endpointBox.getByRole('button',{name:'Подтвердить отзыв адреса',exact:true}).click();
+  await contains(page,'[data-node-id="server-1"] .wg-fleet-endpoint-feedback','адреса отозван');
+  assert.deepEqual(state.nodes[0].observer,beforeEndpointRevoke);assert.equal(state.nodes[0].version,versionBeforeEndpointRevoke);
+  assert.equal(alternate.enabled,false);assert.equal(alternate.health.status,'revoked');
+  alternate.enabled=true;alternate.version++;
+  const measuredAt=await page.evaluate(()=>Math.floor(Date.now()/1000));
+  alternate.health={...alternate.health,endpoint_version:alternate.version,probe_id:'after-reenable',generation:alternate.health.generation+1,
+   status:'healthy',outer_verified:true,checked_at:measuredAt,received_at:measuredAt+1,expires_at:measuredAt+180,
+   inner_ipv4:{healthy:true,status:'healthy',failure_code:null,checked_at:measuredAt,expires_at:measuredAt+180}};
+  await page.clock.runFor(12050);await contains(page,'[data-node-id="server-1"] .wg-fleet-endpoint-health','Подтверждён');
+  assert.match(await endpointBox.locator('.wg-fleet-endpoint-health').textContent(),/IPv4 внутри туннеляРаботает/);
+  assert.match(await endpointBox.locator('.wg-fleet-endpoint-health').textContent(),/IPv6 внутри туннеляНет данных/);
+  failSnapshot=true;await page.clock.runFor(12050);await contains(page,'[data-node-id="server-1"] .wg-fleet-endpoint-status','требует обновления');
+  assert.deepEqual(await endpointBox.locator('.wg-fleet-endpoint-health dd').allTextContents(),['Требуется обновление','Требуется обновление','Требуется обновление']);
+  assert.doesNotMatch(await endpointBox.locator('.wg-fleet-endpoint-health').textContent(),/Подтверждён|Работает/);
+  failSnapshot=false;await page.clock.runFor(12050);await contains(page,'[data-node-id="server-1"] .wg-fleet-endpoint-health','Подтверждён');
+  await endpointBox.getByRole('button',{name:'Настройка проверки адреса',exact:true}).click();
+  await endpointBox.locator('.wg-fleet-setup[open]').waitFor({state:'visible'});
+  assert.equal(await endpointBox.getByLabel('Секрет проверки адреса',{exact:true}).count(),0);
+  assert.doesNotMatch(await endpointBox.locator('.wg-fleet-setup').textContent(),new RegExp(endpointToken));
+  endpointSecret=await alternateEnrollment();await home();assert.equal(await endpointSecret.evaluate(input=>input.value),'');await endpointSecret.dispose();
+  await open();
   secret=await enrollment();await home();
   assert.equal(await secret.evaluate(input=>input.value),'');await secret.dispose();
   await count(page,'.wg-fleet-card',0);
@@ -300,10 +459,15 @@ async function run(browser,width){
   await role('owner');await open();secret=await enrollment();await page.locator('#exit').click();
   assert.equal(await secret.evaluate(input=>input.value),'');await secret.dispose();
   await count(page,'.wg-fleet-card',0);assert.equal(await page.locator('#dashboard').isVisible(),false);
-  assert.equal(consoleText.some(text=>text.includes(panelToken)||text.includes(probeToken)),false,'Credentials must not be logged');
+  await role('owner');await open();endpointSecret=await alternateEnrollment();await page.locator('#exit').click();
+  assert.equal(await endpointSecret.evaluate(input=>input.value),'');await endpointSecret.dispose();
+  await count(page,'.wg-fleet-card',0);
+  assert.equal(consoleText.some(text=>text.includes(panelToken)||text.includes(probeToken)||text.includes(endpointToken)),false,'Credentials must not be logged');
   assert.deepEqual(errors,[]);assert.deepEqual(unexpected,[]);
   return {width,checks:['role-scoped navigation','API versus traffic','separate endpoint IP','metadata preserves credentials',
-   'same UUID after timed-out create and enrollment with intervening poll and mixed template identity','readiness versus policy and stale snapshot','observer CAS revoke and safe replay after replacement','revoking and preparing are pending','one-time secret close/navigation/logout cleanup','no horizontal overflow']};
+   'same UUID after timed-out create and enrollment with intervening poll and mixed template identity','readiness versus policy and stale snapshot','observer CAS revoke and safe replay after replacement',
+   'alternate occupied-node preservation and stale endpoint CAS','alternate enrollment UUID replay and exact endpoint identity','independent outer/inner family evidence',
+   'alternate revoke leaves legacy observer unchanged','nested v2 setup whitelist and endpoint credential cleanup','revoking and preparing are pending','one-time secret close/navigation/logout cleanup','no horizontal overflow']};
  }finally{await context.close();}
 }
 

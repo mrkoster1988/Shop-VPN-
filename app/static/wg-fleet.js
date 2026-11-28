@@ -36,7 +36,11 @@ window.pushokWgFleet = (() => {
     wg_fleet_tls_required:'Для управления серверами требуется защищённое подключение Shop.',
     wg_fleet_observer_changed:'Наблюдатель уже изменился. Обновите состояние и откройте действие заново.',
     wg_fleet_observer_inactive:'Наблюдатель не подключён или его доступ отозван.',
-    wg_fleet_observer_receipt_unavailable:'Этот доступ уже заменён или отозван. Обновите состояние перед новой выдачей.'
+    wg_fleet_observer_receipt_unavailable:'Этот доступ уже заменён или отозван. Обновите состояние перед новой выдачей.',
+    wg_fleet_endpoint_invalid:'Нужен публичный числовой IP другого семейства и UDP-порт от 1 до 65535.',
+    wg_fleet_endpoint_observer_changed:'Адрес или его наблюдатель уже изменился. Обновите состояние и откройте действие заново.',
+    wg_fleet_endpoint_observer_inactive:'Включите дополнительный адрес и подключите его отдельного наблюдателя.',
+    wg_fleet_endpoint_observer_receipt_unavailable:'Доступ проверки этого адреса уже заменён, отозван или устарел. Обновите состояние.'
   };
   function el(tag,text,cls){const node=document.createElement(tag);if(text!==undefined)node.textContent=text;if(cls)node.className=cls;return node;}
   async function fleetApi(path,{method='GET',body}={}){
@@ -80,7 +84,14 @@ window.pushokWgFleet = (() => {
     "Этот request_id уже использован.": "wg_fleet_request_conflict",
     "Проверьте поля узла и профиль подключения.": "wg_fleet_invalid_input",
     "Регистрация проверки доступна разработчику.": "wg_fleet_role_required",
-    "Передача ключа проверки требует HTTPS.": "wg_fleet_tls_required"
+    "Передача ключа проверки требует HTTPS.": "wg_fleet_tls_required",
+    "Версия узла изменилась. Обновите список.": "wg_fleet_changed",
+    "Версия дополнительного адреса изменилась. Обновите список.": "wg_fleet_changed",
+    "Проверьте версию, порт и состояние дополнительного адреса.": "wg_fleet_endpoint_invalid",
+    "Нужен публичный числовой IP-адрес без зоны интерфейса.": "wg_fleet_endpoint_invalid",
+    "Дополнительный адрес должен быть другого семейства IP.": "wg_fleet_endpoint_invalid",
+    "Основной и дополнительный адреса должны быть разных семейств.": "wg_fleet_endpoint_invalid",
+    "Сначала задайте публичный основной IP-адрес узла.": "wg_fleet_dns_not_ready"
   };
   const reason = code => messages[aliases[code]||code] || messages.wg_fleet_unknown_error;
   function field(label,input){const node=el('label',label);node.append(input);return node;}
@@ -98,7 +109,7 @@ window.pushokWgFleet = (() => {
       const fingerprint=JSON.stringify([kind,payload]);
       if(!intent||intent.fingerprint!==fingerprint)intent={fingerprint,request_id:crypto.randomUUID()};
       const result=await fleetApi('/vpn/fleet/'+kind,{method:'POST',body:{request_id:intent.request_id,payload}});
-      if(accept&&!accept(result))throw new Error(messages.wg_fleet_change_unconfirmed);
+      if(accept&&!accept(result)){if(result?.enrollment)delete result.enrollment.token;throw new Error(messages.wg_fleet_change_unconfirmed);}
       intent=null;
       return result;
     };
@@ -165,7 +176,9 @@ window.pushokWgFleet = (() => {
     peer_mismatch:'Проверка использует другой ключ сервера.',route_mismatch:'Маршрут проверки не проходит через нужный туннель.',
     dns_failed:'Не прошла проверка DNS через туннель.',https_failed:'Не прошла проверка HTTPS через туннель.',
     handshake_missing:'Не подтверждён обмен ключами.',handshake_stale:'Обмен ключами устарел.',traffic_missing:'Не подтверждён ответный трафик.',
-    metrics_failed:'Не получены данные о нагрузке сервера.',probe_failed:'Независимая проверка не завершена.'};
+    metrics_failed:'Не получены данные о нагрузке сервера.',probe_failed:'Независимая проверка не завершена.',
+    client_identity_mismatch:'Нужен отдельный технический ключ наблюдателя.',endpoint_mismatch:'Проверка использует другой внешний адрес.',
+    endpoint_changed:'Внешний адрес изменился во время проверки.',deadline_exceeded:'Истекло время проверки адреса.'};
   function paintReadiness(host,row){
     const ready=row.readiness,valid=ready&&typeof ready.can_activate==='boolean'&&typeof ready.eligible_for_new==='boolean';
     host.dataset.ready=valid?String(ready.eligible_for_new):'unknown';
@@ -190,13 +203,20 @@ window.pushokWgFleet = (() => {
     host.append(facts);
   }
   function publicSetup(value){
-    if(!value||value.schema_version!==1||!value.config_template||typeof value.config_template!=='object')return null;
-    const keys=['schema_version','server_id','server_version','generation','probe_id','namespace','interface','server_public_key','dns_server',
-      'https_url','https_status','bandwidth_capacity_bps','report_url','token_file','state_file'];
+    if(!value||![1,2].includes(value.schema_version)||!value.config_template||typeof value.config_template!=='object'||value.config_template.schema_version!==value.schema_version)return null;
+    const keys=['schema_version','server_id','server_version','generation','probe_id','namespace','interface','server_public_key','report_url','token_file','state_file',
+      ...(value.schema_version===1?['dns_server','https_url','https_status','bandwidth_capacity_bps']:['endpoint_id','endpoint_version','client_public_key'])];
     const config={};for(const key of keys)if(Object.hasOwn(value.config_template,key))config[key]=value.config_template[key];
-    config.metrics_ssh={};for(const key of ['host','port','user','private_key_file','known_hosts_file','interface'])
-      if(Object.hasOwn(value.config_template.metrics_ssh||{},key))config.metrics_ssh[key]=value.config_template.metrics_ssh[key];
-    return {schema_version:1,report_url:value.report_url,assignment_url:value.assignment_url,config_template:config,
+    if(value.schema_version===1){
+      config.metrics_ssh={};for(const key of ['host','port','user','private_key_file','known_hosts_file','interface'])
+        if(Object.hasOwn(value.config_template.metrics_ssh||{},key))config.metrics_ssh[key]=value.config_template.metrics_ssh[key];
+    }else{
+      for(const [name,fields] of [['endpoint',['family','address','port']],['inner_ipv4',['dns_server','https_url','https_status']],['inner_ipv6',['dns_server','https_url','https_status']]]){
+        const source=value.config_template[name];config[name]=source===null?null:{};
+        if(source&&typeof source==='object')for(const key of fields)if(Object.hasOwn(source,key))config[name][key]=source[key];
+      }
+    }
+    return {schema_version:value.schema_version,report_url:value.report_url,assignment_url:value.assignment_url,config_template:config,
       required_inputs:Array.isArray(value.required_inputs)?value.required_inputs.filter(item=>typeof item==='string'):[],
       instructions:Array.isArray(value.instructions)?value.instructions.filter(item=>typeof item==='string'):[]};
   }
@@ -211,8 +231,158 @@ window.pushokWgFleet = (() => {
     return box;
   }
 
+  function literal(value){
+    if(typeof value!=='string')return null;
+    if(/^\d{1,3}(?:\.\d{1,3}){3}$/.test(value)&&value.split('.').every(part=>Number(part)<=255&&String(Number(part))===part))return {family:4,address:value};
+    if(!/^[a-f0-9:]+$/i.test(value)||!value.includes(':'))return null;
+    try{return {family:6,address:new URL('http://['+value+']/').hostname.slice(1,-1)};}catch{return null;}
+  }
+  function endpointSection(initial,canManage,done,alive,openEditor){
+    let row=initial,busy=false,pending=null,shownSecret=null,guard=null,sendEnroll=mutation();
+    const box=el('section',undefined,'wg-fleet-endpoints'),list=el('div',undefined,'wg-fleet-endpoint-list');
+    const editor=el('div',undefined,'wg-fleet-endpoint-editor'),status=feedback(),controls=el('div',undefined,'wg-fleet-actions');
+    status.className='wg-fleet-endpoint-feedback';
+    box.append(el('h4','Адреса подключения'),list);
+    const current=()=>row.endpoints?.find(item=>item.is_default===false)||null;
+    const primary=()=>row.endpoints?.find(item=>item.is_default===true)||literal(row.endpoint_ip);
+    const binding=()=>{const endpoint=current();return endpoint?{id:row.id,version:row.version,endpoint_id:endpoint.id,endpoint_version:endpoint.version}:null;};
+    function health(){const endpoint=current(),value=endpoint?.health;return value&&value.endpoint_id===endpoint.id&&value.endpoint_version===endpoint.version&&value.server_id===row.id&&value.server_version===row.version?value:null;}
+    function matches(target){const latest=binding();return !!latest&&!row.archived&&Object.keys(latest).every(key=>latest[key]===target[key]);}
+    function observerMatches(target){const value=health();return matches(target)&&value?.probe_id===target.probe_id&&value?.generation===target.generation&&!['revoked','unregistered','disabled'].includes(value?.status);}
+    function revokeMatches(target){const value=health();return matches(target)&&value?.probe_id===target.probe_id&&value?.generation===target.generation&&!['revoked','unregistered'].includes(value?.status);}
+    function clear(){editor.querySelectorAll('input[type=password]').forEach(input=>{input.value='';});shownSecret=null;guard=null;editor.replaceChildren();}
+    function open(...children){openEditor();clear();editor.replaceChildren(...children);}
+    function applyProbe(value){row={...row,endpoints:row.endpoints.map(item=>item.is_default?item:{...item,health:value})};paint(row);}
+    function setupMatches(value,target,probe){
+      const setup=publicSetup(value),config=setup?.config_template,endpoint=current();
+      return setup?.schema_version===2&&matches(target)&&!!config&&config.server_id===target.id&&config.server_version===target.version&&
+        config.endpoint_id===target.endpoint_id&&config.endpoint_version===target.endpoint_version&&
+        config.probe_id===probe.probe_id&&config.generation===probe.generation&&
+        ['family','address','port'].every(key=>config.endpoint?.[key]===endpoint[key]);
+    }
+    const edit=action('Добавить адрес',()=>{
+      const base={id:row.id,version:row.version},saved=current(),family=primary()?.family===4?6:4;
+      const form=el('form',undefined,'wg-fleet-form'),grid=el('div',undefined,'wg-fleet-form-grid'),address=input(saved?.address||''),port=integer(saved?.port??'',1,65535),enabled=input('','checkbox');
+      address.required=true;address.maxLength=45;address.placeholder=family===6?'Публичный IPv6 без скобок':'Публичный IPv4';enabled.checked=saved?.enabled??true;
+      const use=field('Использовать после проверки',enabled);use.className='wg-fleet-checkbox';
+      const submit=el('button','Сохранить дополнительный адрес','ui-button'),notice=feedback(),send=mutation();submit.type='submit';
+      grid.append(field('Дополнительный IPv'+family,address),field('UDP-порт дополнительного адреса',port));
+      form.append(grid,use,el('p','Адрес подключает к тому же серверу и ключу WireGuard. Укажите порт из действующего конфига. Flow сможет использовать адрес после независимой проверки трафика.','wg-fleet-note'),submit,action('Отмена',clear),notice);
+      form.onsubmit=async event=>{
+        event.preventDefault();if(submit.disabled||!alive()||!form.reportValidity())return;
+        const parsed=literal(address.value.trim());if(!parsed||parsed.family!==family){notice.textContent=messages.wg_fleet_endpoint_invalid;return;}
+        const payload={...base,endpoint_version:saved?.version||0,address:parsed.address,port:Number(port.value),enabled:enabled.checked};
+        submit.disabled=true;notice.textContent='Сохраняем дополнительный адрес…';
+        try{const result=await send('endpoint_update',payload,value=>{
+          const alternate=value?.node?.endpoints?.find(item=>item.is_default===false),changed=!saved||['address','port','enabled'].some(key=>saved[key]!==payload[key]);
+          return value?.node?.id===base.id&&value.node.version===base.version&&typeof alternate?.id==='string'&&alternate.id.length>0&&alternate.server_id===base.id&&alternate.family===family&&(!saved||alternate.id===saved.id)&&
+            alternate.version===(saved?.version||0)+(changed?1:0)&&['address','port','enabled'].every(key=>alternate[key]===payload[key]);
+        });if(alive())await done(result,payload.enabled?'Дополнительный адрес сохранён. Дождитесь проверки его трафика.':'Использование дополнительного адреса выключено.');}
+        catch(error){if(alive())notice.textContent=error.message;}finally{submit.disabled=false;}
+      };
+      open(form);
+    });
+    function refresh(){
+      const endpoint=current(),value=health(),registered=typeof value?.probe_id==='string'&&Number.isInteger(value?.generation)&&value.generation>0&&value.status!=='revoked';
+      edit.textContent=endpoint?'Изменить дополнительный адрес':'Добавить IPv'+(primary()?.family===4?'6':'4');edit.disabled=busy||row.archived||!primary();
+      enroll.disabled=busy||row.archived||!endpoint?.enabled;enroll.textContent=pending?'Повторить доступ адреса':registered?'Заменить проверку адреса':'Подключить проверку адреса';
+      setup.disabled=busy||row.archived||!endpoint?.enabled||!registered||value?.status==='configuration_changed';
+      revoke.disabled=busy||row.archived||!registered;cancelRetry.hidden=!pending||busy;
+      for(const control of [enroll,setup,revoke,cancelRetry])control.hidden=!endpoint||(control===cancelRetry&&(!pending||busy));
+    }
+    async function performEnrollment(){
+      if(!alive()||busy||!pending)return;
+      if(!matches(pending.target)||!current()?.enabled){status.textContent=messages.wg_fleet_endpoint_observer_changed;return;}
+      busy=true;refresh();status.textContent='Получаем доступ проверки дополнительного адреса…';let result;
+      try{
+        const target=pending.target;
+        result=await sendEnroll('endpoint_probe_enroll',target,value=>{
+          const entry=value?.enrollment,state=value?.endpoint_probe,latest=health(),previous=pending.previous;
+          return matches(target)&&entry?.server_id===target.id&&entry.server_version===target.version&&entry.endpoint_id===target.endpoint_id&&entry.endpoint_version===target.endpoint_version&&
+            typeof entry.probe_id==='string'&&Number.isInteger(entry.generation)&&entry.generation>0&&typeof entry.token==='string'&&/^[a-zA-Z0-9_-]{32,200}$/.test(entry.token)&&
+            !!state&&['server_id','server_version','endpoint_id','endpoint_version','probe_id','generation'].every(key=>state[key]===entry[key])&&
+            (!latest?.probe_id||(latest.probe_id===previous?.probe_id&&latest.generation===previous?.generation)||(latest.probe_id===entry.probe_id&&latest.generation===entry.generation))&&
+            setupMatches(value.setup,target,entry);
+        });
+        if(!alive())return;
+        const entry=result.enrollment,identity={};for(const key of ['server_id','server_version','endpoint_id','endpoint_version','probe_id','generation'])identity[key]=entry[key];
+        applyProbe(result.endpoint_probe);open();pending=null;
+        const secret=input(entry.token,'password'),panel=el('div',undefined,'wg-fleet-form'),notice=feedback();secret.readOnly=true;secret.autocomplete='off';delete entry.token;
+        shownSecret={...target,probe_id:identity.probe_id,generation:identity.generation};
+        const copy=action('Скопировать доступ адреса',async()=>{
+          if(!alive()||!secret.value||!observerMatches(shownSecret))return;
+          try{await navigator.clipboard.writeText(JSON.stringify({...identity,token:secret.value},null,2));if(alive()&&secret.isConnected)notice.textContent='Реквизиты скопированы.';}
+          catch{if(alive()&&secret.isConnected){notice.textContent='Выделите и скопируйте секрет вручную.';secret.focus();secret.select();}}
+        });
+        panel.append(el('h4','Доступ проверки дополнительного адреса'),field('Секрет проверки адреса',secret),copy,setupPanel(result.setup,alive),action('Закрыть доступ адреса',clear),notice);
+        editor.replaceChildren(panel);status.textContent='Доступ создан. Ожидается проверка дополнительного адреса.';
+      }catch(error){if(alive())status.textContent=error.message;}
+      finally{if(result?.enrollment)delete result.enrollment.token;busy=false;if(alive())refresh();}
+    }
+    const enroll=action('Подключить проверку адреса',()=>{
+      if(!alive()||enroll.disabled)return;if(pending){void performEnrollment();return;}
+      const target=binding(),previous=health();
+      const begin=()=>{if(!matches(target)||!current()?.enabled)return;pending={target,previous:previous?{probe_id:previous.probe_id,generation:previous.generation}:null};void performEnrollment();};
+      if(previous?.probe_id&&previous.status!=='revoked'){
+        const notice=feedback(),panel=el('div',undefined,'wg-fleet-form'),captured={...target,probe_id:previous.probe_id,generation:previous.generation};
+        panel.append(el('p','Предыдущий доступ проверки этого адреса будет заменён. Сохраните новые реквизиты на отдельном узле наблюдения.','wg-fleet-note'),
+          action('Выдать доступ для адреса',()=>{if(!observerMatches(captured)){notice.textContent=messages.wg_fleet_endpoint_observer_changed;return;}begin();}),action('Отмена',clear),notice);open(panel);
+      }else begin();
+    });
+    const setup=action('Настройка проверки адреса',async()=>{
+      if(!alive()||setup.disabled)return;const target=binding(),probe=health();busy=true;refresh();status.textContent='Получаем шаблон проверки адреса…';
+      try{const result=await mutation()('endpoint_probe_setup',target,value=>setupMatches(value?.setup,target,probe)&&observerMatches({...target,probe_id:probe.probe_id,generation:probe.generation}));
+        if(alive()){open(setupPanel(result.setup,alive),action('Закрыть настройку адреса',clear));editor.querySelector('details').open=true;status.textContent='Шаблон получен. Реквизиты доступа сохранены.';}}
+      catch(error){if(alive())status.textContent=error.message;}finally{busy=false;if(alive())refresh();}
+    });
+    const revoke=action('Отозвать проверку адреса',()=>{
+      if(!alive()||revoke.disabled)return;const value=health(),target={...binding(),probe_id:value.probe_id,generation:value.generation};
+      const panel=el('div',undefined,'wg-fleet-form'),notice=feedback(),send=mutation(),confirm=action('Подтвердить отзыв адреса',async()=>{
+        if(!alive()||confirm.disabled)return;
+        if(!revokeMatches(target)){notice.textContent=messages.wg_fleet_endpoint_observer_changed;confirm.disabled=true;return;}
+        busy=true;refresh();confirm.disabled=true;notice.textContent='Отзываем доступ проверки адреса…';
+        try{const result=await send('endpoint_probe_revoke',target,result=>{
+          const value=result?.endpoint_probe;return !!value&&value.endpoint_id===target.endpoint_id&&value.server_id===target.id&&value.endpoint_version===target.endpoint_version&&value.server_version===target.version&&
+            (value.status==='revoked'||(typeof value.probe_id==='string'&&(value.probe_id!==target.probe_id||value.generation!==target.generation)));
+        });if(alive()){applyProbe(result.endpoint_probe);clear();status.textContent=result.endpoint_probe.status==='revoked'?'Доступ проверки дополнительного адреса отозван.':'Прежний доступ отозван. Доступ нового наблюдателя сохранён.';}}
+        catch(error){if(alive())notice.textContent=error.message;}finally{busy=false;if(alive()){refresh();confirm.disabled=!revokeMatches(target);}}
+      });
+      panel.append(el('p','Проверка дополнительного адреса перестанет принимать отчёты. Проверка основного пути продолжит работу.','wg-fleet-note'),confirm,action('Отмена',clear),notice);open(panel);guard={target,confirm,notice};
+    });
+    const cancelRetry=action('Отменить повтор адреса',()=>{pending=null;sendEnroll=mutation();status.textContent='Повтор отменён. Проверьте состояние наблюдателя адреса.';refresh();});
+    if(canManage){controls.append(edit,enroll,setup,revoke,cancelRetry);box.append(controls,status,editor);}
+    function paint(next){
+      row=next;
+      if(shownSecret&&(!observerMatches(shownSecret)||!current()?.enabled||health()?.status==='configuration_changed'))clear();
+      if(guard&&!revokeMatches(guard.target)){guard.confirm.disabled=true;guard.notice.textContent=messages.wg_fleet_endpoint_observer_changed;}
+      if(row.archived)clear();list.replaceChildren();
+      const first=primary();if(first){const item=el('div',undefined,'wg-fleet-endpoint');item.dataset.endpointKind='primary';
+        item.append(el('p','Основной путь · IPv'+first.family,'wg-fleet-endpoint-title'),el('p',first.address,'wg-fleet-endpoint-address'),
+          el('p','Отдельная проверка семейства внешнего адреса: нет данных. Порт сохраняется из действующего конфига.','wg-fleet-note'));list.append(item);}
+      const endpoint=current();if(endpoint){const item=el('div',undefined,'wg-fleet-endpoint');item.dataset.endpointKind='alternate';item.dataset.endpointVersion=String(endpoint.version);
+        item.append(el('p','Дополнительный IPv'+endpoint.family,'wg-fleet-endpoint-title'),el('p',(endpoint.family===6?'['+endpoint.address+']':endpoint.address)+':'+endpoint.port,'wg-fleet-endpoint-address'),
+          el('p',endpoint.enabled?'Использование после проверки разрешено':'Использование выключено','wg-fleet-note'));
+        const value=health(),facts=el('dl',undefined,'wg-fleet-endpoint-health'),now=Date.now()/1000;
+        const expired=cell=>numeric(cell?.expires_at)&&cell.expires_at<now;
+        const inner=cell=>cell?.status==='stale'||expired(cell)?'Проверка устарела':cell?.status==='healthy'&&cell.healthy===true&&numeric(cell.expires_at)?'Работает':cell?.status==='unhealthy'?'Ошибка проверки':'Нет данных';
+        const outer=value?.status==='stale'||expired(value)?'Проверка устарела':value?.outer_verified===true&&value.status==='healthy'&&numeric(value.expires_at)?'Подтверждён':value?.status==='unhealthy'?'Ошибка проверки':'Не подтверждён';
+        facts.append(fact('Доступ к IPv'+endpoint.family+' адресу',outer),fact('IPv4 внутри туннеля',inner(value?.inner_ipv4)),fact('IPv6 внутри туннеля',inner(value?.inner_ipv6)));
+        item.append(facts,el('p',(observerStates[value?.status]||({disabled:'Использование выключено'})[value?.status]||'Сведения о проверке пока не получены')+' · '+when(value?.checked_at),'wg-fleet-endpoint-status'),
+          el('p','Проверка действует до: '+when(value?.expires_at),'wg-fleet-note wg-fleet-endpoint-expiry'));
+        if(value?.failure_code)item.append(el('p',probeFailures[value.failure_code]||probeFailures.probe_failed,'wg-fleet-error'));list.append(item);
+      }else list.append(el('p','Дополнительный адрес пока не задан.','wg-fleet-note'));
+      if(canManage)refresh();
+    }
+    function markStale(){
+      clear();for(const value of list.querySelectorAll('.wg-fleet-endpoint-health dd'))value.textContent='Требуется обновление';
+      const status=list.querySelector('.wg-fleet-endpoint-status');if(status)status.textContent='Состояние проверки требует обновления.';
+      const expiry=list.querySelector('.wg-fleet-endpoint-expiry');if(expiry)expiry.textContent='Свежесть проверки пока не подтверждена.';
+    }
+    paint(initial);return {box,paint,clear,markStale};
+  }
+
   function nodeCard(initial,canManage,done,alive){
-    let row=initial,shownSecret=null,revokeGuard=null,probeActions=null,pendingEnrollment=null;
+    let row=initial,shownSecret=null,revokeGuard=null,probeActions=null,pendingEnrollment=null,endpointView=null;
     const tile=el('article',undefined,'wg-fleet-card');tile.dataset.nodeId=row.id;
     const head=el('div',undefined,'wg-fleet-card-heading'),identity=el('div'),name=el('h3'),domain=el('span',undefined,'wg-fleet-domain'),state=el('span',undefined,'wg-fleet-pill');
     identity.append(name,domain);head.append(identity,state);
@@ -220,13 +390,15 @@ window.pushokWgFleet = (() => {
     const facts=el('dl',undefined,'wg-fleet-facts'),capacityBox=el('div',undefined,'wg-fleet-capacity'),capacityLabel=el('span'),meter=el('meter');meter.min=0;meter.max=1;meter.setAttribute('aria-label','Заполнение сервера');capacityBox.append(capacityLabel,meter);
     const problem=el('p',undefined,'wg-fleet-error'),editor=el('div',undefined,'wg-fleet-editor'),status=feedback();
     const readinessBox=el('section',undefined,'wg-fleet-readiness'),observerBox=el('section',undefined,'wg-fleet-observer');
-    function replaceEditor(...children){editor.querySelectorAll('input[type=password]').forEach(node=>{node.value='';});shownSecret=null;revokeGuard=null;editor.replaceChildren(...children);}
-    tile.append(head,readinessBox,health,detail,observerBox,facts,capacityBox,problem);
+    function replaceEditor(...children){editor.querySelectorAll('input[type=password]').forEach(node=>{node.value='';});shownSecret=null;revokeGuard=null;editor.replaceChildren(...children);endpointView?.clear();}
+    endpointView=endpointSection(initial,canManage,done,alive,()=>replaceEditor());
+    tile.append(head,readinessBox,health,detail,observerBox,endpointView.box,facts,capacityBox,problem);
     function paint(next){
       row=next;
       if(shownSecret&&(!row.observer?.registered||row.observer.status==='configuration_changed'||row.observer.status==='revoked'||row.observer.probe_id!==shownSecret.probe_id||row.observer.generation!==shownSecret.generation))replaceEditor();
       if(revokeGuard&&!revokeGuard.matches(revokeGuard.target)){revokeGuard.confirm.disabled=true;revokeGuard.notice.textContent='Наблюдатель уже изменился. Откройте отзыв заново.';}
       paintReadiness(readinessBox,row);paintObserver(observerBox,row);delete tile.dataset.snapshotStale;
+      endpointView.paint(row);
       if(probeActions)probeActions.refresh();
       name.textContent=row.name||'Сервер';domain.textContent=[row.location,row.domain||'Домен ещё не назначен'].filter(Boolean).join(' · ');
       state.textContent=row.archived?'Архив':states[row.state]||'Состояние уточняется';state.dataset.state=row.archived?'archived':row.state||'unknown';
@@ -290,7 +462,7 @@ window.pushokWgFleet = (() => {
         let result;
         try{
           result=await sendEnroll('probe_enroll',pendingEnrollment,value=>{
-            const entry=value?.enrollment,node=value?.node,template=publicSetup(value?.setup)?.config_template;
+            const entry=value?.enrollment,node=value?.node,setup=publicSetup(value?.setup),template=setup?.schema_version===1?setup.config_template:null;
             return node?.id===pendingEnrollment.id&&entry?.server_id===node.id&&Number.isInteger(entry.server_version)&&entry.server_version===node.version&&
               typeof entry.probe_id==='string'&&Number.isInteger(entry.generation)&&entry.generation>0&&node.observer?.registered===true&&
               entry.probe_id===node.observer.probe_id&&entry.generation===node.observer.generation&&
@@ -327,7 +499,7 @@ window.pushokWgFleet = (() => {
       });
       const setupButton=action('Настройка наблюдателя',async()=>{
         if(!alive()||setupButton.disabled)return;observerBusy=true;refreshProbeActions();status.textContent='Получаем шаблон настройки…';
-        try{const result=await sendSetup('probe_setup',{id:row.id,version:row.version},value=>!!publicSetup(value?.setup));
+        try{const result=await sendSetup('probe_setup',{id:row.id,version:row.version},value=>publicSetup(value?.setup)?.schema_version===1);
           if(alive()){replaceEditor(setupPanel(result.setup,alive),action('Закрыть настройку',()=>replaceEditor()));editor.querySelector('details').open=true;status.textContent='Шаблон получен. Доступ наблюдателя не изменён.';}}
         catch(error){if(alive())status.textContent=error.message;}
         finally{observerBusy=false;if(alive())refreshProbeActions();}
@@ -355,8 +527,8 @@ window.pushokWgFleet = (() => {
       probeActions={refresh:refreshProbeActions};
       tools.append(check,edit,mode,drain,enroll,setupButton,revoke,cancelRetry);tile.append(tools,status,editor);
     }
-    function markStale(){tile.dataset.snapshotStale='true';readinessBox.dataset.ready='unknown';const title=readinessBox.querySelector('h4');if(title)title.textContent='Статус требует обновления';}
-    paint(initial);return {tile,paint,markStale};
+    function markStale(){tile.dataset.snapshotStale='true';endpointView.markStale();readinessBox.dataset.ready='unknown';const title=readinessBox.querySelector('h4');if(title)title.textContent='Статус требует обновления';}
+    paint(initial);return {tile,paint,markStale,clear:replaceEditor};
   }
 
   function renderOperations(host,operations,nodes,canManage,done,alive){
@@ -427,7 +599,7 @@ window.pushokWgFleet = (() => {
           if(cards.has(row.id))cards.get(row.id).paint(row);
           else{const card=nodeCard(row,canManage,done,alive);cards.set(row.id,card);nodes.append(card.tile);}
         }
-        for(const [id,card] of cards){if(!next.nodes.some(row=>row.id===id)){card.tile.remove();cards.delete(id);}}
+        for(const [id,card] of cards){if(!next.nodes.some(row=>row.id===id)){card.clear();card.tile.remove();cards.delete(id);}}
         nodes.querySelector('.wg-fleet-empty')?.remove();
         if(!next.nodes.length)nodes.append(el('p','Серверов WireGuard пока нет.','wg-fleet-note wg-fleet-empty'));
         renderOperations(operations,next.operations,next.nodes,canManage,done,alive);
