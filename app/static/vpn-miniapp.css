@@ -1,0 +1,23 @@
+/* VPN-only cabinet, independent of ordinary Shop and MTProxy layouts. */
+html body.vpn-miniapp {
+  --bg:#081825;--ink:#edf7fb;--muted:#a9c0cd;--line:#244451;--shop-accent:#087d83;
+  --shop-card:#122936;--shop-card-raised:#193745;--white:#122936;--green:#087d83;
+  color-scheme:dark;background:var(--bg);color:var(--ink);
+}
+body.vpn-miniapp:not([data-vpn-ready="true"]) :is(main,#miniapp-nav,#shop-mobile-nav,#account-btn,header.nav nav) {display:none!important}
+body.vpn-miniapp .vpn-login-notice {padding:24px 16px;text-align:center;color:var(--muted)}
+body.vpn-miniapp[data-vpn-ready="true"] .vpn-login-notice {display:none}
+body.vpn-miniapp :is(#auth-form,#auth-switch,#forgot-open,#forgot-form,#auth-mtproxy,#auth-guest,#guest-home,#shop-ai-help,#bot-link,#pushok-id-signin,#shop-announcement) {display:none!important}
+html body.vpn-miniapp .hero {border:1px solid #295565;background:radial-gradient(ellipse at 80% 10%,#16495b,#102c3c 55%,#102431);padding:clamp(18px,4vw,32px);border-radius:24px}
+html body.vpn-miniapp .hero h1 {font-size:clamp(30px,6vw,52px);color:var(--ink)}
+html body.vpn-miniapp .hero h1 em {color:#64e6e0}
+html body.vpn-miniapp .hero .button:not(:disabled) {background:#c52a3a;color:white;border:1px solid #fa5360;box-shadow:0 0 20px #d9385050;min-height:52px;border-radius:16px}
+html body.vpn-miniapp .hero .button:hover {background:#a92131}
+html body.vpn-miniapp :is(.plan,.how-guide,.steps article,.trial-offer,.subscription,.order,.account-empty,dialog,.account-shortcuts,.segmented) {color:var(--ink);background:var(--shop-card);border-color:var(--line)}
+html body.vpn-miniapp :is(button.secondary,.secondary,.segmented button:not(.chosen),input,textarea,select) {color:var(--ink);background:#17313f;border-color:var(--line)}
+html body.vpn-miniapp .text-link,html body.vpn-miniapp a:not(.button) {color:#7fe4e2}
+html body.vpn-miniapp #miniapp-nav {background:#0e2532;border-color:#294957}
+html body.vpn-miniapp #miniapp-nav [aria-current="page"] {color:#7fe4e2}
+html body.vpn-miniapp #miniapp-nav {padding-bottom:max(8px,env(safe-area-inset-bottom))}
+body.vpn-miniapp footer {display:flex;flex-wrap:wrap;gap:12px;padding-bottom:calc(88px + env(safe-area-inset-bottom))}
+@media(max-width:600px){html body.vpn-miniapp .hero{grid-template-columns:1fr;text-align:center}body.vpn-miniapp .hero .actions{justify-content:center}html body.vpn-miniapp .hero .visual{height:130px}body.vpn-miniapp .visual img{max-height:130px}}
