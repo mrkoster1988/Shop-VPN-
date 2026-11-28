@@ -587,7 +587,9 @@ async def bot_loop():
                         text = msg.get('text', '').split('@')[0].split(' ')[0]
                         if text in ('/start', '/buy', '/account'):
                             user = telegram_account(tg_id)
-                            await send(tg_id, 'Pushok VPN 🐾\nВыберите тариф, оплатите и получите подключение.\nСсылка входа в браузере одноразовая и действует 5 минут.',
+                            from . import vpn_miniapp
+                            message = ('Pushok Flow 🐾\nВыберите тариф или откройте свои подписки.' if vpn_miniapp.enabled() else 'Pushok VPN 🐾\nВыберите тариф, оплатите и получите подключение.\nСсылка входа в браузере одноразовая и действует 5 минут.')
+                            await send(tg_id, message,
                                        reply_markup=bot_menu(user['id']))
                         elif text in ('/terms','/paysupport'):
                             await send_shop_info(tg_id,'terms' if text=='/terms' else 'support')
