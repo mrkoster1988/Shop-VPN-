@@ -110,16 +110,21 @@ def update(data):
 
 def keyboard(user_id, make_ticket):
     """Создаёт приватную кнопку входа только при необходимости, без предпросмотра токена."""
+    from . import vpn_miniapp
+    vpn_only = vpn_miniapp.enabled()
     rows = {}
     icons = configured_icons()
     for item in get()['buttons']:
         if not item['enabled']:
             continue
         kind, label = item['id'], item['text']
+        if vpn_only and kind in ('link1', 'link2'):
+            continue
         if kind == 'buy':
-            button = {'text': label, 'web_app': {'url': c.PUBLIC_URL}}
+            button = {'text': label, 'web_app': {'url': vpn_miniapp.url() if vpn_only else c.PUBLIC_URL}}
         elif kind == 'account':
-            button = {'text': label, 'url': make_ticket(user_id)}
+            button = ({'text': 'Мои подписки', 'web_app': {'url': vpn_miniapp.url()+'?view=account'}}
+                      if vpn_only else {'text': label, 'url': make_ticket(user_id)})
         elif kind in ('support', 'terms'):
             button = {'text': label, 'callback_data': 'shop:' + kind}
         else:
