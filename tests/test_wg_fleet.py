@@ -258,6 +258,56 @@ def test_managed_endpoint_uses_udp_domain_and_requires_matching_export(client):
         fleet.render_config('node-a',CONFIG.replace('8.8.8.8','1.1.1.1'))
 
 
+@pytest.mark.parametrize('endpoint_ip,exported_endpoint', [
+    ('2606:4700:4700::abcd', '[2606:4700:4700::abcd]:51820'),
+    ('2606:4700:4700::abcd', '[2606:4700:4700:0000:0000:0000:0000:ABCD]:51820'),
+    ('2606:4700:4700::abcd', '[2606:4700:4700::ABCD]:51820'),
+    ('2606:4700:4700::abcd', '[2606:4700:4700::abcd]:443'),
+    ('8.8.8.8', '8.8.8.8:51820'),
+    ('2606:4700:4700::abcd', 'wg1.pushok.shop:51820'),
+])
+@pytest.mark.parametrize('line_ending', ['\n', '\r\n'])
+def test_managed_endpoint_accepts_equivalent_addresses_without_changing_profile(
+        client, endpoint_ip, exported_endpoint, line_ending):
+    node('node-a')
+    with db() as conn:
+        conn.execute('INSERT INTO wg_fleet_nodes(server_id,domain,endpoint_ip,dns_state,created) '
+                     "VALUES ('node-a','wg1.pushok.shop',?,'ready',0)", (endpoint_ip,))
+    raw = CONFIG.replace('8.8.8.8:51820', exported_endpoint)
+    raw = raw.replace('Address = 10.77.0.2/32\n',
+                      'Address = 10.77.0.2/32\nDNS = 1.1.1.1\nMTU = 1420\n\n')
+    raw = raw.replace('\n', line_ending)
+    port = exported_endpoint.rsplit(':', 1)[1]
+    assert fleet.render_config('node-a', raw) == raw.replace(
+        'Endpoint = ' + exported_endpoint, 'Endpoint = wg1.pushok.shop:' + port)
+
+
+@pytest.mark.parametrize('exported_endpoint,error', [
+    ('[2606:4700:4700::abce]:51820', 'FleetEndpointMismatch'),
+    ('1.1.1.1:51820', 'FleetEndpointMismatch'),
+    ('other.pushok.shop:51820', 'FleetEndpointMismatch'),
+    ('wg1.pushok.shop.example:51820', 'FleetEndpointMismatch'),
+    ('[2606:4700:4700::abcd%eth0]:51820', 'FleetEndpointInvalid'),
+    ('2606:4700:4700::abcd:51820', 'FleetEndpointInvalid'),
+    ('[2606:4700:4700:::abcd]:51820', 'FleetEndpointInvalid'),
+    ('[wg1.pushok.shop]:51820', 'FleetEndpointInvalid'),
+    ('[8.8.8.8]:51820', 'FleetEndpointInvalid'),
+    ('[2606:4700:4700::abcd]:0', 'FleetEndpointInvalid'),
+    ('[2606:4700:4700::abcd]:65536', 'FleetEndpointInvalid'),
+    ('[2606:4700:4700::abcd]:51820:51820', 'FleetEndpointInvalid'),
+    ('[2606:4700:4700::abcd]:\u0665\u0661\u0668\u0662\u0660', 'FleetEndpointInvalid'),
+    ('wg1.pushok.shop:51820\nEndpoint = invalid', 'FleetEndpointInvalid'),
+])
+def test_managed_ipv6_endpoint_rejects_other_hosts_and_malformed_exports(
+        client, exported_endpoint, error):
+    node('node-a')
+    with db() as conn:
+        conn.execute("INSERT INTO wg_fleet_nodes(server_id,domain,endpoint_ip,dns_state,created) "
+                     "VALUES ('node-a','wg1.pushok.shop','2606:4700:4700::abcd','ready',0)")
+    with pytest.raises(RuntimeError, match='^' + error + '$'):
+        fleet.render_config('node-a', CONFIG.replace('8.8.8.8:51820', exported_endpoint))
+
+
 def test_common_probe_target_failure_keeps_entire_fleet_recoverable(client,monkeypatch):
     node('node-a');node('node-b')
     entitled(client)
