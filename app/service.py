@@ -535,6 +535,9 @@ async def verify_shop_bot(client):
         raise BotOwnershipError('Telegram bot identity not verified')
     if me['username'].strip().lstrip('@').casefold() in {'pushok_app', 'mtproxy_pushok_bot'}:
         raise BotOwnershipError('Reserved central Pushok bot')
+    from . import vpn_miniapp
+    if vpn_miniapp.enabled() and me['username'].strip().lstrip('@').casefold() != c.BOT_USERNAME.casefold():
+        raise BotOwnershipError('VPN Mini App bot username mismatch')
     response = await client.post(api+'getWebhookInfo', json={})
     response.raise_for_status()
     data = response.json()
