@@ -1,6 +1,7 @@
 """Separate VPN Mini App entry, using the existing Shop account and order store."""
 import hashlib
 import os
+import re
 import time
 from urllib.parse import parse_qsl
 
@@ -63,6 +64,31 @@ def login(data: Login, request: Request):
         # Keep the existing account, its subscriptions and its Flow identity links.
         new_session = security.session(response, uid, conn)
         conn.execute('INSERT INTO vpn_miniapp_proofs VALUES (?,?,?)',
-                     (proof, new_session, int(fields['auth_date']) + 3601))
+                     (proof, new_session, now + 604800))
     flow_auto_provision.after_login(uid)
     return response
+
+def scoped_session(request):
+    raw = request.cookies.get('session', '')
+    if not raw:
+        return False
+    with db() as conn:
+        return conn.execute('SELECT 1 FROM vpn_miniapp_proofs WHERE session_hash=? AND expires>?',
+                            (security.digest(raw), int(time.time()))).fetchone() is not None
+
+def page_html(html):
+    # The ordinary shop template stays unchanged. Do not emit ad controls in
+    # the dedicated view, even when inspected outside the Telegram client.
+    html = html.replace('<body class="shop-public-ui">', '<body class="shop-public-ui vpn-miniapp" data-vpn-miniapp="true">')
+    html = html.replace('</head>', '<link rel="stylesheet" href="__BASE_PATH__/static/vpn-miniapp.css"></head>')
+    html = html.replace('<main>', '<p class="wrap vpn-login-notice" id="vpn-login-notice" role="status">Откройте Pushok Flow из отдельного Telegram-бота.</p><main>')
+    html = html.replace('<title>Pushok Shop — подключения без лишних шагов</title>', '<title>Pushok Flow — подписки</title>')
+    html = html.replace('Pushok<span class="muted"> Shop</span>', 'Pushok<span class="muted"> Flow</span>')
+    html = html.replace('✳ Pushok Shop</a>', '✳ Pushok Flow</a>')
+    html = html.replace('href="__BASE_PATH__/">', 'href="__BASE_PATH__/vpn">')
+    html = html.replace('Выбрать тариф</a>', 'Подключить</a>', 1)
+    html = re.sub(r'<details id="account-extras">.*?</details>', '', html, flags=re.S)
+    html = re.sub(r'<dialog id="ads-dialog".*?</dialog>', '', html, flags=re.S)
+    html = html.replace('<a class="text-link" href="__BASE_PATH__/admin">Вход для сотрудников</a>', '')
+    html = html.replace('__BANK_REVIEW_LINK__', '')
+    return html
