@@ -781,7 +781,9 @@ app.include_router(cabinet_stars.router)
 app.include_router(cabinet_notices.router)
 
 @app.post('/api/auth/telegram')
-async def tg_login(data: TgAuth):
+async def tg_login(data: TgAuth, request: Request):
+    if vpn_miniapp.enabled():
+        return vpn_miniapp.login(vpn_miniapp.Login(init_data=data.init_data), request)
     tg = telegram_user(data.init_data)
     user = service.telegram_account(tg['id'])
     response = JSONResponse({'ok': True})
