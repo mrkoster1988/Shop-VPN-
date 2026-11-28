@@ -260,12 +260,17 @@ async function run(browser,width){
   secret=await enrollment();await first.getByRole('button',{name:'Изменить',exact:true}).click();
   assert.equal(await secret.evaluate(input=>input.value),'');await secret.dispose();
   secret=await enrollment();state.nodes[0].version++;state.nodes[0].observer.probe_id='changed-by-another-owner';state.nodes[0].observer.generation++;
-  await page.clock.runFor(12050);assert.equal(await secret.evaluate(input=>input.value),'');await secret.dispose();
+  await page.clock.runFor(12050);
+  // Advancing timers starts the poll; wait for its asynchronous response and paint.
+  await page.waitForFunction(input=>input.value==='',secret);
+  assert.equal(await secret.evaluate(input=>input.value),'');await secret.dispose();
   assert.equal(await page.getByLabel('Секрет проверки',{exact:true}).count(),0);
   await first.getByRole('button',{name:'Отозвать доступ проверки',exact:true}).click();const staleConfirm=first.getByRole('button',{name:'Подтвердить отзыв',exact:true});
   const beforeRevoke=writes.filter(row=>row.action==='probe_revoke').length;
   state.nodes[0].version++;state.nodes[0].observer.probe_id='another-current-observer';state.nodes[0].observer.generation++;
-  await page.clock.runFor(12050);assert.equal(await staleConfirm.isDisabled(),true);
+  await page.clock.runFor(12050);
+  await contains(page,'[data-node-id="server-1"] .wg-fleet-editor .wg-fleet-feedback','Наблюдатель уже изменился');
+  assert.equal(await staleConfirm.isDisabled(),true);
   assert.equal(writes.filter(row=>row.action==='probe_revoke').length,beforeRevoke);
   await first.getByRole('button',{name:'Отмена',exact:true}).click();
   await first.getByRole('button',{name:'Отозвать доступ проверки',exact:true}).click();replaceDuringRevoke=true;
@@ -308,4 +313,4 @@ async function run(browser,width){
   const scenarios=[];for(const width of [390,1100])scenarios.push(await run(browser,width));
   console.log(JSON.stringify({status:'passed',scenarios,scope:'synthetic admin UI; no live API, DNS or VPN traffic'}));
  }finally{await browser.close();}
-})().catch(error=>{console.error(error.message);process.exitCode=1;});
+})().catch(error=>{console.error(error.stack||error.message);process.exitCode=1;});
