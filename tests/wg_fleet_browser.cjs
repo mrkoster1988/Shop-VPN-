@@ -13,14 +13,27 @@ function fixture(){
   dns_state:'ready',state:'draining',health:'ok',traffic_verified:false,probe_status:'unhealthy',archived:false,
   load_score:.25,capacity:500,occupied:10,primary_count:7,standby_count:3,version:1,
   api_checked_at:1799996400,checked_at:1800000000,error_code:null,
+  readiness:{can_activate:false,eligible_for_new:false,activation_blockers:['probe_unhealthy'],allocation_blockers:['probe_unhealthy','node_inactive'],configuration_scope:'standard'},
+  observer:{registered:true,probe_id:'probe-1',generation:7,status:'unhealthy',failure_code:'https_failed',checked_at:1800000000,received_at:1800000001,report_expires_at:1800000180},
   settings:{api:'wgdashboard',url:'https://panel.example.invalid',configuration:'wg0',
    panel_timezone:'Europe/Moscow',schedule_expiry:true,token_configured:true}};
  return {nodes:[node,{...clone(node),id:'server-2',name:'Хельсинки',location:'Финляндия',domain:'wg2.pushok.shop',
   state:'disabled',health:'unknown',probe_status:'unregistered',capacity:0,load_score:null,
-  dns_state:'pending',checked_at:null,api_checked_at:null}],
+  dns_state:'pending',checked_at:null,api_checked_at:null,
+  readiness:{can_activate:false,eligible_for_new:false,activation_blockers:['api_unchecked','dns_pending','probe_unregistered'],allocation_blockers:['node_inactive'],configuration_scope:'standard'},
+  observer:{registered:false,probe_id:null,generation:null,status:'unregistered',failure_code:null,checked_at:null,received_at:null,report_expires_at:null}}],
   operations:[{id:'move-1',source_server_id:'server-1',state:'revoking',total:7,completed:7,failed:0,
    error:'RemoteRevokeUnconfirmed',pending_revocations:3,deadline:1800086400,lost:false}],
   policy:{enabled:true,standby_count:1,version:1}};
+}
+
+function setup(node){
+ const report=origin+base+'/api/admin/wg-fleet/probes/report';
+ return {schema_version:1,report_url:report,assignment_url:origin+base+'/api/admin/wg-fleet/probes/assignment',
+  config_template:{schema_version:1,server_id:node.id,server_version:node.version,probe_id:node.observer.probe_id,generation:node.observer.generation,
+   namespace:'<NAMESPACE>',interface:'<INTERFACE>',server_public_key:'<PUBLIC_KEY>',dns_server:'<DNS>',https_url:'<HTTPS_URL>',https_status:200,
+   bandwidth_capacity_bps:'<CAPACITY>',metrics_ssh:{host:'<HOST>',port:22,user:'<USER>',private_key_file:'<KEY_FILE>',known_hosts_file:'<HOSTS_FILE>',interface:'<INTERFACE>'},
+   report_url:report,token_file:'<TOKEN_FILE>',state_file:'<STATE_FILE>'},required_inputs:['namespace','token_file'],instructions:['Заполните шаблон на независимом узле проверки.']};
 }
 
 async function count(page,selector,expected){
@@ -39,9 +52,10 @@ async function layout(page){
 
 async function run(browser,width){
  const context=await browser.newContext({viewport:{width,height:900},locale:'ru-RU',timezoneId:'Europe/Moscow',reducedMotion:'reduce'});
- const page=await context.newPage();page.setDefaultTimeout(10000);
+ const page=await context.newPage();page.setDefaultTimeout(10000);await page.clock.install();
  const errors=[],unexpected=[],writes=[],consoleText=[];
- const state=fixture(),creates=new Map();let actorRole='owner',snapshots=0,firstCreate=true,enrollments=0;
+ const state=fixture(),creates=new Map(),enrollmentReceipts=new Map(),revocations=new Map();
+ let actorRole='owner',snapshots=0,firstCreate=true,enrollments=0,firstEnroll=true,mixedEnrollment=true,failSnapshot=false,replaceDuringRevoke=false;
  page.on('pageerror',error=>errors.push(error.message));
  page.on('console',message=>consoleText.push(message.text()));
  await page.route('**/*',async route=>{
@@ -57,26 +71,46 @@ async function run(browser,width){
   if(p==='/favicon.ico')return route.fulfill({status:204,body:''});
   if(p===base+'/api/admin/auth/logout'&&method==='POST')return route.fulfill({json:{ok:true}});
   if(p===base+'/api/admin/wg-fleet'&&method==='GET'){
-   snapshots++;const data=clone(state);
+   snapshots++;if(failSnapshot)return route.fulfill({status:503,json:{detail:'wg_fleet_node_unavailable'}});const data=clone(state);
    if(actorRole!=='owner')data.nodes.forEach(node=>delete node.settings);
    return route.fulfill({json:data});
-  }
-  if(p===base+'/api/admin/wg-fleet/probes/enroll'&&method==='POST'){
-   const body=request.postDataJSON();writes.push({action:'enroll',payload:body});
-   if(actorRole!=='owner')return route.fulfill({status:403,json:{detail:'Управление узлами доступно разработчику.'}});
-   const node=state.nodes.find(row=>row.id===body.id);node.version++;enrollments++;
-   return route.fulfill({json:{server_id:node.id,server_version:node.version,probe_id:'probe-1',generation:enrollments,token:probeToken}});
   }
   if(p===base+'/api/admin/wg-fleet/commands'&&method==='POST'){
    const body=request.postDataJSON();writes.push(body);const {action,payload}=body;
    if(actorRole!=='owner')return route.fulfill({status:403,json:{detail:'Управление узлами доступно разработчику.'}});
+   if(action==='probe_setup'){
+    const node=state.nodes.find(row=>row.id===payload.id);return route.fulfill({json:{setup:setup(node)}});
+   }
+   if(action==='probe_enroll'){
+    const node=state.nodes.find(row=>row.id===payload.id);
+    if(!enrollmentReceipts.has(body.request_id)){
+     assert.equal(payload.version,node.version);node.version++;enrollments++;
+     node.observer={registered:true,probe_id:'new-probe-'+enrollments,generation:(node.observer.generation||0)+1,status:'never_reported',failure_code:null,checked_at:null,received_at:null,report_expires_at:null};
+     node.readiness={can_activate:false,eligible_for_new:false,activation_blockers:['probe_never_reported'],allocation_blockers:['probe_never_reported','node_inactive'],configuration_scope:'standard'};
+     enrollmentReceipts.set(body.request_id,{payload:clone(payload),probe_id:node.observer.probe_id,generation:node.observer.generation});
+    }
+    const receipt=enrollmentReceipts.get(body.request_id);assert.deepEqual(receipt.payload,payload);
+    if(firstEnroll){firstEnroll=false;return route.abort('timedout');}
+    const result={node:clone(node),enrollment:{server_id:node.id,server_version:node.version,probe_id:receipt.probe_id,generation:receipt.generation,token:probeToken},setup:setup(node)};
+    if(mixedEnrollment){mixedEnrollment=false;result.setup.config_template.probe_id='wrong-probe';result.setup.config_template.generation++;}
+    return route.fulfill({json:result});
+   }
+   if(action==='probe_revoke'){
+    const node=state.nodes.find(row=>row.id===payload.id);
+    if(!revocations.has(body.request_id)){
+     assert.equal(payload.version,node.version);assert.equal(payload.probe_id,node.observer.probe_id);assert.equal(payload.generation,node.observer.generation);
+     revocations.set(body.request_id,clone(payload));node.version++;node.observer.registered=false;node.observer.status='revoked';
+     if(replaceDuringRevoke){replaceDuringRevoke=false;node.version++;node.observer={...node.observer,registered:true,probe_id:'replacement-after-revoke',generation:node.observer.generation+1,status:'never_reported'};return route.abort('timedout');}
+    }else assert.deepEqual(revocations.get(body.request_id),payload);
+    return route.fulfill({json:{node:clone(node)}});
+   }
    if(action==='create'){
     // The first request is persisted, then its reply is lost. Only the same UUID deduplicates the retry.
     if(!creates.has(body.request_id)){
      const node={...clone(state.nodes[0]),id:'server-'+(state.nodes.length+1),name:payload.name,location:payload.location,
       endpoint_ip:payload.endpoint_ip,capacity:payload.capacity,state:'disabled',health:'unknown',traffic_verified:false,
       primary_count:0,standby_count:0,occupied:0,domain:'wg'+(state.nodes.length+1)+'.pushok.shop',version:1,
-      settings:{...payload.settings,token_configured:true}};
+      readiness:clone(state.nodes[1].readiness),observer:clone(state.nodes[1].observer),settings:{...payload.settings,token_configured:true}};
      delete node.settings.token;state.nodes.push(node);creates.set(body.request_id,node);
     }
     if(firstCreate){firstCreate=false;return route.abort('timedout');}
@@ -122,7 +156,21 @@ async function run(browser,width){
   assert.equal(await page.locator('#wg-fleet-section').isVisible(),false);
  }
  async function enrollment(){
-  await page.locator('[data-node-id="server-1"]').getByRole('button',{name:'Подключить проверку трафика',exact:true}).click();
+  const missed=firstEnroll,first=page.locator('[data-node-id="server-1"]');
+  await first.getByRole('button',{name:/^(Подключить проверку трафика|Заменить доступ проверки)$/}).click();
+  const confirm=first.getByRole('button',{name:'Выдать новый доступ',exact:true});if(await confirm.isVisible())await confirm.click();
+  if(missed){
+   await contains(page,'[data-node-id="server-1"] > .wg-fleet-feedback','не подтвердил');
+   const version=state.nodes[0].version;await page.clock.runFor(12050);await contains(page,'[data-node-id="server-1"] .wg-fleet-observer-status','Ожидается первый отчёт');
+   await first.getByRole('button',{name:'Повторить получение доступа',exact:true}).click();
+   await contains(page,'[data-node-id="server-1"] > .wg-fleet-feedback','не подтвердил');
+   assert.equal(await page.getByLabel('Секрет проверки',{exact:true}).count(),0,'Mixed identity must not expose credentials');
+   assert.equal(await first.locator('.wg-fleet-setup').count(),0,'Mixed identity must not expose a template');
+   await first.getByRole('button',{name:'Повторить получение доступа',exact:true}).click();
+   const attempts=writes.filter(row=>row.action==='probe_enroll');assert.equal(attempts.length,3);
+   for(const attempt of attempts){assert.equal(attempt.request_id,attempts[0].request_id);assert.deepEqual(attempt.payload,attempts[0].payload);}
+   assert.equal(enrollmentReceipts.size,1);assert.equal(state.nodes[0].version,version);
+  }
   const secret=page.getByLabel('Секрет проверки',{exact:true});await secret.waitFor({state:'visible'});
   assert.equal(await secret.getAttribute('type'),'password');
   assert.ok(await secret.evaluate(input=>input.readOnly));
@@ -195,10 +243,41 @@ async function run(browser,width){
   assert.match(await page.locator('[data-operation-id="move-2"]').textContent(),/Перенесено: 0 из 3/);
   assert.doesNotMatch(await page.locator('[data-operation-id="move-2"]').textContent(),/Перенос завершён/);
 
+  assert.match(await first.locator('.wg-fleet-readiness').textContent(),/Узел пока не готов/);
+  assert.match(await first.locator('.wg-fleet-observer').textContent(),/Не прошла проверка HTTPS/);
+  state.nodes[0].state='active';state.nodes[0].readiness={can_activate:true,eligible_for_new:false,activation_blockers:[],allocation_blockers:['policy_disabled'],configuration_scope:'guest'};
+  await page.clock.runFor(12050);await contains(page,'[data-node-id="server-1"] .wg-fleet-readiness','Распределение подключений выключено');
+  assert.match(await first.locator('.wg-fleet-readiness-title').textContent(),/Проверки пройдены/);
+  assert.match(await first.locator('.wg-fleet-readiness').textContent(),/Гостевой пул/);
+  assert.doesNotMatch(await first.locator('.wg-fleet-pill').textContent(),/Принимает подключения/);
+  failSnapshot=true;await page.clock.runFor(12050);await contains(page,'[data-node-id="server-1"] .wg-fleet-readiness-title','Статус требует обновления');
+  assert.equal(await first.locator('.wg-fleet-readiness').getAttribute('data-ready'),'unknown');
+  failSnapshot=false;await page.clock.runFor(12050);await contains(page,'[data-node-id="server-1"] .wg-fleet-readiness-title','Проверки пройдены');
   let secret=await enrollment();
   await page.getByRole('button',{name:'Закрыть реквизиты',exact:true}).click();
   assert.equal(await secret.evaluate(input=>input.value),'');await secret.dispose();
   assert.equal(await page.getByLabel('Секрет проверки',{exact:true}).count(),0);
+  secret=await enrollment();await first.getByRole('button',{name:'Изменить',exact:true}).click();
+  assert.equal(await secret.evaluate(input=>input.value),'');await secret.dispose();
+  secret=await enrollment();state.nodes[0].version++;state.nodes[0].observer.probe_id='changed-by-another-owner';state.nodes[0].observer.generation++;
+  await page.clock.runFor(12050);assert.equal(await secret.evaluate(input=>input.value),'');await secret.dispose();
+  assert.equal(await page.getByLabel('Секрет проверки',{exact:true}).count(),0);
+  await first.getByRole('button',{name:'Отозвать доступ проверки',exact:true}).click();const staleConfirm=first.getByRole('button',{name:'Подтвердить отзыв',exact:true});
+  const beforeRevoke=writes.filter(row=>row.action==='probe_revoke').length;
+  state.nodes[0].version++;state.nodes[0].observer.probe_id='another-current-observer';state.nodes[0].observer.generation++;
+  await page.clock.runFor(12050);assert.equal(await staleConfirm.isDisabled(),true);
+  assert.equal(writes.filter(row=>row.action==='probe_revoke').length,beforeRevoke);
+  await first.getByRole('button',{name:'Отмена',exact:true}).click();
+  await first.getByRole('button',{name:'Отозвать доступ проверки',exact:true}).click();replaceDuringRevoke=true;
+  await first.getByRole('button',{name:'Подтвердить отзыв',exact:true}).click();
+  await contains(page,'[data-node-id="server-1"] .wg-fleet-editor .wg-fleet-feedback','не подтвердил');
+  await first.getByRole('button',{name:'Подтвердить отзыв',exact:true}).click();
+  await contains(page,'[data-node-id="server-1"] > .wg-fleet-feedback','Сейчас подключён другой наблюдатель');
+  assert.equal(state.nodes[0].observer.registered,true);assert.equal(state.nodes[0].observer.probe_id,'replacement-after-revoke');
+  const revoked=writes.filter(row=>row.action==='probe_revoke');assert.equal(revoked.length,2);assert.equal(revoked[0].request_id,revoked[1].request_id);
+  await first.getByRole('button',{name:'Настройка наблюдателя',exact:true}).click();await first.locator('.wg-fleet-setup[open]').waitFor({state:'visible'});
+  assert.equal(await page.getByLabel('Секрет проверки',{exact:true}).count(),0);await layout(page);
+  await page.screenshot({path:path.join(output,'wg-fleet-'+width+'-observer-setup.png'),fullPage:true});
   secret=await enrollment();await home();
   assert.equal(await secret.evaluate(input=>input.value),'');await secret.dispose();
   await count(page,'.wg-fleet-card',0);
@@ -219,12 +298,12 @@ async function run(browser,width){
   assert.equal(consoleText.some(text=>text.includes(panelToken)||text.includes(probeToken)),false,'Credentials must not be logged');
   assert.deepEqual(errors,[]);assert.deepEqual(unexpected,[]);
   return {width,checks:['role-scoped navigation','API versus traffic','separate endpoint IP','metadata preserves credentials',
-   'same UUID after timed-out write','revoking and preparing are pending','one-time secret close/navigation/logout cleanup','no horizontal overflow']};
+   'same UUID after timed-out create and enrollment with intervening poll and mixed template identity','readiness versus policy and stale snapshot','observer CAS revoke and safe replay after replacement','revoking and preparing are pending','one-time secret close/navigation/logout cleanup','no horizontal overflow']};
  }finally{await context.close();}
 }
 
 (async()=>{
- const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+ const browser=await chromium.launch({headless:true,args:['--no-sandbox'],executablePath:process.env.BROWSER_EXECUTABLE||undefined});
  try{
   const scenarios=[];for(const width of [390,1100])scenarios.push(await run(browser,width));
   console.log(JSON.stringify({status:'passed',scenarios,scope:'synthetic admin UI; no live API, DNS or VPN traffic'}));

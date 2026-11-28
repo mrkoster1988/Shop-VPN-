@@ -31,6 +31,7 @@ import urllib.request
 MAX_CONFIG_BYTES = 65536
 SAFE_PATH = '/usr/sbin:/usr/bin:/sbin:/bin'
 ENV = {'PATH': SAFE_PATH, 'LANG': 'C', 'LC_ALL': 'C'}
+REPORT_SUFFIX = '/api/admin/wg-fleet/probes/report'
 
 
 class ProbeFailure(Exception):
@@ -62,10 +63,13 @@ def _safe_url(value, *, report=False):
     except ValueError:
         raise ProbeFailure('InvalidHttpsUrl') from None
     if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password
-            or parsed.fragment or parsed.query or any(ch.isspace() for ch in value)
+            or parsed.fragment or parsed.query or '\\' in value
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
             or (port is not None and not 1 <= port <= 65535)):
         raise ProbeFailure('InvalidHttpsUrl')
-    if report and parsed.path != '/api/admin/wg-fleet/probes/report':
+    # Match the same canonical base paths accepted by Shop's PUBLIC_URL.
+    # A suffix-only check would also accept encoded traversal or double slashes.
+    if report and not re.fullmatch(r'(?:/[A-Za-z0-9_-]+)*' + re.escape(REPORT_SUFFIX), parsed.path):
         raise ProbeFailure('InvalidReportEndpoint')
     return parsed
 
@@ -336,8 +340,7 @@ def collect_metrics(config):
     ssh = config['metrics_ssh']
     try:
         _protected_read(ssh['private_key_file'])  # Validate permissions; never log its bytes.
-        if not Path(ssh['known_hosts_file']).is_file():
-            raise ProbeFailure('metrics_failed')
+        _protected_read(ssh['known_hosts_file'])
         script = 'interface = ' + repr(ssh['interface']) + '\n' + METRICS_SCRIPT
         output = _run([_binary('ssh'), '-T', '-F', '/dev/null', '-oBatchMode=yes',
             '-oIdentitiesOnly=yes', '-oStrictHostKeyChecking=yes', '-oForwardAgent=no',
@@ -365,27 +368,43 @@ def _write_json(path, data):
             file.flush()
             os.fsync(file.fileno())
         os.replace(temporary, target)
+        directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
 
 
-def next_sequence(config):
-    """Caller holds the separate lock until submission has finished."""
+def sequence_state(config):
+    """Read and validate an existing counter without creating or advancing it."""
     path = Path(config['state_file'])
-    # Descriptive/state changes may rebase server_version without changing
-    # this probe's identity. Its sequence must continue across such changes.
-    binding = [config[field] for field in ('server_id', 'generation', 'probe_id')]
     previous = None
     if path.exists() or path.is_symlink():
         try:
             previous = json.loads(_protected_read(path))
             if (not isinstance(previous, dict) or set(previous) != {'binding', 'sequence'}
-                    or type(previous['sequence']) is not int or not 1 <= previous['sequence'] < 2**63 - 1):
+                    or type(previous['sequence']) is not int or not 1 <= previous['sequence'] < 2**63 - 1
+                    or not isinstance(previous['binding'], list) or len(previous['binding']) != 3
+                    or not isinstance(previous['binding'][0], str) or not isinstance(previous['binding'][2], str)
+                    or type(previous['binding'][1]) is not int or previous['binding'][1] < 1):
                 raise ValueError()
         except (ValueError, UnicodeError):
             raise ProbeFailure('InvalidSequenceState') from None
+    return previous
+
+
+def next_sequence(config, *, require_existing=False):
+    """Caller holds the separate lock until submission has finished."""
+    # Descriptive changes can rebase server_version, but cannot reset sequence.
+    binding = [config[field] for field in ('server_id', 'generation', 'probe_id')]
+    previous = sequence_state(config)
+    if require_existing and (previous is None or previous['binding'] != binding):
+        raise ProbeFailure('SequenceStateRequired')
     sequence = previous['sequence'] + 1 if previous and previous['binding'] == binding else 1
+    path = Path(config['state_file'])
     _write_json(path, {'binding': binding, 'sequence': sequence})
     return sequence
 
@@ -400,7 +419,9 @@ def _authorized_request(config, *, report=None):
     if not re.fullmatch(r'[A-Za-z0-9_-]{32,512}', token):
         raise ProbeFailure('InvalidProbeToken')
     payload = json.dumps(report, separators=(',', ':'), allow_nan=False).encode() if report is not None else None
-    url = config['report_url'] if report is not None else config['report_url'].removesuffix('/report') + '/assignment'
+    parsed = _safe_url(config['report_url'], report=True)
+    url = parsed.geturl() if report is not None else parsed._replace(
+        path=parsed.path.removesuffix('/report') + '/assignment').geturl()
     request = urllib.request.Request(url, data=payload, method='POST' if report is not None else 'GET',
         headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(),
@@ -463,6 +484,8 @@ def main():
     parser.add_argument('--config', required=True)
     parser.add_argument('--report-file', help='Optional protected local JSON; contains no secrets')
     parser.add_argument('--no-submit', action='store_true', help='Run checks and retain sequence without API submission')
+    parser.add_argument('--require-state', action='store_true',
+                        help='Periodic runs must retain an existing counter for this enrollment')
     args = parser.parse_args()
     try:
         config = load_config(args.config)
@@ -478,7 +501,7 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise ProbeFailure('ProbeAlreadyRunning') from None
-            report = collect(config, next_sequence(config))
+            report = collect(config, next_sequence(config, require_existing=args.require_state))
             if args.report_file:
                 _write_json(args.report_file, report)
             if not args.no_submit:

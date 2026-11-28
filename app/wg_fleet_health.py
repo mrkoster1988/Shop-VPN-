@@ -63,7 +63,9 @@ def create_schema(conn):
         generation INTEGER NOT NULL CHECK(generation > 0),
         last_sequence INTEGER NOT NULL DEFAULT 0 CHECK(last_sequence >= 0),
         last_finished_at INTEGER NOT NULL DEFAULT 0,
-        registered_at INTEGER NOT NULL)''')
+        registered_at INTEGER NOT NULL, revoked_at INTEGER)''')
+    if 'revoked_at' not in {row[1] for row in conn.execute('PRAGMA table_info(wg_fleet_probes)')}:
+        conn.execute('ALTER TABLE wg_fleet_probes ADD COLUMN revoked_at INTEGER')
     conn.execute('''CREATE TABLE IF NOT EXISTS wg_fleet_health (
         server_id TEXT PRIMARY KEY REFERENCES wg_fleet_probes(server_id),
         server_version INTEGER NOT NULL, generation INTEGER NOT NULL,
@@ -96,8 +98,10 @@ def register_probe(conn, server_id, server_version, probe_id, generation):
     if old:
         if generation < old['generation'] or server_version < old['server_version']:
             raise HealthReportError('ProbeGenerationRollback')
+        if old['revoked_at'] is not None and generation <= old['generation']:
+            raise HealthReportError('ProbeGenerationRequired')
         if generation == old['generation'] and server_version == old['server_version']:
-            if probe_id != old['probe_id']:
+            if probe_id != old['probe_id'] or old['revoked_at'] is not None:
                 raise HealthReportError('ProbeGenerationRequired')
             return {'server_id': server_id, 'server_version': server_version,
                     'probe_id': probe_id, 'generation': generation}
@@ -106,14 +110,26 @@ def register_probe(conn, server_id, server_version, probe_id, generation):
         raise HealthReportError('ProbeIdentityAlreadyRegistered')
     conn.execute('DELETE FROM wg_fleet_health WHERE server_id=?', (server_id,))
     conn.execute('''INSERT INTO wg_fleet_probes
-        (server_id,server_version,probe_id,generation,last_sequence,last_finished_at,registered_at)
-        VALUES (?,?,?,?,0,0,?) ON CONFLICT(server_id) DO UPDATE SET
+        (server_id,server_version,probe_id,generation,last_sequence,last_finished_at,registered_at,revoked_at)
+        VALUES (?,?,?,?,0,0,?,NULL) ON CONFLICT(server_id) DO UPDATE SET
         server_version=excluded.server_version,probe_id=excluded.probe_id,
         generation=excluded.generation,last_sequence=0,last_finished_at=0,
-        registered_at=excluded.registered_at''',
+        registered_at=excluded.registered_at,revoked_at=NULL''',
         (server_id, server_version, probe_id, generation, int(time.time())))
     return {'server_id': server_id, 'server_version': server_version,
             'probe_id': probe_id, 'generation': generation}
+
+
+def revoke_probe(conn, server_id, probe_id, generation, *, now=None):
+    """Invalidate evidence without forgetting the last identity or sequence."""
+    now = int(time.time()) if now is None else _integer(now, 1)
+    registration = _one(conn, 'SELECT * FROM wg_fleet_probes WHERE server_id=?', (server_id,))
+    if (not registration or registration['probe_id'] != probe_id
+            or registration['generation'] != generation):
+        raise HealthReportError('ProbeIdentityChanged')
+    conn.execute('UPDATE wg_fleet_probes SET revoked_at=COALESCE(revoked_at,?) WHERE server_id=?',
+                 (now, server_id))
+    conn.execute('DELETE FROM wg_fleet_health WHERE server_id=?', (server_id,))
 
 
 def validate_report(report, *, now=None):
@@ -179,7 +195,8 @@ def ingest(conn, report, authenticated_probe_id, *, now=None):
         raise HealthReportError('ProbeAuthenticationMismatch')
     registration = _one(conn, 'SELECT * FROM wg_fleet_probes WHERE server_id=?', (data['server_id'],))
     node = _one(conn, 'SELECT protocol,version FROM servers WHERE id=?', (data['server_id'],))
-    if not registration or registration['probe_id'] != authenticated_probe_id:
+    if (not registration or registration['probe_id'] != authenticated_probe_id
+            or registration['revoked_at'] is not None):
         raise HealthReportError('ProbeNotRegistered')
     if (not node or node['protocol'] != 'wg' or node['version'] != data['server_version']
             or registration['server_version'] != data['server_version']
@@ -222,6 +239,8 @@ def health_summary(conn, sid, version, *, now=None):
             'bandwidth_utilization_percent': None, 'failure_code': None}
     if not registration:
         return base
+    if registration['revoked_at'] is not None:
+        return {**base, 'status': 'revoked'}
     if not node or node['version'] != version or registration['server_version'] != version:
         return {**base, 'status': 'configuration_changed'}
     data = _one(conn, 'SELECT * FROM wg_fleet_health WHERE server_id=?', (sid,))
@@ -244,6 +263,48 @@ def health_summary(conn, sid, version, *, now=None):
             'status': 'healthy' if data['healthy'] else 'unhealthy'}
 
 
+def probe_blocker(status):
+    return None if status['healthy'] else 'probe_' + status['status']
+
+
+def candidate_details(conn, original, *, now=None):
+    """The selector and management readiness use exactly the same load gates."""
+    now = int(time.time()) if now is None else _integer(now, 1)
+    row = dict(original)
+    sid = row.get('server_id') or row.get('id')
+    blockers = []
+    if row.get('state', 'active') != 'active':
+        blockers.append('node_inactive')
+    if not row.get('accept_new', True):
+        blockers.append('assignments_disabled')
+    if row.get('health') != 'ok':
+        blockers.append('api_failed' if row.get('health') == 'error' else 'api_unchecked')
+    try:
+        version = _integer(row.get('version', row.get('server_version')), 1)
+        capacity = _integer(row.get('capacity', 0))
+        occupied = _integer(row.get('occupied', 0))
+        reserved = _integer(row.get('reserved', 0))
+    except HealthReportError:
+        return {'blockers': [*blockers, 'profile_invalid'], 'score': None, 'health': None}
+    used = occupied + reserved
+    if capacity and used >= capacity:
+        blockers.append('capacity_full')
+    status = health_summary(conn, sid, version, now=now)
+    reason = probe_blocker(status)
+    if reason:
+        blockers.append(reason)
+    score = None
+    if status['healthy']:
+        # Never round before comparing: random ties mean mathematically equal loads.
+        cpu = Fraction(str(status['cpu_percent'])) / 100
+        bandwidth = Fraction(max(status['rx_bps'], status['tx_bps']), status['bandwidth_capacity_bps'])
+        slots = Fraction(used, capacity) if capacity else Fraction(0)
+        score = max(cpu, bandwidth, slots)
+        if score >= 1:
+            blockers.append('load_full')
+    return {'blockers': blockers, 'score': score, 'health': status}
+
+
 def _ranked(conn, candidates, now):
     result = []
     seen = set()
@@ -253,33 +314,10 @@ def _ranked(conn, candidates, now):
         if not sid or sid in seen:
             continue
         seen.add(sid)
-        if row.get('state', 'active') != 'active' or not row.get('accept_new', True):
+        details = candidate_details(conn, row, now=now)
+        if details['blockers']:
             continue
-        if row.get('health') == 'error':
-            continue  # New issuance still needs the management API.
-        try:
-            version = _integer(row.get('version', row.get('server_version')), 1)
-            capacity = _integer(row.get('capacity', 0))
-            occupied = _integer(row.get('occupied', 0))
-            reserved = _integer(row.get('reserved', 0))
-        except HealthReportError:
-            continue
-        used = occupied + reserved
-        if capacity and used >= capacity:
-            continue
-        status = health_summary(conn, sid, version, now=now)
-        if not status['healthy']:
-            continue
-        # Fractions preserve a strict minimum: rounding may never create a tie
-        # between different loads. Zero capacity means explicitly unbounded
-        # subscription slots, not unbounded CPU or network throughput.
-        cpu = Fraction(str(status['cpu_percent'])) / 100
-        bandwidth = Fraction(max(status['rx_bps'], status['tx_bps']), status['bandwidth_capacity_bps'])
-        slots = Fraction(used, capacity) if capacity else Fraction(0)
-        score = max(cpu, bandwidth, slots)
-        if score >= 1:
-            continue
-        result.append((score, row, status))
+        result.append((details['score'], row, details['health']))
     return result
 
 

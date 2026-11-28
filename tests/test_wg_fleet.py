@@ -223,6 +223,7 @@ def test_management_bridge_domain_role_and_key_are_enforced(client,monkeypatch):
 def test_metadata_change_rebases_probe_but_panel_change_requires_reenrollment(client,monkeypatch):
     node('node-a')
     monkeypatch.setattr(c,'SECURE_COOKIE',True)
+    monkeypatch.setattr(c,'PUBLIC_URL','https://testserver')
     enrolled=client.post('/api/admin/wg-fleet/probes/enroll',headers=admin_headers(),json={'id':'node-a','version':1}).json()
     headers={'Authorization':'Bearer '+enrolled['token']}
     assert client.get('/api/admin/wg-fleet/probes/assignment',headers=headers).json()['server_version']==1
