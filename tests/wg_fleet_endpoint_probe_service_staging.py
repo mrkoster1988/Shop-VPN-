@@ -2,12 +2,14 @@
 """Disposable real systemd/netns check; never an external connectivity claim."""
 import argparse
 import base64
+from contextlib import contextmanager
 import errno
 import json
 import os
 from pathlib import Path
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -49,11 +51,45 @@ def run(label, arguments, *, allowed=(0,), timeout=30, stdin=None):
     return result.stdout.strip()
 
 
-def configure_identity(namespace, key_file, peer_key):
+@contextmanager
+def disposable_private_key(private_key, directory=Path('/etc/wireguard')):
+    # Ubuntu's wg AppArmor profile admits key files only below /etc/wireguard.
+    # Keep its enforcement intact, and touch no pre-existing configuration.
+    created_directory = False
+    try:
+        directory.mkdir(mode=0o700)
+        created_directory = True
+    except FileExistsError:
+        pass
+    metadata = directory.lstat()
+    if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid()
+            or metadata.st_mode & 0o022):
+        raise RuntimeError('Unsafe WireGuard fixture directory')
+    try:
+        with tempfile.TemporaryDirectory(prefix='pushok-endpoint-stage-', dir=directory) as temporary:
+            key_file = Path(temporary) / 'disposable.key'
+            descriptor = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, 'w') as output:
+                output.write(private_key + '\n')
+            yield key_file
+    finally:
+        if created_directory:
+            current = directory.lstat()
+            if (current.st_dev, current.st_ino) != (metadata.st_dev, metadata.st_ino):
+                raise RuntimeError('WireGuard fixture directory ownership changed')
+            try:
+                directory.rmdir()
+            except OSError as error:
+                if error.errno != errno.ENOTEMPTY:
+                    raise
+
+
+def configure_identity(namespace, private_key, peer_key):
     # Distinct labels identify the failed setup operation. No diagnostic
     # contains the private key, raw command or any unfiltered stderr.
     base = ['ip', 'netns', 'exec', namespace, 'wg', 'set', 'wgcheck']
-    run('Set disposable private key', [*base, 'private-key', str(key_file)])
+    with disposable_private_key(private_key) as key_file:
+        run('Set disposable private key', [*base, 'private-key', str(key_file)])
     run('Set disposable public peer', [*base, 'peer', peer_key, 'allowed-ips', '192.0.2.1/32'])
     run('Set disposable IPv6 endpoint', [*base, 'peer', peer_key, 'endpoint', '[2606:4700:4700::1111]:51820'])
 
@@ -121,8 +157,6 @@ def main():
         private_key = run('Generate disposable key', ['wg', 'genkey'])
         client_key = run('Derive disposable public key', ['wg', 'pubkey'], stdin=private_key + '\n')
         peer_key = base64.b64encode(secrets.token_bytes(32)).decode()
-        key_file = code / 'disposable.key'
-        key_file.write_text(private_key + '\n')
         config = {'schema_version': 2, 'server_id': 'sandbox', 'server_version': 1,
                   'endpoint_id': 'sandbox-alternate', 'endpoint_version': 1,
                   'probe_id': 'sandbox', 'generation': 1,
@@ -150,7 +184,7 @@ def main():
             # Deliberately no IP addresses, routes or persistent keepalive.
             # Setting this fixture's endpoint creates no traffic; both route
             # checks fail before any DNS/HTTPS packet can be attempted.
-            configure_identity(namespace, key_file, peer_key)
+            configure_identity(namespace, private_key, peer_key)
             run('Enable synthetic interface', ['ip', '-n', namespace, 'link', 'set', 'wgcheck', 'up'])
             content = service._units('sandbox-' + nonce, config_file, config['state_file'], 60)['service'].decode()
             section = content.split('[Service]\n', 1)[1]

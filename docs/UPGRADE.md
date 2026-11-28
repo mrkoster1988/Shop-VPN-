@@ -1,4 +1,62 @@
-# Управляемое обновление — v0.068
+# Управляемое обновление Shop — v2.030
+
+## Актуальный переход с v2.029
+
+Обновлятор v2.030 поддерживает **v2.029 → v2.030**, а также версии
+v0.021–v0.068 и v2.000–v2.028 из `scripts/upgrade.py:SUPPORTED`. Команды ниже
+предназначены для установки через наш установщик в `/opt/pushok-vpn` с
+`installer.json` и `compose.install.json`. Для установки рядом с MTProxy в
+`/opt/pushok-shop` действует [отдельный штатный обновлятор](AUTOMATIC-UPDATES-MTPROXY-EDGE.md).
+При настроенной [службе обновления из админки](HOST_UPDATER.md) используйте её
+план и подтверждение установки; команды ниже описывают ручной запуск той же
+процедуры для установки без такой службы.
+
+После публикации v2.030 начните с плана, привязанного к этому тегу:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.030/install.sh | bash -s -- --upgrade plan --dir /opt/pushok-vpn
+```
+
+Проверьте `previous`, `target: "v2.030"` и `plan_only: true`. Сохраните внешнюю
+резервную копию по [BACKUP.md](BACKUP.md). Подготовка собирает новый образ,
+останавливает Shop, проверяет зашифрованную копию и мигрирует её в отдельный
+том. До активации магазин остаётся в обслуживании. `prepare` запросит
+отдельный пароль копии от 16 символов; уже подготовленный приватный файл
+можно указать через `--password-file`.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.030/install.sh | bash -s -- --upgrade prepare --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.030/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
+```
+
+После успешного `ready` выполните отдельную активацию и подтвердите `committed`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.030/install.sh | bash -s -- --upgrade activate --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.030/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
+```
+
+При ошибке сначала проверьте `status`. До начала активации доступен откат
+этим же инструментом:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.030/install.sh | bash -s -- --upgrade rollback --dir /opt/pushok-vpn
+```
+
+После начала `activate` откат базы заблокирован: сначала нужна сверка новых
+платежей и VPN-состояний. Сохраняйте журнал операции, прежний том, образ и копию.
+Обновление сохраняет политику распределения и основной DNS; дополнительный
+адрес IPv6 и его использование требуют отдельной настройки и проверки.
+
+Публикация после полного CI подтверждает проверки кода и стендовые сценарии.
+Работу конкретной VPS, платежи, выдачу доступа и реальный трафик проверяют
+отдельно по [STAGING.md](STAGING.md); готовность IPv6 и прирост скорости
+подтверждаются фактическими измерениями.
+
+## Историческая инструкция v0.068
+
+Далее сохранено описание прежнего выпуска. Его ссылки и команды закреплены
+на **v0.068**; для текущего перехода используйте раздел v2.030 выше.
 
 Админка умеет проверять стабильный релиз по расписанию и показывать описание изменений:
 [Настройка проверки](UPDATE_CHECKER.md). Без отдельной службы установка выполняется командами ниже. В Unreleased добавлена
