@@ -617,6 +617,8 @@ async def command(data, actor, *, developer):
         if data.action=='check':
             with db() as conn:
                 check = _load_node(conn,data.payload)
+                if 'version' in data.payload:
+                    _version(data.payload, check)
             try:
                 import asyncio
                 await asyncio.wait_for(providers.probe_server(check),timeout=30)
