@@ -46,6 +46,8 @@ def test_offer_approval_and_registration_gate(deploy_service):
     assert offer(deploy_service,str(uuid.uuid4())).status_code==409
     assert poll(deploy_service,job,'d'*64).status_code==409
     assert scoped(deploy_service,'register',job,payload=PAYLOAD).status_code==409
+    assert scoped(deploy_service,'register',str(uuid.uuid4()),payload=PAYLOAD).status_code==409
+    assert scoped(deploy_service,'register',str(uuid.uuid4()),payload={**PAYLOAD,'endpoint_ip':[]}).status_code==422
     assert report(deploy_service,job,1,'running').status_code==409
     assert decision(deploy_service,job,ip='1.1.1.1').status_code==409
     assert one('SELECT count(*) n FROM wg_fleet_nodes')['n']==0
