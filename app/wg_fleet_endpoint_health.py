@@ -306,3 +306,20 @@ def ready_families(conn, endpoint_id, required_families, *, server_public_key_sh
     saved = _one(conn, 'SELECT report FROM wg_fleet_endpoint_health WHERE endpoint_id=?', (endpoint_id,))
     return bool(saved and secrets.compare_digest(
         json.loads(saved['report'])['server_public_key_sha256'], server_public_key_sha256))
+
+
+def ready_until(conn, endpoint_id, required_families, *, server_public_key_sha256, now=None):
+    """Conservative feed lease: every required cell and outer report must remain fresh.
+
+    The UI summary uses the longest healthy cell for display. A profile requiring
+    two inner families instead expires at the earliest required cell/handshake.
+    Callers hold the same transaction used for endpoint/key/ownership checks.
+    """
+    now = int(time.time()) if now is None else _integer(now, 1)
+    families = tuple(required_families)
+    if not ready_families(conn, endpoint_id, families,
+                         server_public_key_sha256=server_public_key_sha256, now=now):
+        return None
+    state = summary(conn, endpoint_id, now=now)
+    return min(state['checked_at'] + HEALTH_TTL_SECONDS,
+               *(state[f'inner_ipv{family}']['expires_at'] for family in families))

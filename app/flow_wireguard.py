@@ -40,11 +40,12 @@ def discover(user_id: int) -> dict:
     return {"subscriptions": items}
 
 
-def _feed_locked(conn, user_id: int, subscription_id: str, *, version=1) -> dict:
+def _feed_locked(conn, user_id: int, subscription_id: str, *, version=1, request_nonce=None) -> dict:
     """Читать состояние и публиковать ревизию в одной транзакции записи."""
     if not conn.in_transaction:
         raise RuntimeError('Flow feed requires transaction')
     ledger_table = v2.ledger_table(version)
+    request_nonce = v2.require_nonce(version, request_nonce)
     now = int(time.time())
     row = conn.execute("""
         SELECT id, protocol, state, expires, primary_key_state, secret
@@ -78,11 +79,11 @@ def _feed_locked(conn, user_id: int, subscription_id: str, *, version=1) -> dict
         state = 'revoked' if row['state'] == 'revoked' else 'expired'
         profiles = []
     expiry = max(1, int(row['expires']))
-    if version == 2:
-        profiles = v2.profiles(conn, subscription_id, profiles, expiry, now=now)
+    if version in (2, 3):
+        profiles = v2.profiles(conn, subscription_id, profiles, expiry, now=now, version=version)
     # Revisions are per subscription, not per access token or HTTP request.
     # A changed config/expiry/state increments the revision exactly once.
-    canonical = json.dumps([state, expiry, profiles], ensure_ascii=False,
+    canonical = json.dumps([state, expiry, v2.revision_profiles(profiles)], ensure_ascii=False,
                            separators=(',', ':')).encode('utf-8')
     digest = hashlib.sha256(canonical).hexdigest()
     current = conn.execute(
@@ -112,13 +113,14 @@ def _feed_locked(conn, user_id: int, subscription_id: str, *, version=1) -> dict
         'state': state,
         'expires_at': expiry,
         'profiles': profiles,
+        **({'generated_at': now, 'request_nonce': request_nonce} if version == 3 else {}),
     }
 
 
-def feed_for_owned_subscription(user_id: int, subscription_id: str, *, version=1) -> dict:
+def feed_for_owned_subscription(user_id: int, subscription_id: str, *, version=1, request_nonce=None) -> dict:
     with db() as conn:
         conn.execute('BEGIN IMMEDIATE')
-        return _feed_locked(conn, user_id, subscription_id, version=version)
+        return _feed_locked(conn, user_id, subscription_id, version=version, request_nonce=request_nonce)
 
 def _require_owned_wg(conn, user_id: int, subscription_id: str, *, active: bool):
     row = conn.execute(
@@ -206,7 +208,7 @@ def change_link(user_id: int, subscription_id: str, action: str,
     return link_for_user(user_id, subscription_id)
 
 
-def feed_for_link(token: str, *, version=1) -> dict:
+def feed_for_link(token: str, *, version=1, request_nonce=None) -> dict:
     from .security import digest
     import re
     if not isinstance(token, str) or re.fullmatch(r'[A-Za-z0-9_-]{43}', token) is None:
@@ -222,4 +224,4 @@ def feed_for_link(token: str, *, version=1) -> dict:
         ).fetchone()
         if row is None:
             raise HTTPException(404, 'Ссылка не найдена')
-        return _feed_locked(conn, row['user_id'], row['subscription_id'], version=version)
+        return _feed_locked(conn, row['user_id'], row['subscription_id'], version=version, request_nonce=request_nonce)

@@ -15,6 +15,7 @@ from fastapi import HTTPException
 
 
 HEADER = 'X-Pushok-Flow-Feed-Version'
+NONCE_HEADER = 'X-Pushok-Flow-Request-Nonce'
 MAX_REVISION = 9007199254740991
 _IPV4_EXCLUDED = tuple(ipaddress.ip_network(value) for value in (
     '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8',
@@ -33,18 +34,43 @@ def requested_version(request):
     values = request.headers.getlist(HEADER)
     if not values:
         return 1
-    if len(values) == 1 and values[0] in ('1', '2'):
+    if len(values) == 1 and values[0] in ('1', '2', '3'):
         return int(values[0])
     raise HTTPException(406, 'Версия формата подключения не поддерживается')
 
 
+def require_nonce(version, value):
+    """A v3 response must be bound to this live HTTPS fetch, not a cached body."""
+    if version != 3:
+        return None
+    if not isinstance(value, str) or re.fullmatch(r'[0-9a-f]{32}', value) is None:
+        raise HTTPException(400, 'Некорректная отметка запроса подключения')
+    return value
+
+
+def requested_nonce(request):
+    version = requested_version(request)
+    if version != 3:
+        return None
+    values = request.headers.getlist(NONCE_HEADER)
+    return require_nonce(version, values[0] if len(values) == 1 else None)
+
+
+def response_vary(request):
+    return HEADER + (', ' + NONCE_HEADER if requested_version(request) == 3 else '')
+
+
 def ledger_table(version, *, device=False):
-    if type(version) is not int or version not in (1, 2):
+    if type(version) is not int or version not in (1, 2, 3):
         raise ValueError('Unsupported Flow feed version')
-    if device:
-        return ('flow_wireguard_device_versions' if version == 1
-                else 'flow_wireguard_device_v2_versions')
-    return 'flow_wireguard_versions' if version == 1 else 'flow_wireguard_v2_versions'
+    base = 'flow_wireguard_device' if device else 'flow_wireguard'
+    return f'{base}{"" if version == 1 else "_v" + str(version)}_versions'
+
+
+def revision_profiles(values):
+    """Proof clocks can refresh at the same semantic revision; no other field can."""
+    return [{key: value for key, value in profile.items()
+             if key != 'endpoint_candidates_valid_until'} for profile in values]
 
 
 def candidate_address(value):
@@ -164,7 +190,7 @@ def _candidates(conn, server_id, config, *, now):
     ]
 
 
-def profiles(conn, subscription_id, values, expires, *, device_id=None, now=None):
+def profiles(conn, subscription_id, values, expires, *, device_id=None, now=None, version=2):
     """Enrich only already-owned, already-prepared profiles in one transaction."""
     if not conn.in_transaction:
         raise RuntimeError('Flow v2 metadata requires transaction')
@@ -183,6 +209,22 @@ def profiles(conn, subscription_id, values, expires, *, device_id=None, now=None
                  'standby_device' if device_id else 'standby', expires)).fetchone()
             if placement:
                 server_id = placement['server_id']
-        result.append({**profile, 'endpoint_candidates': _candidates(conn, server_id,
-                                                                   profile['config'], now=now)})
+        candidates = _candidates(conn, server_id, profile['config'], now=now)
+        metadata = {'endpoint_candidates': candidates}
+        if version == 3:
+            from . import wg_fleet_endpoint_health as health
+            valid_until = None
+            if candidates:
+                _, _, required, public_key_hash = _scope(profile['config'])
+                valid_until = health.ready_until(conn, candidates[1]['id'], required,
+                    server_public_key_sha256=public_key_hash, now=now)
+                if valid_until is not None:
+                    valid_until = min(valid_until, expires, now + health.HEALTH_TTL_SECONDS)
+                # v2 retains its historical inclusive boundary; v3 needs a positive
+                # lifetime and never invents a fresh 180-second lease for an old proof.
+                if valid_until is None or valid_until <= now:
+                    metadata['endpoint_candidates'] = []
+                    valid_until = None
+            metadata['endpoint_candidates_valid_until'] = valid_until
+        result.append({**profile, **metadata})
     return result

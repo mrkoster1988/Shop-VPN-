@@ -50,12 +50,14 @@ def _config(row):
     return value
 
 
-def _feed_locked(conn, user_id, device_id, *, version=1):
+def _feed_locked(conn, user_id, device_id, *, version=1, request_nonce=None):
     if not conn.in_transaction:
         raise RuntimeError('Device feed requires a transaction')
     ledger_table = v2.ledger_table(version, device=True)
+    request_nonce = v2.require_nonce(version, request_nonce)
     row = _owned_locked(conn,user_id,device_id)
-    state = _state(row,int(time.time()))
+    now = int(time.time())
+    state = _state(row,now)
     expiry = max(1,min(int(row['expires']),int(row['parent_expires'])))
     profiles = []
     if state=='active':
@@ -65,9 +67,10 @@ def _feed_locked(conn, user_id, device_id, *, version=1):
         profiles=wg_fleet.feed_profiles(conn,row['subscription_id'],profiles,expiry,device_id=device_id)
         if wg_fleet.revocation_requested(conn,row['subscription_id']):
             state,profiles='revoked',[]
-    if version == 2:
-        profiles = v2.profiles(conn, row['subscription_id'], profiles, expiry, device_id=device_id)
-    fingerprint = hashlib.sha256(json.dumps([state,expiry,profiles],ensure_ascii=False,
+    if version in (2, 3):
+        profiles = v2.profiles(conn, row['subscription_id'], profiles, expiry,
+                               device_id=device_id, now=now, version=version)
+    fingerprint = hashlib.sha256(json.dumps([state,expiry,v2.revision_profiles(profiles)],ensure_ascii=False,
                                     separators=(',',':')).encode('utf-8')).hexdigest()
     ledger = conn.execute(
         f'SELECT fingerprint,revision FROM {ledger_table} WHERE device_id=?',
@@ -82,13 +85,14 @@ def _feed_locked(conn, user_id, device_id, *, version=1):
             fingerprint=excluded.fingerprint,revision=excluded.revision""",
             (device_id,fingerprint,revision))
     return {'schema':'pushok-flow-subscription','version':version,'revision':revision,
-            'state':state,'expires_at':expiry,'profiles':profiles}
+            'state':state,'expires_at':expiry,'profiles':profiles,
+            **({'generated_at':now,'request_nonce':request_nonce} if version == 3 else {})}
 
 
-def feed_for_user(user_id, device_id, *, version=1):
+def feed_for_user(user_id, device_id, *, version=1, request_nonce=None):
     with db() as conn:
         conn.execute('BEGIN IMMEDIATE')
-        return _feed_locked(conn,user_id,device_id,version=version)
+        return _feed_locked(conn,user_id,device_id,version=version,request_nonce=request_nonce)
 
 
 def _metadata(row):
@@ -158,7 +162,7 @@ def change_link(user_id,device_id,action,expected_version):
         return _metadata(_link_row(conn,device_id))
 
 
-def feed_for_link(token, *, version=1):
+def feed_for_link(token, *, version=1, request_nonce=None):
     if not isinstance(token,str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}',token):
         raise HTTPException(404,'Ссылка не найдена')
     with db() as conn:
@@ -168,4 +172,4 @@ def feed_for_link(token, *, version=1):
             WHERE l.token_hash=? AND l.enabled=1""",(digest(token),)).fetchone()
         if not row:
             raise HTTPException(404,'Ссылка не найдена')
-        return _feed_locked(conn,row['user_id'],row['device_id'],version=version)
+        return _feed_locked(conn,row['user_id'],row['device_id'],version=version,request_nonce=request_nonce)
