@@ -10,7 +10,6 @@ import re
 import sqlite3
 import time
 import uuid
-from collections import defaultdict, deque
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
@@ -33,6 +32,8 @@ from . import shop_settings, runtime_settings, payment_policy, shop_finance, pla
 from . import config as c, providers, service, servers, server_routing, trials, promos, referrals, diagnostics, order_progress, ads, ads_placements as placements
 from .db import init_db, db, one, execute, all_rows, insert_user
 from .security import current_user, admin, session, password_hash, password_valid, digest, telegram_user
+from .rate_limit import SlidingWindowRateLimiter
+from .request_body_limit import RequestBodyDisconnectGuard, RequestBodyLimitMiddleware
 from . import miniapp_vpn, cabinet_stars, cabinet_vpn, cabinet_notices, flow_guests
 from . import staff, staff_permissions, mail, partner, commerce_analytics, updates, update_install, flow_wireguard, flow_auto_provision, flow_identity_bridge, flow_bridge_recovery, flow_owner_extension, pushok_identity, flow_wireguard_devices, admin_cleanup, admin_user_cleanup, wg_peer_diagnostics, mtproxy_web_login
 
@@ -83,9 +84,13 @@ async def lifespan(app):
             await task
 
 app = FastAPI(title='Pushok VPN', lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-from . import wg_fleet_management, wg_fleet_endpoint_probes, flow_wireguard_v2
+# Registered before safety below, so rate/CSRF/maintenance admission stays
+# outside the bounded body read. Routing and mutation happen only afterward.
+app.add_middleware(RequestBodyLimitMiddleware)
+from . import wg_fleet_management, wg_fleet_endpoint_probes, flow_wireguard_v2, flow_connectivity
 app.include_router(wg_fleet_management.router)
 app.include_router(wg_fleet_endpoint_probes.router)
+app.include_router(flow_connectivity.router)
 @app.exception_handler(RequestValidationError)
 async def safe_validation(request, exc):
     if request.url.path.removeprefix(c.BASE_PATH).startswith('/api/partner/'):
@@ -99,13 +104,13 @@ async def safe_validation(request, exc):
     return await request_validation_exception_handler(request,exc)
 
 # Bounded per-process rate limits; run one process as required by SQLite worker design.
-hits = defaultdict(deque)
+hits = SlidingWindowRateLimiter()
 
 @app.middleware('http')
 async def safety(request, call_next):
     path = request.url.path.removeprefix(c.BASE_PATH)
     private_feed = path.startswith(('/sub/', '/flow/wireguard/'))
-    if os.getenv('MAINTENANCE_MODE')=='true' and path!='/health':
+    if os.getenv('MAINTENANCE_MODE')=='true' and path not in ('/health', flow_connectivity.PATH):
         headers={'Retry-After':'60','Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff'}
         if private_feed or path.startswith(('/api/','/login')):
             return JSONResponse({'detail':'Магазин временно на обслуживании. Повторите позже.'},status_code=503,headers=headers)
@@ -116,7 +121,10 @@ async def safety(request, call_next):
             return JSONResponse({'detail': 'Недопустимый источник запроса'}, status_code=403)
         if request.headers.get('sec-fetch-site') == 'cross-site':
             return JSONResponse({'detail': 'Недопустимый источник запроса'}, status_code=403)
-        if int(request.headers.get('content-length', '0') or 0) > 16384:
+        lengths = request.headers.getlist('content-length')
+        if len(lengths) > 1 or lengths and (not lengths[0].isascii() or not lengths[0].isdecimal()):
+            return JSONResponse({'detail': 'Некорректная длина запроса'}, status_code=400)
+        if lengths and (len(lengths[0]) > 5 or int(lengths[0]) > 16384):
             return JSONResponse({'detail': 'Слишком большой запрос'}, status_code=413)
     if private_feed or path.startswith('/api/'):
         ip = request.client.host if request.client else 'unknown'
@@ -129,18 +137,13 @@ async def safety(request, call_next):
             credential=request.headers.get('authorization','')[:220]
             category='wg_probe'
             ip=ip+':'+hashlib.sha256(credential.encode()).hexdigest()
-        bucket=hits[(ip,category)]
-        now = time.monotonic()
-        while bucket and bucket[0] < now - 60:
-            bucket.popleft()
         limit = 60 if private_feed or category=='wg_probe' else 120 if category=='id_approval' else 30 if category=='id_auth' else 20 if path.startswith(('/api/auth/','/api/admin/auth/')) else 180
-        if len(bucket) >= limit:
-            return JSONResponse({'detail': 'Слишком много запросов. Подождите минуту.'}, status_code=429,headers={'Cache-Control':'no-store','Referrer-Policy':'no-referrer'})
-        bucket.append(now)
-        if len(hits) > 10000:
-            for key in list(hits):
-                if not hits[key] or hits[key][-1] < now - 60:
-                    del hits[key]
+        # Fixed-size identities also bound memory when a proxy supplies an
+        # unusually long client address. Credentials are never retained.
+        identity = hashlib.sha256(ip.encode()).digest()
+        retry_after = hits.admit((identity, category), limit)
+        if retry_after is not None:
+            return JSONResponse({'detail': 'Слишком много запросов. Подождите минуту.'}, status_code=429,headers={'Retry-After':str(retry_after),'Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff'})
     response = await call_next(request)
     actor = getattr(request.state, 'admin_actor', None)
     if actor and path.startswith('/api/admin/') and not path.startswith('/api/admin/auth/'):
@@ -158,6 +161,10 @@ async def safety(request, call_next):
         response.headers['X-Frame-Options'] = 'DENY'
         response.headers['Content-Security-Policy'] = "default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; connect-src 'none'; object-src 'none'; frame-ancestors 'none'"
     return response
+
+# Catch only the body limiter's explicit disconnect outside BaseHTTP safety.
+# This preserves its admission order without synthesizing a 500/response.
+app.add_middleware(RequestBodyDisconnectGuard)
 
 class Credentials(BaseModel):
     email: str = Field(min_length=5, max_length=254)
