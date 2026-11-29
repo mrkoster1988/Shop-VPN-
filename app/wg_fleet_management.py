@@ -173,9 +173,12 @@ def snapshot(conn, *, developer=False):
             item['settings']['token_configured'] = bool(profile.get('token'))
         nodes.append(item)
     operations = [fleet.operation(conn, r[0]) for r in conn.execute('SELECT id FROM wg_fleet_operations ORDER BY created DESC,id LIMIT 100')]
-    return {'nodes': nodes, 'operations': operations, 'policy': fleet.policy(conn),
+    from . import wg_deploy_capacity
+    policy = fleet.policy(conn)
+    jobs = deploy_jobs.snapshot(conn)
+    return {'nodes': nodes, 'operations': operations, 'policy': policy,
             'observer_hosts': observer_hosts.snapshot(conn),
-            'deploy_jobs': deploy_jobs.snapshot(conn),
+            'deploy_jobs': jobs, 'deploy_capacity': wg_deploy_capacity.plan(nodes,jobs,policy),
             'capabilities': {'drain_plan': True, 'standby_separation': True, 'topology': True,
                              'observer_hosts': True}}
 
