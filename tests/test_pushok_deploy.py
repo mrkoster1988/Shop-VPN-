@@ -167,3 +167,35 @@ def test_timeout_cannot_be_reported_as_ready(monkeypatch):
     monkeypatch.setattr(deploy, 'verify', fail)
     with pytest.raises(deploy.DeployError, match='LocalReadinessNotConfirmed'):
         deploy.wait_ready(TARGET, seconds=0)
+
+
+@pytest.mark.parametrize('override, error', [
+    ({'totp': 'false'}, 'DashboardAuthenticationNotConfirmed'),
+    ({'welcome': 'true'}, 'DashboardAuthenticationNotConfirmed'),
+    ({'endpoint': '9.9.9.9'}, 'DashboardEndpointMismatch'),
+])
+def test_readiness_checks_panel_config_before_http(tmp_path, monkeypatch, override, error):
+    values = {'totp': 'true', 'welcome': 'false', 'endpoint': IP, **override}
+    monkeypatch.setattr(deploy, 'ROOT', tmp_path)
+    (tmp_path / 'data').mkdir()
+    (tmp_path / 'data' / 'wg-dashboard.ini').write_text(
+        '[Server]\nauth_req = true\n'
+        '[Account]\nusername = pushokadmin\npassword = $2b$synthetic\n'
+        'enable_totp = ' + values['totp'] + '\n'
+        '[Other]\nwelcome_session = ' + values['welcome'] + '\n'
+        '[Peers]\nremote_endpoint = ' + values['endpoint'] + '\n'
+    )
+    monkeypatch.setattr(deploy, 'container_info', lambda _: {
+        'State': {'Running': True}, 'HostConfig': {
+            'Privileged': False, 'PortBindings': {
+                '10086/tcp': [{'HostIp': '127.0.0.1', 'HostPort': '10086'}],
+                '51820/udp': [{'HostIp': IP, 'HostPort': '51820'}],
+            },
+        },
+    })
+    monkeypatch.setattr(deploy, 'command', lambda args, **kwargs:
+                        '51820' if 'wg' in args else '1')
+    monkeypatch.setattr(deploy.http.client, 'HTTPConnection',
+                        lambda *_a, **_kw: pytest.fail('HTTP check must not be reached'))
+    with pytest.raises(deploy.DeployError, match=error):
+        deploy.verify(TARGET)
