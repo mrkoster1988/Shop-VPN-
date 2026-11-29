@@ -1,9 +1,9 @@
-# Управляемое обновление Shop — v2.036
+# Управляемое обновление Shop — v2.037
 
-## Актуальный переход с v2.035
+## Актуальный переход с v2.036
 
-Обновлятор v2.036 поддерживает **v2.035 → v2.036**, а также версии
-v0.021–v0.068 и v2.000–v2.034 из `scripts/upgrade.py:SUPPORTED`. Команды ниже
+Обновлятор v2.037 поддерживает **v2.036 → v2.037**, а также версии
+v0.021–v0.068 и v2.000–v2.035 из `scripts/upgrade.py:SUPPORTED`. Команды ниже
 предназначены для установки через наш установщик в `/opt/pushok-vpn` с
 `installer.json` и `compose.install.json`. Для установки рядом с MTProxy в
 `/opt/pushok-shop` действует [отдельный штатный обновлятор](AUTOMATIC-UPDATES-MTPROXY-EDGE.md).
@@ -11,13 +11,13 @@ v0.021–v0.068 и v2.000–v2.034 из `scripts/upgrade.py:SUPPORTED`. Кома
 план и подтверждение установки; команды ниже описывают ручной запуск той же
 процедуры для установки без такой службы.
 
-После публикации v2.036 начните с плана, привязанного к этому тегу:
+После публикации v2.037 начните с плана, привязанного к этому тегу:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.036/install.sh | bash -s -- --upgrade plan --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.037/install.sh | bash -s -- --upgrade plan --dir /opt/pushok-vpn
 ```
 
-Проверьте `previous`, `target: "v2.036"` и `plan_only: true`. Сохраните внешнюю
+Проверьте `previous`, `target: "v2.037"` и `plan_only: true`. Сохраните внешнюю
 резервную копию по [BACKUP.md](BACKUP.md). Подготовка собирает новый образ,
 останавливает Shop, проверяет зашифрованную копию и мигрирует её в отдельный
 том. До активации магазин остаётся в обслуживании. `prepare` запросит
@@ -25,29 +25,29 @@ curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.036/insta
 можно указать через `--password-file`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.036/install.sh | bash -s -- --upgrade prepare --dir /opt/pushok-vpn
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.036/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.037/install.sh | bash -s -- --upgrade prepare --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.037/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
 ```
 
 После успешного `ready` выполните отдельную активацию и подтвердите `committed`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.036/install.sh | bash -s -- --upgrade activate --dir /opt/pushok-vpn
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.036/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.037/install.sh | bash -s -- --upgrade activate --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.037/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
 ```
 
 При ошибке сначала проверьте `status`. До начала активации доступен откат
 этим же инструментом:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.036/install.sh | bash -s -- --upgrade rollback --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.037/install.sh | bash -s -- --upgrade rollback --dir /opt/pushok-vpn
 ```
 
 После начала `activate` откат базы заблокирован: сначала нужна сверка новых
 платежей и VPN-состояний. Сохраняйте журнал операции, прежний том, образ и копию.
-Выпуск добавляет управление подготовленными хостами наблюдения.
-[Состав и проверка](RELEASE-v2.036.md). Создаются три пустые таблицы:
-`wg_observer_hosts`, `wg_observer_installations`, `wg_observer_jobs`.
+Выпуск добавляет Pushok Deploy.
+[Состав и проверка](RELEASE-v2.037.md). При переходе с v2.036 создаётся
+пустая таблица `wg_deploy_jobs`; действующие хосты наблюдения сохраняются.
 Сохраняются выбранная политика распределения, метки инфраструктуры,
 правило независимости резерва и все данные аккаунтов. Уже выданные ключи,
 сроки доступа и форматы подписок v1/v2/v3 сохраняются.
@@ -71,7 +71,7 @@ Mini App 2.55 проверяет capability `observer_hosts` до новых к�
 ## Историческая инструкция v0.068
 
 Далее сохранено описание прежнего выпуска. Его ссылки и команды закреплены
-на **v0.068**; для текущего перехода используйте раздел v2.036 выше.
+на **v0.068**; для текущего перехода используйте раздел v2.037 выше.
 
 Админка умеет проверять стабильный релиз по расписанию и показывать описание изменений:
 [Настройка проверки](UPDATE_CHECKER.md). Без отдельной службы установка выполняется командами ниже. В Unreleased добавлена
