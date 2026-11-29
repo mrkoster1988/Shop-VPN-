@@ -176,13 +176,18 @@ def report(conn, job_id, payload):
         if cached is None:
             raise HTTPException(409,'deploy_registration_missing')
         try:
-            sid=json.loads(cached['response'])['node']['id']
+            saved=json.loads(cached['response'])['node']
+            sid=saved['id']
         except (ValueError,TypeError,KeyError):
             raise HTTPException(409,'deploy_registration_changed') from None
-        node=conn.execute("""SELECT s.state,s.health,n.dns_state,n.endpoint_ip,n.archived
-            FROM servers s JOIN wg_fleet_nodes n ON n.server_id=s.id WHERE s.id=?""",(sid,)).fetchone()
+        node=conn.execute("""SELECT s.state,s.health,s.version,n.domain,n.dns_state,n.endpoint_ip,n.archived,
+                   r.accept_new
+            FROM servers s JOIN wg_fleet_nodes n ON n.server_id=s.id
+            LEFT JOIN server_routing_nodes r ON r.server_id=s.id WHERE s.id=?""",(sid,)).fetchone()
         if (not node or node['state']!='disabled' or node['health']!='ok'
-                or node['dns_state']!='ready' or node['endpoint_ip']!=row['ip'] or node['archived']):
+                or node['dns_state']!='ready' or node['endpoint_ip']!=row['ip'] or node['archived']
+                or node['version']!=saved.get('version') or node['domain']!=saved.get('domain')
+                or node['accept_new']!=0):
             raise HTTPException(409,'deploy_registration_changed')
     conn.execute('UPDATE wg_deploy_jobs SET stage=?,version=version+1,updated=? WHERE id=? AND version=?',
                  (data.stage,int(time.time()),row['id'],row['version']))
@@ -199,6 +204,10 @@ def guard_registration(conn, actor, request_id, payload):
     if request_id!=job_id:
         raise HTTPException(409,'deploy_offer_changed')
     row=conn.execute('SELECT * FROM wg_deploy_jobs WHERE id=?',(job_id,)).fetchone()
+    reserved=conn.execute('SELECT id FROM wg_deploy_jobs WHERE ip=?',
+                          (payload.get('endpoint_ip'),)).fetchone()
+    if reserved is not None and reserved['id']!=job_id:
+        raise HTTPException(409,'deploy_offer_conflict')
     if row is not None and (row['decision']!='approved'
             or row['ip']!=payload.get('endpoint_ip')
             or row['ip']!=payload.get('confirm_ip')
