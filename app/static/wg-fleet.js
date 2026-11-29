@@ -840,11 +840,22 @@ const separations={any:'Любой другой сервер',different_provider
       observerHosts=window.pushokObserverHosts?.mount({api:(action,body)=>fleetApi('/vpn/fleet/'+action,{method:'POST',body}),canManage,alive,pollUrl:new URL(basePath+'/api/admin/wg-fleet/observer-hosts/poll',location.origin).href,theme:'shop'});
       if(observerHosts)content.append(observerHosts.box);
       const deployJobs=deployJobsPanel(canManage,done,alive);content.append(deployJobs.box);
+      const capacityAdvice=el('p',undefined,'wg-fleet-note');content.append(capacityAdvice);
+      const capacityMessages={policy_disabled:'Распределение выключено: автоматическое расширение не оценивается.',
+        review_resilience:'Нужны дополнительные проверенные узлы для резервирования.',
+        insufficient_metrics:'Недостаточно актуальных измерений для оценки расширения.',
+        review_capacity:'Нагрузка или свободная ёмкость требуют оценки расширения.',
+        no_expansion_signal:'По текущим измерениям сигнала расширения нет.'};
+
       content.append(nodes,operations,live);
       const cards=new Map();
       function updateSnapshot(next){
         observerHosts?.update(next.observer_hosts,next.capabilities?.observer_hosts);
         deployJobs.update(next.deploy_jobs);
+        const advice=next.deploy_capacity;
+        capacityAdvice.hidden=!advice||!Object.hasOwn(capacityMessages,advice.state);
+        capacityAdvice.textContent=capacityAdvice.hidden?'':('Pushok Deploy · '+capacityMessages[advice.state]+' Готовых узлов: '+display(advice.ready_standard_nodes)+'; заявок в подготовке: '+display(advice.preparing_jobs)+'. Покупка VPS не выполняется автоматически.');
+
         summary.replaceChildren(fact('Всего узлов',String(next.nodes.length)),fact('Панель отвечает',String(next.nodes.filter(node=>node.health==='ok').length)),fact('Готовы к выдаче',String(next.nodes.filter(node=>node.readiness?.eligible_for_new===true).length)));
         for(const row of next.nodes){
           if(cards.has(row.id))cards.get(row.id).paint(row);
@@ -862,7 +873,7 @@ const separations={any:'Любой другой сервер',different_provider
         if(document.hidden||polling){pollTimer=setTimeout(poll,12000);return;}
         polling=true;
         try{const next=await fleetApi('/vpn/fleet');if(alive()){if(next.can_manage!==data.can_manage){await show(target);return;}updateSnapshot(next);live.textContent='';live.classList.remove('wg-fleet-warning');}}
-        catch(error){if(alive()){observerHosts?.markStale();deployJobs.markStale();for(const card of cards.values())card.markStale();live.textContent='Автообновление приостановлено: '+error.message;live.classList.add('wg-fleet-warning');}}
+        catch(error){if(alive()){observerHosts?.markStale();deployJobs.markStale();capacityAdvice.textContent='Оценка расширения устарела. Обновите список.';for(const card of cards.values())card.markStale();live.textContent='Автообновление приостановлено: '+error.message;live.classList.add('wg-fleet-warning');}}
         finally{polling=false;if(alive())pollTimer=setTimeout(poll,12000);}
       };
       pollTimer=setTimeout(poll,12000);
