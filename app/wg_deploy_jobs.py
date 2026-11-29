@@ -136,8 +136,19 @@ def admission_preview(conn,row):
         return None
     allowed={'node_inactive','assignments_disabled'}
     blockers=[code for code in readiness.evaluate(conn,node)['allocation_blockers'] if code not in allowed]
+    from . import servers
+    try:
+        profile=servers.decode(node)
+        if (profile.get('api')!='wgdashboard' or profile.get('url')!='https://'+node['domain']
+                or profile.get('configuration')!='wg0' or profile.get('schedule_expiry') is not True
+                or profile.get('panel_timezone')!='Europe/Moscow'):
+            blockers.append('deploy_node_changed')
+    except Exception:
+        blockers.append('deploy_node_changed')
     if node['state']!='disabled' or node['accept_new']!=0 or not node['routing_version']:
         blockers.append('deploy_node_changed')
+    if not node['checked_at'] or not 0<=int(time.time())-node['checked_at']<=900:
+        blockers.append('deploy_api_stale')
     return {'server_id':node['id'],'server_version':node['version'],
             'routing_version':node['routing_version'],'ready':not blockers,'blockers':blockers}
 
