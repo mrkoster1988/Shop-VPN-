@@ -9,6 +9,7 @@ import secrets
 import time
 import uuid
 from urllib.parse import urlsplit
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, ValidationError, field_validator
@@ -687,6 +688,89 @@ async def bridge(request: Request, response: Response):
     except (ValueError,ValidationError):
         raise HTTPException(401,'Недействительный запрос управления.') from None
     return await command(data,'miniapp:'+str(data.actor),developer=data.actor_role=='developer')
+
+
+
+class DeployServiceCommand(BaseModel):
+    model_config = {'extra': 'forbid'}
+    action: Literal['register','status','check']
+    job_id: uuid.UUID
+    payload: dict = Field(default_factory=dict)
+    request_id: uuid.UUID | None = None
+
+
+def _deploy_service_actor(job_id):
+    return 'deploy:service:' + str(job_id)
+
+
+def _deploy_service_node(conn, job_id):
+    # The registration actor is unique per Deploy job and only the restricted
+    # register action can write under it. No caller-supplied server ID.
+    rid = str(job_id)
+    cached = conn.execute('SELECT response FROM wg_fleet_requests WHERE actor=? AND request_id=?',
+                          (_deploy_service_actor(job_id), rid)).fetchone()
+    if cached is None:
+        raise HTTPException(404, 'deploy_job_not_registered')
+    try:
+        saved = json.loads(cached['response'])['node']
+        row = _load_node(conn, {'id':saved['id']})
+        current = _node(conn, row['id'])
+        profile = servers.decode(row)
+        if (current['archived'] or current['state'] != 'disabled'
+                or current['version'] != saved['version']
+                or current['endpoint_ip'] != saved['endpoint_ip']
+                or current['domain'] != saved['domain']
+                or profile.get('url') != 'https://' + saved['domain']
+                or profile.get('configuration') != 'wg0'
+                or profile.get('panel_timezone') != 'Europe/Moscow'
+                or profile.get('schedule_expiry') is not True):
+            raise ValueError('RegistrationChanged')
+    except Exception:
+        raise HTTPException(409, 'deploy_registration_changed') from None
+    return current
+
+
+@router.post('/deploy')
+async def deploy_service(request: Request, response: Response):
+    """Separate deployment credential, no general owner or Mini App rights."""
+    response.headers['Cache-Control'] = 'private, no-store'
+    secret = os.getenv('WG_DEPLOY_SERVICE_TOKEN', '')
+    if (os.getenv('WG_DEPLOY_SERVICE_ENABLED', 'false').lower() != 'true'
+            or not re.fullmatch(r'[0-9a-f]{64}', secret)
+            or not c.SECURE_COOKIE or urlsplit(c.PUBLIC_URL).scheme != 'https'):
+        raise HTTPException(503, 'deploy_service_not_configured')
+    supplied = request.headers.get('Authorization', '')
+    if (len(supplied) != 71 or not supplied.startswith('Bearer ')
+            or not hmac.compare_digest(supplied[7:], secret)):
+        raise HTTPException(401, 'deploy_service_unauthorized')
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 16384:
+            raise HTTPException(413, 'deploy_request_too_large')
+        raw.extend(chunk)
+    try:
+        data = DeployServiceCommand.model_validate_json(bytes(raw))
+    except (ValueError, ValidationError):
+        raise HTTPException(422, 'deploy_invalid_request') from None
+    if data.action == 'register':
+        if data.request_id is not None and data.request_id != data.job_id:
+            raise HTTPException(422, 'deploy_invalid_request')
+        return await command(Command(action='deploy_register',payload=data.payload,request_id=data.job_id),
+                             _deploy_service_actor(data.job_id), developer=True)
+    if data.payload or (data.action == 'status' and data.request_id is not None):
+        raise HTTPException(422, 'deploy_invalid_request')
+    with db() as conn:
+        conn.execute('BEGIN')
+        node = _deploy_service_node(conn,data.job_id)
+    if data.action == 'status':
+        return {'node':node}
+    if data.request_id is None:
+        raise HTTPException(422, 'deploy_invalid_request')
+    # Only check the unchanged disabled node belonging to this job. The
+    # existing command also checks the version before/after network I/O.
+    return await command(Command(action='check',payload={'id':node['id'],'version':node['version']},
+                                 request_id=data.request_id),
+                         'deploy:check:'+str(data.job_id), developer=True)
 
 
 class Enrollment(ProbeNode):
