@@ -612,16 +612,23 @@ async def local_command(data: Command, response: Response, actor=Depends(admin))
     return await command(data,'shop:'+str(actor.get('id','owner')),developer=actor.get('role')=='owner')
 
 
-class ObserverPlanRequest(BaseModel):
+class ReadPlanRequest(BaseModel):
     model_config = {'extra': 'forbid'}
     payload: dict
 
 
 @router.post('/observer-host-plan')
-async def local_observer_plan(data: ObserverPlanRequest, response: Response, actor=Depends(admin)):
+async def local_observer_plan(data: ReadPlanRequest, response: Response, actor=Depends(admin)):
     """A dedicated read route keeps the general commands endpoint owner-only."""
     response.headers['Cache-Control'] = 'private, no-store'
     return await command(Command(action=HOST_PLAN,payload=data.payload),
+                         'shop:'+str(actor.get('id','owner')),developer=actor.get('role')=='owner')
+
+
+@router.post('/drain-plan')
+async def local_drain_plan(data: ReadPlanRequest, response: Response, actor=Depends(admin)):
+    response.headers['Cache-Control'] = 'private, no-store'
+    return await command(Command(action='drain_plan',payload=data.payload),
                          'shop:'+str(actor.get('id','owner')),developer=actor.get('role')=='owner')
 
 

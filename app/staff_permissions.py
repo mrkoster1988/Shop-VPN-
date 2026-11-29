@@ -55,7 +55,7 @@ RULES={
                 ('POST',r'/flow/wireguard/auto/batch')],
     'servers_read': [('GET',r'/(?:servers|protocols|server-routing|wg-fleet)'),
                      ('GET',r'/server-routing/history/[^/]+'),
-                     ('POST',r'/wg-fleet/observer-host-plan')],
+                     ('POST',r'/wg-fleet/(?:observer-host-plan|drain-plan)')],
     'server_routing': [('PUT',r'/server-routing/policy'),('PUT',r'/server-routing/nodes/[^/]+')],
     'moderation': [('GET',r'/moderation/requests'),('PUT',r'/moderation/requests/[^/]+')],
     'support': [('GET',r'/support/tickets(?:/[^/]+)?'),('POST',r'/support/tickets/[^/]+/messages'),

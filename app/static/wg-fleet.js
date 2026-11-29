@@ -53,6 +53,7 @@ window.pushokWgFleet = (() => {
       if(path==='/vpn/fleet')return await api('wg-fleet');
       const action=path.slice('/vpn/fleet/'.length);
       if(action==='observer_host_plan')return await api('wg-fleet/observer-host-plan',{method:'POST',data:{payload:body.payload}});
+      if(action==='drain_plan')return await api('wg-fleet/drain-plan',{method:'POST',data:{payload:body.payload}});
       return await api('wg-fleet/commands',{method:'POST',data:{action,...body}});
     } catch(error){throw new Error(messages[aliases[error.message]||error.message]||'Shop не подтвердил действие. Обновите состояние и повторите запрос.');}
   }

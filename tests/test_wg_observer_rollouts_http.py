@@ -136,14 +136,41 @@ def test_local_administrator_may_plan_but_only_owner_may_start_or_cancel(prepare
     assert writes()['jobs'] == writes()['batches'] == 0 and prepared.calls == ['v2.036']
 
 
-def test_dedicated_readonly_plan_route_rejects_forged_mutation_action(prepared):
+@pytest.mark.parametrize('path', ['/observer-host-plan', '/drain-plan'])
+def test_dedicated_readonly_plan_route_rejects_forged_mutation_action(prepared, path):
     cookie = staff_administrator()
     before = database()
-    response = prepared.client.post(PATH + '/observer-host-plan', headers=cookie, json={
+    response = prepared.client.post(PATH + path, headers=cookie, json={
         'action': 'observer_host_jobs', 'payload': payload(prepared), 'request_id': str(uuid.uuid4())})
     assert response.status_code == 422
     assert database() == before and prepared.calls == []
     assert writes()['jobs'] == writes()['batches'] == 0
+
+
+def test_administrator_can_read_existing_drain_plan_without_access_to_mutation_commands(prepared):
+    cookie = staff_administrator()
+    before = database()
+    response = prepared.client.post(PATH + '/drain-plan', headers=cookie, json={
+        'payload': {'id': 'node-a', 'version': 1, 'deadline_hours': 24, 'lost': False}})
+    assert response.status_code == 200, response.text
+    assert 'no-store' in response.headers['cache-control']
+    assert response.json()['plan']['read_only'] is True
+    assert response.json()['plan']['source_server_id'] == 'node-a'
+    assert database() == before and prepared.calls == []
+    for action in ('drain', 'state', 'policy'):
+        denied = prepared.client.post(PATH + '/commands', headers=cookie, json={
+            'action': action, 'payload': {}, 'request_id': str(uuid.uuid4())})
+        assert denied.status_code == 403
+    assert database() == before
+
+
+@pytest.mark.parametrize('path', ['/observer-host-plan', '/drain-plan'])
+def test_readonly_plan_routes_require_servers_read_permission(prepared, path):
+    cookie = staff_administrator()
+    with db() as conn:
+        conn.execute("INSERT INTO staff_role_policies(role,permissions,version,updated) VALUES ('administrator','[]',1,0)")
+    response = prepared.client.post(PATH + path, headers=cookie, json={'payload': {}})
+    assert response.status_code == 403 and prepared.calls == []
 
 
 def test_bridge_plan_actor_and_write_privilege_are_server_bound(prepared, monkeypatch):
