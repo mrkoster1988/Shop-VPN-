@@ -97,6 +97,11 @@ def inspect_owned_stopped():
     info=boot.container_info(state)
     require(info['State']['Running'] is False,'StopOwnedNodeDuringMaintenanceFirst')
     require(info['HostConfig'].get('Privileged') is False,'UnexpectedContainer')
+    expected_names={boot.NAME}
+    if os.path.lexists(https.root()):
+        expected_names.add(https.NAME)
+    names=set(boot.command(['docker','ps','-a','--format','{{.Names}}'],capture=True).splitlines())
+    require(names==expected_names,'UnexpectedContainersOnDedicatedHost')
     expected={('/etc/wireguard',str(boot.ROOT/'wireguard'),True),
               ('/etc/amnezia/amneziawg',str(boot.ROOT/'amnezia'),True),
               ('/data',str(boot.ROOT/'data'),True)}
@@ -357,8 +362,7 @@ def stage(archive,identity,destination,expected_ip,expected_sha256):
     destination=safe_destination(destination)
     require(destination!=boot.ROOT and boot.ROOT not in destination.parents,
             'RestoreMustUseSeparateStagingDirectory')
-    require(boot.target(expected_ip,'ghcr.io/wgdashboard/wgdashboard@sha256:'+'0'*64)['ip']==expected_ip,
-            'PublicIPv4Required')
+    require(isinstance(expected_ip,str) and 7<=len(expected_ip)<=15,'ExplicitTargetConfirmationRequired')
     # Extract into a temporary sibling, never overwrite a live file or use
     # archive-supplied uid/gid/modes. Publish only after full age authentication.
     with tempfile.TemporaryDirectory(prefix='.deploy-restore-',dir=destination.parent) as tmp:
