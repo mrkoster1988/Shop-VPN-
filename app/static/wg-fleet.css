@@ -113,3 +113,12 @@
 .shop-admin-ui .wg-fleet-resilience {background:#fafcfd}
 .shop-admin-ui .wg-fleet-plan {background:#f7fafb}
 .shop-admin-ui .wg-fleet-plan-blockers {color:#956016}
+
+.wg-deploy-panel,.wg-deploy-job,.wg-deploy-images {min-width:0;overflow-wrap:anywhere}
+.wg-deploy-panel>div {display:grid;gap:10px}
+.wg-deploy-job {display:grid;gap:8px;padding:12px}
+.wg-deploy-job input {max-width:100%;min-width:0}
+.wg-deploy-images {font-size:12px;line-height:1.5}
+.wg-deploy-job .wg-fleet-actions {display:flex;flex-wrap:wrap;gap:8px}
+.wg-deploy-job .wg-fleet-actions button {flex:1 1 145px}
+.wg-deploy-job .wg-fleet-actions button:disabled {opacity:.55}
