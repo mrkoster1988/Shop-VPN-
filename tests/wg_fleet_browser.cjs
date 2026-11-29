@@ -6,7 +6,7 @@ const origin='https://pushok.test',base='/shop',clone=value=>JSON.parse(JSON.str
 const panelToken='fixture-panel-key-not-a-real-secret-12345';
 const probeToken='fixture-probe-key-not-a-real-secret-67890';
 const endpointToken='fixture-endpoint-probe-key-not-a-real-secret-24680';
-const assets=new Set(['admin.js','style.css','wg-fleet.js','wg-fleet.css']);
+const assets=new Set(['admin.js','style.css','wg-fleet.js','wg-fleet.css','observer-hosts.js','observer-hosts.css']);
 const planToken='gAAAAA-fixture-opaque-plan-token-not-a-real-secret-1234567890==';
 fs.mkdirSync(output,{recursive:true});
 
@@ -225,6 +225,7 @@ async function run(browser,width){
   await page.locator('#management-quick [data-admin-target="wg-fleet-section"]').click();
   await page.locator('#wg-fleet-section').waitFor({state:'visible'});
   await count(page,'.wg-fleet-card',state.nodes.length);
+  assert.equal(await page.locator('.observer-hosts').count(),1);
  }
  async function home(){
   // Mobile hides the header button; its visible Home action is in the bottom navigation.
@@ -601,7 +602,7 @@ async function run(browser,width){
 (async()=>{
  const browser=await chromium.launch({headless:true,args:['--no-sandbox'],executablePath:process.env.BROWSER_EXECUTABLE||undefined});
  try{
-  const scenarios=[];for(const width of [390,1100])scenarios.push(await run(browser,width));
+  const scenarios=[];for(const width of [390,1100]){scenarios.push(await run(browser,width));scenarios.push(await require('./observer_hosts_browser.cjs').run(browser,width,{root,assetDir:'app/static',theme:'shop',output}));}
   console.log(JSON.stringify({status:'passed',scenarios,scope:'synthetic admin UI; no live API, DNS or VPN traffic'}));
  }finally{await browser.close();}
 })().catch(error=>{console.error(error.stack||error.message);process.exitCode=1;});

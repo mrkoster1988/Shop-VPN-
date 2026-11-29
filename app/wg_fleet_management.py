@@ -17,12 +17,15 @@ from . import wg_fleet_health as health
 from . import wg_fleet_endpoints as endpoints
 from . import wg_fleet_readiness as readiness
 from . import wg_fleet_topology as topology
+from . import wg_observer_hosts as observer_hosts
 from .db import db
 from .security import admin
 
 router = APIRouter(prefix='/api/admin/wg-fleet')
+HOST_MUTATIONS = frozenset(('observer_host_enroll', 'observer_host_revoke',
+                           'observer_host_jobs', 'observer_host_cancel'))
 MUTATIONS = frozenset(('create','update','check','state','drain','retry','policy','probe_enroll','probe_revoke',
-                       'endpoint_update','endpoint_probe_enroll','endpoint_probe_revoke'))
+                       'endpoint_update','endpoint_probe_enroll','endpoint_probe_revoke')) | HOST_MUTATIONS
 DEVELOPER_ACTIONS = MUTATIONS | {'probe_setup','endpoint_probe_setup'}
 ENROLLMENT_RECEIPT = 'encrypted-probe-enrollment-v1'
 
@@ -153,7 +156,9 @@ def snapshot(conn, *, developer=False):
         nodes.append(item)
     operations = [fleet.operation(conn, r[0]) for r in conn.execute('SELECT id FROM wg_fleet_operations ORDER BY created DESC,id LIMIT 100')]
     return {'nodes': nodes, 'operations': operations, 'policy': fleet.policy(conn),
-            'capabilities': {'drain_plan': True, 'standby_separation': True, 'topology': True}}
+            'observer_hosts': observer_hosts.snapshot(conn),
+            'capabilities': {'drain_plan': True, 'standby_separation': True, 'topology': True,
+                             'observer_hosts': True}}
 
 
 def _node(conn, sid, developer=True):
@@ -289,7 +294,7 @@ def _revoke_probe(conn, payload):
 
 
 def _stored_response(action, result):
-    if action in ('probe_enroll','endpoint_probe_enroll'):
+    if action in ('probe_enroll','endpoint_probe_enroll','observer_host_enroll'):
         return json.dumps({'receipt_format':ENROLLMENT_RECEIPT,
                            'ciphertext':c.encrypt(json.dumps(result))})
     return json.dumps(result)
@@ -298,6 +303,23 @@ def _stored_response(action, result):
 def _cached_response(conn, data, fingerprint, cached):
     if not hmac.compare_digest(cached['fingerprint'],fingerprint):
         raise HTTPException(409,'Этот request_id уже использован для другого действия.')
+    if data.action in HOST_MUTATIONS:
+        if data.action == 'observer_host_enroll':
+            _probe_tls()
+            try:
+                receipt = json.loads(cached['response'])
+                if receipt.get('receipt_format') != ENROLLMENT_RECEIPT:
+                    raise ValueError('UnknownReceipt')
+                result = json.loads(c.decrypt(receipt['ciphertext']))
+            except Exception:
+                raise HTTPException(409, 'wg_observer_host_receipt_unavailable') from None
+            return observer_hosts.replay_enrollment(conn, result)
+        result = json.loads(cached['response'])
+        current = next((host for host in observer_hosts.snapshot(conn)
+                        if host['id'] == data.payload.get('id')), None)
+        if current is not None:
+            result['host'] = current
+        return result
     if data.action in ('endpoint_probe_enroll','endpoint_probe_revoke'):
         from . import wg_fleet_endpoint_probes
         if data.action == 'endpoint_probe_enroll':
@@ -418,6 +440,10 @@ def _update(conn, payload):
 def _execute(conn, action, payload):
     if action=='snapshot':
         return snapshot(conn,developer=True)
+    if action in HOST_MUTATIONS:
+        if action == 'observer_host_enroll':
+            _probe_tls()
+        return observer_hosts.execute(conn, action, payload)
     if action=='create':
         return _create(conn,payload)
     if action=='update':
@@ -630,3 +656,21 @@ async def probe_report(request: Request):
         except (ValueError,health.HealthReportError):
             raise HTTPException(422,'Недействительный или устаревший отчёт проверки.') from None
         return {'accepted':True,'health':result}
+
+
+@router.post('/observer-hosts/poll')
+async def observer_host_poll(request: Request, response: Response):
+    """Host control authenticates independently from probe traffic reports."""
+    response.headers['Cache-Control'] = 'private, no-store'
+    _probe_tls()
+    header = request.headers.get('authorization', '')
+    if not header.startswith('Bearer ') or not re.fullmatch(r'[A-Za-z0-9_-]{32,200}', header[7:]):
+        raise HTTPException(401, 'wg_observer_host_inactive')
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw.extend(chunk)
+        if len(raw) > 512 * 1024:
+            raise HTTPException(413, 'wg_observer_host_invalid')
+    with db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        return observer_hosts.poll(conn, header[7:], bytes(raw))

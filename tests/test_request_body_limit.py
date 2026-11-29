@@ -300,3 +300,54 @@ def test_disconnect_guard_does_not_swallow_unrelated_failures(error):
         assert raised.value is error
 
     asyncio.run(scenario())
+
+
+def test_post_override_replays_complete_exact_cap_stream_without_relaxing_scope():
+    path = '/shop/api/admin/wg-fleet/observer-hosts/poll'
+    maximum = 512 * 1024
+    scope = _scope() | {'path': path, 'query_string': b'ignored=1'}
+    chunks = [b'a' * 200_000, b'b' * (maximum - 200_000)]
+    calls, sent, reads = _exercise([
+        {'type': 'http.request', 'body': chunks[0], 'more_body': True},
+        {'type': 'http.request', 'body': chunks[1]},
+    ], scope=scope, post_limits={path: maximum})
+    assert calls == [(scope, {'type': 'http.request', 'body': b''.join(chunks), 'more_body': False})]
+    assert calls[0][0] is scope and sent[0]['status'] == 200 and len(reads) == 2
+
+
+@pytest.mark.parametrize('method,path', [('PUT', '/poll'), ('PATCH', '/poll'), ('DELETE', '/poll'),
+                                        ('POST', '/poll/'), ('POST', '/poll-other'), ('POST', '/other/poll')])
+def test_post_override_is_exact_path_and_post_only(method, path):
+    calls, sent, _ = _exercise([{'type': 'http.request', 'body': b'x' * 16_385}],
+                               scope=_scope(method) | {'path': path}, post_limits={'/poll': 512 * 1024})
+    assert calls == [] and sent[0]['status'] == 413
+
+
+def test_override_stream_limit_rejects_before_final_chunk_or_route():
+    maximum = 512 * 1024
+    calls, sent, reads = _exercise([
+        {'type': 'http.request', 'body': b'x' * maximum, 'more_body': True},
+        {'type': 'http.request', 'body': b'x', 'more_body': True},
+        {'type': 'http.request', 'body': b'must-not-be-read'},
+    ], scope=_scope(headers=[(b'content-length', b'0')]) | {'path': '/poll'}, post_limits={'/poll': maximum})
+    assert calls == [] and len(reads) == 2 and sent[0]['status'] == 413
+
+
+@pytest.mark.parametrize('mapping', [[], [('path', 1)], {'poll': 1}, {'/poll?query': 1},
+                                    {'/poll#fragment': 1}, {1: 1}, {'/poll': 0}, {'/poll': -1},
+                                    {'/poll': True}, {'/poll': 1.0}, {'/poll': '524288'}])
+def test_invalid_post_limit_overrides_fail_at_construction(mapping):
+    async def unused(*args):
+        raise AssertionError('Invalid middleware was invoked')
+    with pytest.raises(ValueError, match='InvalidRequestBodyLimit'):
+        RequestBodyLimitMiddleware(unused, post_limits=mapping)
+
+
+def test_post_override_mapping_is_defensively_copied():
+    async def unused(*args):
+        raise AssertionError('Unexpected invocation')
+    configured = {'/poll': 512 * 1024}
+    middleware = RequestBodyLimitMiddleware(unused, post_limits=configured)
+    configured['/poll'] = 2**30
+    configured['/other'] = 2**30
+    assert middleware.post_limits == {'/poll': 512 * 1024}

@@ -56,7 +56,7 @@ class RequestBodyLimitMiddleware:
     """
 
     def __init__(self, app: ASGIApp, *, max_bytes: int = 16_384,
-                 timeout_seconds: float = 10.0):
+                 timeout_seconds: float = 10.0, post_limits: dict[str, int] | None = None):
         if (type(max_bytes) is not int or max_bytes < 1
                 or type(timeout_seconds) not in (int, float)
                 or not math.isfinite(timeout_seconds) or timeout_seconds <= 0):
@@ -64,11 +64,19 @@ class RequestBodyLimitMiddleware:
         self.app = app
         self.max_bytes = max_bytes
         self.timeout_seconds = timeout_seconds
+        post_limits = {} if post_limits is None else post_limits
+        if (not isinstance(post_limits, dict) or any(
+                not isinstance(path, str) or not path.startswith('/') or '?' in path or '#' in path
+                or type(limit) is not int or limit < 1
+                for path, limit in post_limits.items())):
+            raise ValueError('InvalidRequestBodyLimit')
+        self.post_limits = dict(post_limits)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope['type'] != 'http' or scope.get('method') not in MUTATION_METHODS:
             await self.app(scope, receive, send)
             return
+        maximum = self.post_limits.get(scope.get('path'), self.max_bytes) if scope.get('method') == 'POST' else self.max_bytes
         body = bytearray()
         deadline = time.monotonic() + self.timeout_seconds
         rejection = None
@@ -91,7 +99,7 @@ class RequestBodyLimitMiddleware:
                             or not isinstance(chunk, bytes) or type(more) is not bool):
                         rejection = 400
                         break
-                    if len(chunk) > self.max_bytes - len(body):
+                    if len(chunk) > maximum - len(body):
                         rejection = 413
                         break
                     body.extend(chunk)

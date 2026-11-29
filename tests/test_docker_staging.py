@@ -253,6 +253,7 @@ def test_fleet_migration_allows_only_reviewed_empty_tables_and_exact_disabled_po
         'wg_fleet_endpoint_alternates','wg_fleet_endpoint_probes',
         'wg_fleet_endpoint_probe_tokens','wg_fleet_endpoint_health',
         'wg_fleet_topology','wg_fleet_resilience_policy',
+        'wg_observer_hosts','wg_observer_installations','wg_observer_jobs',
     }
     with sqlite3.connect(database) as conn:
         assert conn.execute('SELECT * FROM wg_fleet_policy').fetchall()==[(1,0,1,1,0)]
@@ -379,3 +380,85 @@ def test_restore_fleet_allowlist_keeps_session_cleanup_and_business_digest_check
         conn.execute("UPDATE users SET email='changed@example.invalid' WHERE id=1")
     with pytest.raises(s.StageError,match='changed=users'):
         stage.compare_restored(before,data.snapshot(str(database)))
+
+
+OBSERVER_TABLES = ('wg_observer_hosts', 'wg_observer_installations', 'wg_observer_jobs')
+
+
+def seed_observer_control(conn, server_id='existing-node'):
+    host_id = 'cd93cc3b-9cb8-4b27-921c-f368845ffb7c'
+    job_id = '173fe36c-1c88-4302-b266-3b953f199165'
+    binding = {'server_id': server_id, 'server_version': 3, 'probe_id': 'fixture-probe', 'generation': 2}
+    delivery = {'id': job_id, 'installation_id': 'fixture-slot', 'action': 'upgrade', 'release': 'v2.035',
+                'state': 'delivered', 'error_code': None, 'created': 100, 'updated': 110,
+                'fingerprint': 'c' * 64, 'binding': binding, 'assignment': binding,
+                'host_id': host_id, 'generation': 4}
+    response = {'schema_version': 1, 'host_id': host_id, 'generation': 4, 'sequence': 17,
+                'ack_job_id': None, 'job': delivery}
+    conn.execute('''INSERT INTO wg_observer_hosts
+        (id,name,version,generation,status,token_hash,created,updated,last_seen,last_sequence,request_hash,response)
+        VALUES (?, 'Existing observer',7,4,'active',?,100,110,110,17,?,?)''',
+        (host_id, 'a' * 64, 'b' * 64, json.dumps(response, sort_keys=True)))
+    conn.execute('''INSERT INTO wg_observer_installations
+        (host_id,id,kind,name,binding,fingerprint,status,release,timer_enabled,timer_active,
+         error_code,reported_at,present,owner_key) VALUES (?, 'fixture-slot','server','fixture',?,?,'installed',
+         'v2.034',1,1,NULL,110,1,?)''',
+        (host_id, json.dumps(binding, sort_keys=True), 'c' * 64, json.dumps(['server', server_id, 'fixture-probe', 2])))
+    conn.execute('''INSERT INTO wg_observer_jobs
+        (id,host_id,generation,installation_id,action,release,fingerprint,kind,binding,state,
+         error_code,created,updated,delivery) VALUES (?,?,4,'fixture-slot','upgrade','v2.035',?,'server',?,
+         'delivered',NULL,100,110,?)''',
+        (job_id, host_id, 'c' * 64, json.dumps(binding, sort_keys=True), json.dumps(delivery, sort_keys=True)))
+
+
+@pytest.mark.parametrize('restore', [False, True])
+@pytest.mark.parametrize('table', OBSERVER_TABLES)
+def test_populated_observer_rows_survive_repeat_migration_and_digest_gates_detect_reset(
+        fleet_migration_snapshot, monkeypatch, restore, table):
+    from app import wg_fleet
+    stage, _, database, data = fleet_migration_snapshot
+    with sqlite3.connect(database) as conn:
+        seed_observer_control(conn)
+    before = data.snapshot(str(database))
+    with sqlite3.connect(database) as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        wg_fleet.create_schema(conn)
+        assert conn.in_transaction
+        assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
+    current = data.snapshot(str(database))
+    assert all(current['counts'][name] == 1 for name in OBSERVER_TABLES)
+    assert all(current['table_digests'][name] == before['table_digests'][name] for name in OBSERVER_TABLES)
+    compare_fleet_snapshot(stage, before, current, monkeypatch, restore)
+    with sqlite3.connect(database) as conn:
+        if table == 'wg_observer_hosts':
+            conn.execute('UPDATE wg_observer_hosts SET last_sequence=0,response=NULL')
+        elif table == 'wg_observer_installations':
+            conn.execute('UPDATE wg_observer_installations SET owner_key=NULL,present=0')
+        else:
+            conn.execute("UPDATE wg_observer_jobs SET state='queued',delivery=NULL")
+    changed = data.snapshot(str(database))
+    with pytest.raises(s.StageError, match='changed=' + table):
+        compare_fleet_snapshot(stage, before, changed, monkeypatch, restore)
+    changed['table_digests'].pop(table)
+    with pytest.raises(s.StageError, match='missing=' + table):
+        compare_fleet_snapshot(stage, before, changed, monkeypatch, restore)
+
+
+def test_real_encrypted_backup_restore_preserves_host_fence_inventory_and_delivered_job(client, tmp_path, monkeypatch):
+    from app import config as c
+    from app.db import init_db
+    from test_backup import b
+    with sqlite3.connect(c.DB) as conn:
+        seed_observer_control(conn, 'test-wg')
+        before = {table: conn.execute('SELECT * FROM ' + table).fetchall() for table in OBSERVER_TABLES}
+    archive = tmp_path / 'observer-host-control.pvb'
+    b.create(c.DB, ('ENCRYPTION_KEY=' + os.environ['ENCRYPTION_KEY'] + '\n').encode(),
+             archive, 'observer-fixture-backup-password')
+    restored = tmp_path / 'restored-observer-control'
+    b.restore(archive, 'observer-fixture-backup-password', restored)
+    monkeypatch.setattr(c, 'DB', restored / 'shop.db')
+    init_db()
+    with sqlite3.connect(c.DB) as conn:
+        after = {table: conn.execute('SELECT * FROM ' + table).fetchall() for table in OBSERVER_TABLES}
+        assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
+    assert after == before
