@@ -24,6 +24,7 @@ sys.path.insert(0, str(SOURCE))
 sys.path.insert(0, str(SOURCE / 'scripts'))
 import pushok_deploy as boot
 import pushok_deploy_api_key as api
+import pushok_deploy_backup as backup
 
 
 class StageFailure(Exception):
@@ -117,6 +118,29 @@ async def peer_roundtrip(report, token, directory):
                 boot.command(['ip','link','del',iface])
 
 
+def backup_roundtrip(report,spec):
+    # This is a disposable stopped test node. Neither production backup
+    # nor verification ever stops or starts a service itself.
+    boot.command(['docker','stop',boot.NAME],timeout=90)
+    with tempfile.TemporaryDirectory(prefix='pushok-deploy-backup-ci-',dir='/var/lib') as folder:
+        root=Path(folder)
+        identity=root/'identity'
+        boot.command(['age-keygen','-o',str(identity)],timeout=20)
+        identity.chmod(0o600)
+        to=boot.command(['age-keygen','-y',str(identity)],capture=True)
+        archive=root/'snapshot.age'
+        created=backup.create(archive,to,spec['ip'])
+        check(created['status']=='encrypted_snapshot','BackupCreationNotConfirmed')
+        check(archive.read_bytes().startswith(b'age-encryption.org/v1\n'),
+              'UnexpectedEncryptedArchiveFormat')
+        target=root/'restored'
+        staged=backup.stage(archive,identity,target,spec['ip'],created['ciphertext_sha256'])
+        check(staged['status']=='restoration_staged' and staged['database_checks']>0,
+              'BackupRestoreNotConfirmed')
+        check(backup.inventory(target)==backup.inventory(boot.ROOT),'BackupContentsChanged')
+        event(report,'real_age_encrypted_snapshot_and_sqlite_restore')
+
+
 def run(args, report):
     check(args.disposable and os.geteuid()==0 and sys.platform=='linux',
           'ExplicitDisposableRootLinuxRequired')
@@ -144,6 +168,7 @@ def run(args, report):
             check(api.ensure(spec)==key,'APIKeyRepeatChanged')
             event(report,'real_totp_login_key_create_and_reuse')
             asyncio.run(peer_roundtrip(report,key,parent))
+            backup_roundtrip(report,spec)
         finally:
             # Inspect the ownership marker before removing any container. No
             # Docker prune, no volume deletion, no cleanup of unrelated objects.
