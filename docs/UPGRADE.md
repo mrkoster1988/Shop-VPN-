@@ -1,9 +1,9 @@
-# Управляемое обновление Shop — v2.031
+# Управляемое обновление Shop — v2.032
 
-## Актуальный переход с v2.030
+## Актуальный переход с v2.031
 
-Обновлятор v2.031 поддерживает **v2.030 → v2.031**, а также версии
-v0.021–v0.068 и v2.000–v2.029 из `scripts/upgrade.py:SUPPORTED`. Команды ниже
+Обновлятор v2.032 поддерживает **v2.031 → v2.032**, а также версии
+v0.021–v0.068 и v2.000–v2.030 из `scripts/upgrade.py:SUPPORTED`. Команды ниже
 предназначены для установки через наш установщик в `/opt/pushok-vpn` с
 `installer.json` и `compose.install.json`. Для установки рядом с MTProxy в
 `/opt/pushok-shop` действует [отдельный штатный обновлятор](AUTOMATIC-UPDATES-MTPROXY-EDGE.md).
@@ -11,13 +11,13 @@ v0.021–v0.068 и v2.000–v2.029 из `scripts/upgrade.py:SUPPORTED`. Кома
 план и подтверждение установки; команды ниже описывают ручной запуск той же
 процедуры для установки без такой службы.
 
-После публикации v2.031 начните с плана, привязанного к этому тегу:
+После публикации v2.032 начните с плана, привязанного к этому тегу:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.031/install.sh | bash -s -- --upgrade plan --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.032/install.sh | bash -s -- --upgrade plan --dir /opt/pushok-vpn
 ```
 
-Проверьте `previous`, `target: "v2.031"` и `plan_only: true`. Сохраните внешнюю
+Проверьте `previous`, `target: "v2.032"` и `plan_only: true`. Сохраните внешнюю
 резервную копию по [BACKUP.md](BACKUP.md). Подготовка собирает новый образ,
 останавливает Shop, проверяет зашифрованную копию и мигрирует её в отдельный
 том. До активации магазин остаётся в обслуживании. `prepare` запросит
@@ -25,30 +25,30 @@ curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.031/insta
 можно указать через `--password-file`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.031/install.sh | bash -s -- --upgrade prepare --dir /opt/pushok-vpn
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.031/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.032/install.sh | bash -s -- --upgrade prepare --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.032/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
 ```
 
 После успешного `ready` выполните отдельную активацию и подтвердите `committed`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.031/install.sh | bash -s -- --upgrade activate --dir /opt/pushok-vpn
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.031/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.032/install.sh | bash -s -- --upgrade activate --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.032/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
 ```
 
 При ошибке сначала проверьте `status`. До начала активации доступен откат
 этим же инструментом:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.031/install.sh | bash -s -- --upgrade rollback --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.032/install.sh | bash -s -- --upgrade rollback --dir /opt/pushok-vpn
 ```
 
 После начала `activate` откат базы заблокирован: сначала нужна сверка новых
 платежей и VPN-состояний. Сохраняйте журнал операции, прежний том, образ и копию.
-Обновление добавляет ограниченную по ресурсам точку проверки связи и исправляет
-общую квоту запросов. Контракт и условия её применения в Flow описаны в
-[FLOW-CONNECTIVITY.md](FLOW-CONNECTIVITY.md). Настройки узлов, основной DNS и
-сроки подписок сохраняются; использование IPv6 требует отдельной приёмки.
+Обновление восстанавливает покупку для аккаунтов с ещё не выданным Пробником
+без привязки к узлу и согласует раздел «Распределение» с проверками пула
+WireGuard. [Исправления и проверка](RELEASE-v2.032.md). Схема базы, уже выданные
+ключи и сроки доступа сохраняются; использование IPv6 требует отдельной приёмки.
 
 Публикация после полного CI подтверждает проверки кода и стендовые сценарии.
 Работу конкретной VPS, платежи, выдачу доступа и реальный трафик проверяют
@@ -58,7 +58,7 @@ curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.031/insta
 ## Историческая инструкция v0.068
 
 Далее сохранено описание прежнего выпуска. Его ссылки и команды закреплены
-на **v0.068**; для текущего перехода используйте раздел v2.031 выше.
+на **v0.068**; для текущего перехода используйте раздел v2.032 выше.
 
 Админка умеет проверять стабильный релиз по расписанию и показывать описание изменений:
 [Настройка проверки](UPDATE_CHECKER.md). Без отдельной службы установка выполняется командами ниже. В Unreleased добавлена

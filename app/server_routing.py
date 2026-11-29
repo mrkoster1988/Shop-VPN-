@@ -132,27 +132,42 @@ def candidates(conn,protocol,now=None):
 
 
 def report():
+    from . import servers, wg_fleet, wg_fleet_readiness
     now=int(time.time())
     with db() as conn:
         conn.execute('BEGIN')
         p=policy(conn);nodes=rows(conn,now=now)
+        fleet_enabled=wg_fleet.enabled(conn)
         result=[]
         for row in sorted(nodes,key=lambda r:(r['protocol'],order_key(r,p))):
             # Не выдаём зашифрованный профиль, адрес панели или идентификаторы клиентов.
             last=conn.execute("""SELECT checked_at,status,duration_ms,source FROM server_probe_history
                 WHERE server_id=? AND server_version=? ORDER BY id DESC LIMIT 1""",
                 (row['id'],row['version'])).fetchone()
+            reason=blocked_reason(row,p,now)
+            if row['protocol']=='wg':
+                if fleet_enabled:
+                    readiness=wg_fleet_readiness.evaluate(conn,row,now=now)
+                    counts=wg_fleet.counts(conn,row['id'],now)
+                    row['occupied']=counts['occupied']+counts['reserved']
+                    reason=None if readiness['eligible_for_new'] else 'fleet_not_ready'
+                if reason is None and servers.decode(row).get('configuration')==servers.GUEST_CONFIGURATION:
+                    reason='guest_only'
             result.append({k:row[k] for k in ('id','name','location','protocol','state','health',
                 'checked_at','capacity','occupied','priority','routing_version','version')}|
                 {'reserve':bool(row['reserve']),'accept_new':bool(row['accept_new']),
                  'available_slots':max(0,row['capacity']-row['occupied']) if row['capacity'] else None,
-                 'blocked_reason':blocked_reason(row,p,now),'last_probe':dict(last) if last else None})
+                 'blocked_reason':reason,'last_probe':dict(last) if last else None})
         choices={}
         for proto in PROTOCOLS:
-            available=sorted((r for r in nodes if r['protocol']==proto and blocked_reason(r,p,now) is None),key=lambda r:order_key(r,p))
-            choices[proto]=available[0]['id'] if available else None
+            # Use the same admission, guest isolation and load ranking as a
+            # real account reservation. Cached API health alone is not enough
+            # when strict WireGuard allocation is enabled.
+            selected=servers.select(conn,proto)
+            choices[proto]=selected['id'] if selected else None
         return {'policy':p,'nodes':result,'next_assignment':choices,'generated_at':now,
-                'scope':'subscription_slots_and_cached_api_health','traffic_verified':False}
+                'scope':'subscription_slots_and_cached_api_health','traffic_verified':False,
+                'wg_fleet_enabled':fleet_enabled}
 
 
 def history(sid):

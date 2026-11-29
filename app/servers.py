@@ -269,10 +269,11 @@ def select(conn, protocol):
 def available(protocol, user_id=None):
     with db() as conn:
         if user_id is not None:
-            sub = conn.execute('SELECT server_id FROM subscriptions WHERE user_id=? AND protocol=?', (user_id,protocol)).fetchone()
+            sub = conn.execute('SELECT * FROM subscriptions WHERE user_id=? AND protocol=?', (user_id,protocol)).fetchone()
             if sub:
                 if not sub['server_id']:
-                    return False
+                    from . import flow_auto_provision
+                    return flow_auto_provision.node_for_unissued_grant(conn, sub) is not None
                 row = conn.execute('SELECT state,health FROM servers WHERE id=?', (sub['server_id'],)).fetchone()
                 return bool(row and row['state'] in ('active','draining') and row['health'] != 'error')
         return select(conn, protocol) is not None

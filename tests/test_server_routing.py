@@ -74,6 +74,44 @@ def test_compatible_defaults_read_only_and_private_report(client):
     assert one('SELECT count(*) AS n FROM server_routing_nodes')['n']==0
 
 
+def test_snapshot_respects_strict_wireguard_admission(client):
+    from test_wg_fleet import node as measured_node
+    execute('UPDATE wg_fleet_policy SET enabled=1')
+    data=snapshot(client)
+    assert data['next_assignment']['wg'] is None
+    assert next(n for n in data['nodes'] if n['id']=='test-wg')['blocked_reason']=='fleet_not_ready'
+    measured_node('verified')
+    data=snapshot(client)
+    assert data['next_assignment']['wg']=='verified'
+    assert data['wg_fleet_enabled'] is True
+    assert 'settings' not in str(data) and 'probe-verified' not in str(data)
+
+
+def test_snapshot_counts_reserved_wireguard_capacity(client,monkeypatch):
+    from test_wg_fleet import entitled, fake_provider, node as measured_node, reconcile
+    measured_node('node-a',capacity=1)
+    measured_node('node-b',capacity=1)
+    entitled(client)
+    fake_provider(monkeypatch)
+    reconcile()
+    data=snapshot(client)
+    assert data['next_assignment']['wg'] is None
+    backup=next(n for n in data['nodes'] if n['id']=='node-b')
+    assert backup['occupied']==1 and backup['available_slots']==0
+    assert backup['blocked_reason']=='fleet_not_ready'
+
+
+def test_snapshot_never_suggests_guest_only_interface_for_account(client):
+    reset_wg()
+    make_node('guest',dashboard=True)
+    row=one("SELECT * FROM servers WHERE id='guest'")
+    profile=servers.decode(row)|{'configuration':servers.GUEST_CONFIGURATION}
+    execute("UPDATE servers SET settings=? WHERE id='guest'",(c.encrypt(json.dumps(profile)),))
+    data=snapshot(client)
+    assert selected() is None and data['next_assignment']['wg'] is None
+    assert data['nodes'][0]['blocked_reason']=='guest_only'
+
+
 def test_priority_reserve_pause_capacity_and_freshness(client):
     reset_wg()
     make_node('primary',capacity=1);make_node('second',capacity=2);make_node('backup',capacity=2)

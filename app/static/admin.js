@@ -785,7 +785,7 @@ $('shop-finance-list').onsubmit=async event=>{
 
 // Распределение и наблюдение не редактируют секреты или привязки действующих подписок.
 let routingSeq=0,routingState=null,routingBusy=false,routingHistorySeq=0;
-const routingReasons={not_active:'Узел не активен',new_assignments_paused:'Новые назначения приостановлены',api_error:'Ошибка API',capacity:'Лимит заполнен',stale_check:'Нет свежей успешной проверки',reserve_disabled:'Резерв отключён политикой'};
+const routingReasons={not_active:'Узел не активен',new_assignments_paused:'Новые назначения приостановлены',api_error:'Ошибка API',capacity:'Лимит заполнен',stale_check:'Нет свежей успешной проверки',reserve_disabled:'Резерв отключён политикой',fleet_not_ready:'Узел пока недоступен для новых подключений. Подробности — в разделе «WireGuard и резерв»',guest_only:'Интерфейс предназначен для гостевого доступа'};
 function clearRoutingHistory(){
  routingHistorySeq++;$('routing-history-panel').hidden=true;
  $('routing-history-list').replaceChildren();$('routing-history-title').textContent='История проверок';
@@ -808,7 +808,7 @@ function renderRouting(data){
  $('routing-monitor-batch').value=String(p.monitor_batch);$('routing-policy-save').disabled=!edit;
  const names=new Map(data.nodes.map(n=>[n.id,n.name]));
  const choice=Object.entries(data.next_assignment).map(([proto,id])=>protocolLabel(proto)+': '+(id?names.get(id)||'Узел':'нет свободного узла')).join(' · ');
- $('routing-summary').textContent=(p.monitor_enabled?'Автомониторинг включён':'Автомониторинг выключен')+'. Следующее назначение по текущему снимку: '+choice+'.';
+ $('routing-summary').textContent=(p.monitor_enabled?'Автомониторинг включён':'Автомониторинг выключен')+'. Следующее назначение по текущему снимку: '+choice+'.'+(data.wg_fleet_enabled===true?' WireGuard выбирает узлы по проверке трафика и нагрузке; слоты включают резервные подключения. Приоритет и переключатель резерва ниже относятся к обычному распределению.':'');
  $('routing-nodes').innerHTML=data.nodes.map(n=>{
   const load=n.capacity>0?Math.min(100,Math.round(n.occupied*100/n.capacity)):null;
   const last=n.last_probe?' · '+esc(n.last_probe.duration_ms)+' мс (API, '+(n.last_probe.source==='automatic'?'авто':'вручную')+')':'';
