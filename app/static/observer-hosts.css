@@ -35,5 +35,17 @@
 .oh-secret{border:1px solid var(--oh-line);border-radius:12px;padding:12px;background:var(--oh-soft)}
 .oh-secret pre{max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--oh-bg);border:1px solid var(--oh-line);border-radius:8px;padding:10px;font:11px/1.5 ui-monospace,monospace;color:var(--oh-ink)}
 .observer-hosts :is(button,input,select,summary,pre):focus-visible{outline:2px solid var(--oh-accent);outline-offset:3px}
+.oh-batches>summary,.oh-release-check summary,.oh-batch-jobs>summary{cursor:pointer;font-size:13px;font-weight:650;min-height:32px;color:var(--oh-accent)}
+.oh-batches[data-paused=true]>summary{color:var(--oh-warn)}
+.oh-batch-list,.oh-batch,.oh-release-check,.oh-release-check details[open]{display:grid;gap:10px}
+.oh-batch{padding:12px;border:1px solid var(--oh-line);border-radius:11px;background:var(--oh-soft)}
+.oh-batch[data-state=paused]{border-left:3px solid var(--oh-warn)}
+.oh-batch-counts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.oh-batch-stop{font-size:13px;font-weight:650;color:var(--oh-warn)}
+.oh-release-sha{font:11px/1.5 ui-monospace,monospace;overflow-wrap:anywhere;color:var(--oh-muted)}
+.oh-release-link{font-size:12px;color:var(--oh-accent);text-decoration:underline;text-underline-offset:3px}
+.oh-batch-jobs ul{padding-left:18px;font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.oh-release-check .oh-facts{padding:8px 0}
 @media(min-width:760px){.oh-installations{grid-template-columns:repeat(2,minmax(0,1fr))}.oh-jobs{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:480px){.oh-batch-counts{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:480px){.observer-hosts{padding:12px}.oh-card{padding:12px}.oh-fields{grid-template-columns:minmax(0,1fr)}.oh-facts{grid-template-columns:repeat(2,minmax(0,1fr))}.oh-facts>div:first-child{grid-column:1/-1}.oh-installation-facts{grid-template-columns:repeat(2,minmax(0,1fr))}.oh-installation-facts>div:last-child{grid-column:1/-1}.observer-hosts>summary{gap:8px}.oh-count{max-width:125px}}

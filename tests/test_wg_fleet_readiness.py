@@ -45,7 +45,8 @@ def test_policy_off_allows_preparation_without_enabling_issuance(client):
     with db() as conn:
         row = published(conn)
         assert management.snapshot(conn)['capabilities'] == {
-            'drain_plan':True,'standby_separation':True,'topology':True,'observer_hosts':True}
+            'drain_plan':True,'standby_separation':True,'topology':True,'observer_hosts':True,
+            'observer_host_rollouts':True}
         assert row['readiness'] == {
             'can_activate':True,'eligible_for_new':False,'activation_blockers':[],
             'allocation_blockers':['policy_disabled'],'configuration_scope':'standard'}

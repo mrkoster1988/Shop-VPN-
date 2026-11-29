@@ -1,9 +1,9 @@
-# Управляемое обновление Shop — v2.036
+# Управляемое обновление Shop — v2.037
 
-## Актуальный переход с v2.035
+## Актуальный переход с v2.036
 
-Обновлятор v2.036 поддерживает **v2.035 → v2.036**, а также версии
-v0.021–v0.068 и v2.000–v2.034 из `scripts/upgrade.py:SUPPORTED`. Команды ниже
+Обновлятор v2.037 поддерживает **v2.036 → v2.037**, а также версии
+v0.021–v0.068 и v2.000–v2.035 из `scripts/upgrade.py:SUPPORTED`. Команды ниже
 предназначены для установки через наш установщик в `/opt/pushok-vpn` с
 `installer.json` и `compose.install.json`. Для установки рядом с MTProxy в
 `/opt/pushok-shop` действует [отдельный штатный обновлятор](AUTOMATIC-UPDATES-MTPROXY-EDGE.md).
@@ -11,13 +11,13 @@ v0.021–v0.068 и v2.000–v2.034 из `scripts/upgrade.py:SUPPORTED`. Кома
 план и подтверждение установки; команды ниже описывают ручной запуск той же
 процедуры для установки без такой службы.
 
-После публикации v2.036 начните с плана, привязанного к этому тегу:
+После публикации v2.037 начните с плана, привязанного к этому тегу:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.036/install.sh | bash -s -- --upgrade plan --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.037/install.sh | bash -s -- --upgrade plan --dir /opt/pushok-vpn
 ```
 
-Проверьте `previous`, `target: "v2.036"` и `plan_only: true`. Сохраните внешнюю
+Проверьте `previous`, `target: "v2.037"` и `plan_only: true`. Сохраните внешнюю
 резервную копию по [BACKUP.md](BACKUP.md). Подготовка собирает новый образ,
 останавливает Shop, проверяет зашифрованную копию и мигрирует её в отдельный
 том. До активации магазин остаётся в обслуживании. `prepare` запросит
@@ -25,53 +25,47 @@ curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.036/insta
 можно указать через `--password-file`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.036/install.sh | bash -s -- --upgrade prepare --dir /opt/pushok-vpn
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.036/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.037/install.sh | bash -s -- --upgrade prepare --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.037/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
 ```
 
 После успешного `ready` выполните отдельную активацию и подтвердите `committed`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.036/install.sh | bash -s -- --upgrade activate --dir /opt/pushok-vpn
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.036/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.037/install.sh | bash -s -- --upgrade activate --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.037/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
 ```
 
 При ошибке сначала проверьте `status`. До начала активации доступен откат
 этим же инструментом:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.036/install.sh | bash -s -- --upgrade rollback --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.037/install.sh | bash -s -- --upgrade rollback --dir /opt/pushok-vpn
 ```
 
 После начала `activate` откат базы заблокирован: сначала нужна сверка новых
 платежей и VPN-состояний. Сохраняйте журнал операции, прежний том, образ и копию.
-Выпуск добавляет управление подготовленными хостами наблюдения.
-[Состав и проверка](RELEASE-v2.036.md). Создаются три пустые таблицы:
-`wg_observer_hosts`, `wg_observer_installations`, `wg_observer_jobs`.
-Сохраняются выбранная политика распределения, метки инфраструктуры,
-правило независимости резерва и все данные аккаунтов. Уже выданные ключи,
-сроки доступа и форматы подписок v1/v2/v3 сохраняются.
+Выпуск добавляет серверный план и остановку пакетов наблюдателей.
+[Состав и проверка](RELEASE-v2.037.md). Новые таблицы:
+`wg_observer_batches` и `wg_observer_batch_jobs`. Существующие задания,
+квитанции, токены и счётчики наблюдателей сохраняются. При переходе с более
+ранних версий также создаются таблицы предыдущих выпусков. Сохраняются
+сроки доступа, пользовательские ключи, политика распределения и резерва.
 
-Обновление Shop не устанавливает управляющий агент на внешний хост.
-После обновления принимающего Shop подготовьте доступ и локальный список
-установок по [WG-OBSERVER-HOSTS.md](WG-OBSERVER-HOSTS.md). После подключения
-агента установкой, обновлением и восстановлением наблюдателей можно управлять
-через очередь Shop или Mini App 2.55. Первичная сеть и peer остаются локальными.
+Работающий управляющий агент v2.036 совместим с новым Shop: сетевой формат
+заданий сохранён. Первичная установка агента и сети выполняется отдельно по
+[WG-OBSERVER-HOSTS.md](WG-OBSERVER-HOSTS.md). Новый порядок планирования,
+проверки каталога и остановки пакета описан в
+[WG-OBSERVER-ROLLOUTS.md](WG-OBSERVER-ROLLOUTS.md).
 
-Прежние локальные `upgrade-plan`, `upgrade`, `recover` и `status` также
-доступны по [WG-FLEET-PROBE.md](WG-FLEET-PROBE.md). Они сохраняют настройки,
-токен, регистрацию, sequence и состояние таймера. Замена управляющего
-токена не является отзывом отдельной регистрации наблюдателя.
-
-Mini App 2.55 проверяет capability `observer_hosts` до новых команд.
-Доступность агента, таймер и успешное задание не подтверждают WG-трафик
-и не включают распределение. После изменения параметров узла наблюдатели
-дополнительных адресов по-прежнему требуют актуальной регистрации и отчёта.
+Mini App 2.56 проверяет возможность `observer_host_rollouts` до отправки
+новых команд. Прежние отдельные задания без плана остаются совместимыми.
+Обновление не включает распределение и не подтверждает WG-трафик.
 
 ## Историческая инструкция v0.068
 
 Далее сохранено описание прежнего выпуска. Его ссылки и команды закреплены
-на **v0.068**; для текущего перехода используйте раздел v2.036 выше.
+на **v0.068**; для текущего перехода используйте раздел v2.037 выше.
 
 Админка умеет проверять стабильный релиз по расписанию и показывать описание изменений:
 [Настройка проверки](UPDATE_CHECKER.md). Без отдельной службы установка выполняется командами ниже. В Unreleased добавлена

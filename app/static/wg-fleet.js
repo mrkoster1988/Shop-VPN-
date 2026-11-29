@@ -52,6 +52,8 @@ window.pushokWgFleet = (() => {
     try {
       if(path==='/vpn/fleet')return await api('wg-fleet');
       const action=path.slice('/vpn/fleet/'.length);
+      if(action==='observer_host_plan')return await api('wg-fleet/observer-host-plan',{method:'POST',data:{payload:body.payload}});
+      if(action==='drain_plan')return await api('wg-fleet/drain-plan',{method:'POST',data:{payload:body.payload}});
       return await api('wg-fleet/commands',{method:'POST',data:{action,...body}});
     } catch(error){throw new Error(messages[aliases[error.message]||error.message]||'Shop не подтвердил действие. Обновите состояние и повторите запрос.');}
   }
@@ -749,7 +751,7 @@ const separations={any:'Любой другой сервер',different_provider
       content.append(nodes,operations,live);
       const cards=new Map();
       function updateSnapshot(next){
-        observerHosts?.update(next.observer_hosts,next.capabilities?.observer_hosts);
+        observerHosts?.update(next.observer_hosts,next.capabilities?.observer_hosts,next.capabilities?.observer_host_rollouts);
         summary.replaceChildren(fact('Всего узлов',String(next.nodes.length)),fact('Панель отвечает',String(next.nodes.filter(node=>node.health==='ok').length)),fact('Готовы к выдаче',String(next.nodes.filter(node=>node.readiness?.eligible_for_new===true).length)));
         for(const row of next.nodes){
           if(cards.has(row.id))cards.get(row.id).paint(row);
