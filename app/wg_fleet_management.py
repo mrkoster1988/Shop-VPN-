@@ -331,9 +331,11 @@ def _cached_response(conn, data, fingerprint, cached):
                     or current['domain'] != saved['domain']
                     or profile['url'] != 'https://' + current['domain']
                     or profile['configuration'] != 'wg0'
+                    or profile.get('panel_timezone') != 'Europe/Moscow'
+                    or profile.get('schedule_expiry') is not True
                     or not hmac.compare_digest(profile['token'], data_fields.api_token)):
                 raise ValueError('RegistrationChanged')
-        except (ValueError, TypeError, KeyError, HTTPException):
+        except Exception:
             raise HTTPException(409, 'deploy_registration_changed') from None
         return {'node': current}
     if data.action in HOST_MUTATIONS:
@@ -454,7 +456,7 @@ def _deploy_register(conn, payload):
     for row in conn.execute('SELECT protocol,settings FROM servers'):
         try:
             host = urlsplit(servers.decode(dict(row))['url']).hostname
-        except (ValueError, TypeError, KeyError):
+        except Exception:
             raise HTTPException(409, 'deploy_existing_profile_unreadable') from None
         if host == data.endpoint_ip:
             raise HTTPException(409, 'deploy_endpoint_already_registered')
