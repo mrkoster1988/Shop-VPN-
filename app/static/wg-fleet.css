@@ -13,7 +13,7 @@
 .wg-fleet dd {margin:5px 0 0;font-weight:700;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .wg-fleet-summary dd {font-size:23px}
 .wg-fleet-nodes {display:grid;gap:12px}
-.wg-fleet-card,.wg-fleet-operation,.wg-fleet-policy,.wg-fleet-add {padding:16px;border:1px solid var(--line-soft,#294252);border-radius:16px;background:var(--panel,#102538)}
+.wg-fleet-card,.wg-fleet-operation,.wg-fleet-policy,.wg-fleet-add,.wg-deploy-panel {padding:16px;border:1px solid var(--line-soft,#294252);border-radius:16px;background:var(--panel,#102538)}
 .wg-fleet-card {display:grid;gap:12px}
 .wg-fleet-card[data-archived=true]>.wg-fleet-actions {display:none}
 .wg-fleet-card-heading>div {display:grid;gap:4px}
@@ -33,19 +33,19 @@
 .wg-fleet-form label.wg-fleet-checkbox {display:flex;align-items:center;gap:8px}
 .wg-fleet-form .wg-fleet-checkbox input {width:18px;height:18px;flex:none;accent-color:var(--mint,#65dec6)}
 .wg-fleet-note {font-size:12px;line-height:1.5;color:var(--muted,#a4bac8);overflow-wrap:anywhere}
-.wg-fleet-add>summary {cursor:pointer;font-weight:650;min-height:26px}
-.wg-fleet-add[open]>div {margin-top:14px}
+.wg-fleet-add>summary,.wg-deploy-panel>summary {cursor:pointer;font-weight:650;min-height:26px}
+.wg-fleet-add[open]>div,.wg-deploy-panel[open]>div {margin-top:14px}
 .wg-fleet-feedback,.wg-fleet-endpoint-feedback {font-size:13px;white-space:pre-line;overflow-wrap:anywhere;min-height:1.3em}
 .wg-fleet-editor:not(:empty) {border-top:1px solid var(--line-soft,#294252);padding-top:12px}
 .wg-fleet-operation h3 {font-size:14px}
 .wg-fleet-operation-meta {display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--muted,#a4bac8)}
 @media(min-width:850px){.wg-fleet-nodes{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:370px){.wg-fleet-form-grid{grid-template-columns:minmax(0,1fr)}.wg-fleet-card,.wg-fleet-policy,.wg-fleet-add,.wg-fleet-operation{padding:12px}.wg-fleet-facts{grid-template-columns:repeat(2,minmax(0,1fr))}.wg-fleet-summary{gap:6px}.wg-fleet-summary>div{padding:10px 8px}}
+@media(max-width:370px){.wg-fleet-form-grid{grid-template-columns:minmax(0,1fr)}.wg-fleet-card,.wg-fleet-policy,.wg-fleet-add,.wg-deploy-panel,.wg-fleet-operation{padding:12px}.wg-fleet-facts{grid-template-columns:repeat(2,minmax(0,1fr))}.wg-fleet-summary{gap:6px}.wg-fleet-summary>div{padding:10px 8px}}
 
 .shop-admin-ui .wg-fleet {--panel:#fff;--line-soft:#dce4e9;--mint:#0b7c73;color:#1c2c3a}
 .shop-admin-ui .wg-fleet :is(h2,h3,p,dl) {margin:0}
 .shop-admin-ui .wg-fleet-head h2 {font-size:22px;letter-spacing:-.02em}
-.shop-admin-ui .wg-fleet :is(.wg-fleet-card,.wg-fleet-policy,.wg-fleet-operation,.wg-fleet-add) {background:#fff}
+.shop-admin-ui .wg-fleet :is(.wg-fleet-card,.wg-fleet-policy,.wg-fleet-operation,.wg-fleet-add,.wg-deploy-panel) {background:#fff}
 .shop-admin-ui .wg-fleet-summary>div {background:#f7fafb}
 .shop-admin-ui .wg-fleet .wg-fleet-pill[data-state=active],.shop-admin-ui .wg-fleet-health[data-health=ok] {color:#096d57}
 .shop-admin-ui .wg-fleet-health[data-health=error],.shop-admin-ui .wg-fleet-error {color:#b32638}
