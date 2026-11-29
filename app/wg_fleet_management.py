@@ -27,7 +27,7 @@ from .security import admin
 router = APIRouter(prefix='/api/admin/wg-fleet')
 HOST_MUTATIONS = frozenset(('observer_host_enroll', 'observer_host_revoke',
                            'observer_host_jobs', 'observer_host_cancel'))
-DEPLOY_MUTATIONS = frozenset(('deploy_approve','deploy_reject'))
+DEPLOY_MUTATIONS = frozenset(('deploy_approve','deploy_reject','deploy_admit'))
 MUTATIONS = DEPLOY_MUTATIONS | frozenset(('create','deploy_register','update','check','state','drain','retry','policy','probe_enroll','probe_revoke',
                        'endpoint_update','endpoint_probe_enroll','endpoint_probe_revoke')) | HOST_MUTATIONS
 DEVELOPER_ACTIONS = MUTATIONS | {'probe_setup','endpoint_probe_setup'}
@@ -526,6 +526,8 @@ def _update(conn, payload):
 def _execute(conn, action, payload):
     if action=='snapshot':
         return snapshot(conn,developer=True)
+    if action == 'deploy_admit':
+        return deploy_jobs.admit(conn,payload)
     if action in DEPLOY_MUTATIONS:
         return deploy_jobs.decide(conn, action, payload)
     if action in HOST_MUTATIONS:
