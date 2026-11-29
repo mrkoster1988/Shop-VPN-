@@ -131,3 +131,45 @@ def test_completion_is_only_controller_milestone_not_admission(deploy_service):
     assert one('SELECT state FROM servers WHERE id=?',(sid,))['state']=='disabled'
     assert one('SELECT accept_new FROM server_routing_nodes WHERE server_id=?',(sid,))['accept_new']==0
     assert command(deploy_service,'state',{'id':sid,'version':1,'state':'active'}).status_code==409
+
+
+def test_owner_admission_requires_fresh_independent_evidence_and_exact_versions(deploy_service):
+    import time
+    from app import wg_fleet_health as health
+    from test_wg_fleet import observation
+    job=str(uuid.uuid4())
+    assert offer(deploy_service,job).status_code==200
+    assert decision(deploy_service,job).status_code==200
+    reg=scoped(deploy_service,'register',job,payload=PAYLOAD)
+    assert reg.status_code==200,reg.text
+    sid=reg.json()['node']['id']
+    now=int(time.time())
+    with db() as conn:
+        conn.execute("UPDATE servers SET health='ok',checked_at=? WHERE id=?",(now,sid))
+        conn.execute("UPDATE wg_fleet_nodes SET dns_state='ready' WHERE server_id=?",(sid,))
+        conn.execute("UPDATE wg_fleet_policy SET enabled=1")
+    final=report(deploy_service,job,2,'awaiting_independent_traffic_acceptance')
+    assert final.status_code==200,final.text
+    payload={'id':job,'version':3,'confirm_ip':IP,'server_version':1,'routing_version':1}
+    assert command(deploy_service,'deploy_admit',payload).status_code==409
+    with db() as conn:
+        health.register_probe(conn,sid,1,'probe-'+sid,1)
+        evidence=observation(sid)
+        health.ingest(conn,evidence,evidence['probe_id'])
+    preview=deploy_service.get('/api/admin/wg-fleet',headers=admin_headers()).json()['deploy_jobs'][0]['admission']
+    assert preview['ready'] is True,preview
+    assert command(deploy_service,'deploy_admit',{**payload,'routing_version':2}).status_code==409
+    app.dependency_overrides[admin]=lambda:{'role':'admin','id':'employee'}
+    try:
+        assert command(deploy_service,'deploy_admit',payload).status_code==403
+    finally:
+        app.dependency_overrides.pop(admin,None)
+    assert scoped(deploy_service,'deploy_admit',job,payload=payload).status_code==422
+    rid=str(uuid.uuid4())
+    admitted=command(deploy_service,'deploy_admit',payload,rid)
+    assert admitted.status_code==200,admitted.text
+    assert admitted.json()['job']['stage']=='admitted'
+    assert command(deploy_service,'deploy_admit',payload,rid).json()==admitted.json()
+    assert one('SELECT state FROM servers WHERE id=?',(sid,))['state']=='active'
+    assert one('SELECT accept_new FROM server_routing_nodes WHERE server_id=?',(sid,))['accept_new']==1
+    assert report(deploy_service,job,4,'running').status_code==409
