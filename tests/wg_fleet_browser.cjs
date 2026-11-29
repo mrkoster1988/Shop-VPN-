@@ -312,7 +312,14 @@ async function run(browser,width){
   assert.equal(await first.locator('.wg-fleet-readiness').getAttribute('data-ready'),'false');
   assert.equal(await first.getByRole('button',{name:'Режим',exact:true}).isEnabled(),true);
   await first.getByRole('button',{name:'Режим',exact:true}).click();
-  assert.equal(await first.locator('select option[value="active"]').isDisabled(),true,'Traffic proof alone cannot enable an unmeasured node');
+  // isDisabled() follows the enclosing label to its enabled select. Inspect
+  // this option itself; other modes must remain available in the same select.
+  assert.equal(await first.locator('select option[value="active"]').evaluate(option=>option.disabled),true,'Traffic proof alone cannot enable an unmeasured node');
+  const modeForm=first.locator('.wg-fleet-editor form'),stateWritesBefore=writes.filter(row=>row.action==='state').length;
+  await modeForm.locator('select').evaluate(select=>{select.value='active';});
+  await modeForm.getByRole('button',{name:'Применить режим',exact:true}).click();
+  await contains(page,'[data-node-id="server-1"] .wg-fleet-editor .wg-fleet-feedback','Сначала устраните причины');
+  assert.equal(writes.filter(row=>row.action==='state').length,stateWritesBefore,'Even a forced selection must not submit activation without admission');
   await home();
 
   Object.assign(state.nodes[0],{traffic_verified:false,traffic_status:'stale',traffic_expires_at:null,
