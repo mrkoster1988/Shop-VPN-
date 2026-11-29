@@ -725,7 +725,7 @@ const separations={any:'Любой другой сервер',different_provider
   }
 
   function deployJobsPanel(canManage,done,alive){
-    const box=el('details',undefined,'wg-fleet-add wg-deploy-panel'),heading=el('summary','Pushok Deploy · развёртывание VPS');
+    const box=el('details',undefined,'wg-deploy-panel'),heading=el('summary','Pushok Deploy · развёртывание VPS');
     const list=el('div'),notice=feedback();box.append(heading,el('p','Заявки приходят от доверенного управляющего сервера. Здесь нет SSH-ключей или произвольных команд. Подтверждение запускает подготовленный VPS при следующем опросе агента; после подтверждения удалённой отмены нет.','wg-fleet-note'),list,notice);
     const stageLabels={
       running:'Контроллер выполняет установку',
