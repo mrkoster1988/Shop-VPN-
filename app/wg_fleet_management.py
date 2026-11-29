@@ -1,6 +1,7 @@
 """One management executor shared by Shop and the authenticated Mini App bridge."""
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -24,7 +25,7 @@ from .security import admin
 router = APIRouter(prefix='/api/admin/wg-fleet')
 HOST_MUTATIONS = frozenset(('observer_host_enroll', 'observer_host_revoke',
                            'observer_host_jobs', 'observer_host_cancel'))
-MUTATIONS = frozenset(('create','update','check','state','drain','retry','policy','probe_enroll','probe_revoke',
+MUTATIONS = frozenset(('create','deploy_register','update','check','state','drain','retry','policy','probe_enroll','probe_revoke',
                        'endpoint_update','endpoint_probe_enroll','endpoint_probe_revoke')) | HOST_MUTATIONS
 DEVELOPER_ACTIONS = MUTATIONS | {'probe_setup','endpoint_probe_setup'}
 ENROLLMENT_RECEIPT = 'encrypted-probe-enrollment-v1'
@@ -63,6 +64,20 @@ class Fields(BaseModel):
 class Create(Fields):
     protocol: str = 'wg'
     settings: dict
+
+
+class DeployRegister(Fields):
+    """Registration of a dedicated, prepared VPS; no caller-chosen URL or domain."""
+    endpoint_ip: str = Field(min_length=7, max_length=15)
+    confirm_ip: str = Field(min_length=7, max_length=15)
+    api_token: str = Field(min_length=32, max_length=2048, repr=False)
+
+    @field_validator('endpoint_ip')
+    @classmethod
+    def ipv4_only(cls, value):
+        if ipaddress.ip_address(value).version != 4:
+            raise ValueError('PublicIPv4Required')
+        return value
 
 
 class Update(Fields):
@@ -303,6 +318,24 @@ def _stored_response(action, result):
 def _cached_response(conn, data, fingerprint, cached):
     if not hmac.compare_digest(cached['fingerprint'],fingerprint):
         raise HTTPException(409,'Этот request_id уже использован для другого действия.')
+    if data.action == 'deploy_register':
+        _probe_tls()
+        data_fields = DeployRegister.model_validate(data.payload)
+        try:
+            saved = json.loads(cached['response'])['node']
+            row = _load_node(conn, {'id': saved['id']})
+            current = _node(conn, row['id'])
+            profile = servers.decode(row)
+            if (current['archived'] or current['state'] != 'disabled'
+                    or current['endpoint_ip'] != data_fields.endpoint_ip
+                    or current['domain'] != saved['domain']
+                    or profile['url'] != 'https://' + current['domain']
+                    or profile['configuration'] != 'wg0'
+                    or not hmac.compare_digest(profile['token'], data_fields.api_token)):
+                raise ValueError('RegistrationChanged')
+        except (ValueError, TypeError, KeyError, HTTPException):
+            raise HTTPException(409, 'deploy_registration_changed') from None
+        return {'node': current}
     if data.action in HOST_MUTATIONS:
         if data.action == 'observer_host_enroll':
             _probe_tls()
@@ -368,22 +401,67 @@ def _cached_response(conn, data, fingerprint, cached):
     return json.loads(cached['response'])
 
 
+def _insert_node(conn, data, profile, *, deployment=False):
+    sid, now = str(uuid.uuid4()), int(time.time())
+    from . import wg_fleet_dns
+    base = wg_fleet_dns.domain_suffix()
+    # Both the initial encrypted profile and final assigned URL are written in
+    # the caller's transaction; the temporary IP URL is never committed.
+    conn.execute("INSERT INTO servers(id,name,location,protocol,capacity,settings,created,state) VALUES (?,?,?,?,?,?,?,'disabled')",
+                 (sid,data.name,data.location,'wg',data.capacity,c.encrypt(json.dumps(profile)),now))
+    serial = conn.execute('INSERT INTO wg_fleet_nodes(server_id,endpoint_ip,dns_state,created) VALUES (?,?,?,?)',
+                          (sid,data.endpoint_ip,'pending' if data.endpoint_ip else 'unconfigured',now)).lastrowid
+    domain = f'wg{serial}.{base}'
+    conn.execute('UPDATE wg_fleet_nodes SET domain=? WHERE server_id=?', (domain,sid))
+    if deployment:
+        if not re.fullmatch(r'wg[1-9][0-9]{0,8}\.pushok\.shop', domain):
+            raise HTTPException(409, 'deploy_domain_not_supported')
+        final_profile = _profile({**profile, 'url': 'https://' + domain})
+        conn.execute('UPDATE servers SET settings=? WHERE id=?',
+                     (c.encrypt(json.dumps(final_profile)), sid))
+        # Independent owner-controlled routing gate, even if the global
+        # fleet policy is disabled. Activation itself still uses readiness.
+        conn.execute('''INSERT INTO server_routing_nodes
+            (server_id,priority,reserve,accept_new,version,updated)
+            VALUES (?,100,0,0,1,?)''', (sid, now))
+    topology.update(conn,sid,provider=data.provider,failure_domain=data.failure_domain,now=now)
+    conn.execute("INSERT INTO server_changes(server_id,created,action,version) VALUES (?,?,?,1)",
+                 (sid,now,'deploy_registered' if deployment else 'fleet_created'))
+    return {'node': _node(conn,sid)}
+
+
 def _create(conn, payload):
     data = Create.model_validate(payload)
     if data.protocol != 'wg' or not data.name:
         raise HTTPException(422, 'Укажите имя сервера WireGuard.')
-    profile = _profile(data.settings)
-    sid, now = str(uuid.uuid4()), int(time.time())
+    return _insert_node(conn, data, _profile(data.settings))
+
+
+def _deploy_register(conn, payload):
     from . import wg_fleet_dns
-    base = wg_fleet_dns.domain_suffix()
-    conn.execute('INSERT INTO servers(id,name,location,protocol,capacity,settings,created) VALUES (?,?,?,?,?,?,?)',
-                 (sid,data.name,data.location,'wg',data.capacity,c.encrypt(json.dumps(profile)),now))
-    serial = conn.execute('INSERT INTO wg_fleet_nodes(server_id,endpoint_ip,dns_state,created) VALUES (?,?,?,?)',
-                          (sid,data.endpoint_ip,'pending' if data.endpoint_ip else 'unconfigured',now)).lastrowid
-    conn.execute('UPDATE wg_fleet_nodes SET domain=? WHERE server_id=?', (f'wg{serial}.{base}',sid))
-    topology.update(conn,sid,provider=data.provider,failure_domain=data.failure_domain,now=now)
-    conn.execute("INSERT INTO server_changes(server_id,created,action,version) VALUES (?,?,'fleet_created',1)", (sid,now))
-    return {'node': _node(conn,sid)}
+    _probe_tls()
+    data = DeployRegister.model_validate(payload)
+    if not data.name or not data.endpoint_ip or data.confirm_ip != data.endpoint_ip:
+        raise HTTPException(422, 'deploy_target_confirmation_required')
+    if wg_fleet_dns.domain_suffix() != 'pushok.shop':
+        raise HTTPException(409, 'deploy_domain_not_supported')
+    # This is a dedicated fresh VPS, not an adoption/replacement operation.
+    if (conn.execute('SELECT 1 FROM wg_fleet_nodes WHERE endpoint_ip=?',
+                     (data.endpoint_ip,)).fetchone()
+            or conn.execute('SELECT 1 FROM wg_fleet_endpoint_alternates WHERE address=?',
+                            (data.endpoint_ip,)).fetchone()):
+        raise HTTPException(409, 'deploy_endpoint_already_registered')
+    for row in conn.execute('SELECT protocol,settings FROM servers'):
+        try:
+            host = urlsplit(servers.decode(dict(row))['url']).hostname
+        except (ValueError, TypeError, KeyError):
+            raise HTTPException(409, 'deploy_existing_profile_unreadable') from None
+        if host == data.endpoint_ip:
+            raise HTTPException(409, 'deploy_endpoint_already_registered')
+    profile = _profile({'api':'wgdashboard','url':'https://' + data.endpoint_ip,
+                        'token':data.api_token,'configuration':'wg0',
+                        'panel_timezone':'Europe/Moscow','schedule_expiry':True})
+    return _insert_node(conn, data, profile, deployment=True)
 
 
 def _update(conn, payload):
@@ -446,6 +524,8 @@ def _execute(conn, action, payload):
         return observer_hosts.execute(conn, action, payload)
     if action=='create':
         return _create(conn,payload)
+    if action=='deploy_register':
+        return _deploy_register(conn,payload)
     if action=='update':
         return _update(conn,payload)
     if action=='endpoint_update':
