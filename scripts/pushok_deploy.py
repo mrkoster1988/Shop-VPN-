@@ -54,10 +54,12 @@ def target(ip, image):
 
 def command(args, *, timeout=30, capture=False):
     try:
-        result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        # Do not inherit a controller's DOCKER_HOST, Docker context or shell PATH.
+        argv = [args[0], '--host', 'unix:///var/run/docker.sock', *args[1:]] if args[0] == 'docker' else args
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, check=True, timeout=timeout,
-                                env={**os.environ, 'LC_ALL': 'C',
-                                     'DEBIAN_FRONTEND': 'noninteractive'})
+                                env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/root',
+                                     'LC_ALL': 'C', 'DEBIAN_FRONTEND': 'noninteractive'})
         return result.stdout.decode().strip() if capture else None
     except (OSError, subprocess.SubprocessError, UnicodeError):
         # Output may contain secrets or host information. Never echo it here.
@@ -118,6 +120,8 @@ def check_host(spec):
     require(any(a.get('local') == spec['ip'] for link in addresses
                 for a in link.get('addr_info', [])), 'TargetIPv4NotOnHost')
     require(shutil.disk_usage('/var/lib').free >= 2 * 1024**3, 'InsufficientDisk')
+    memory = re.search(r'^MemTotal:\s+(\d+)\s+kB', Path('/proc/meminfo').read_text(), re.M)
+    require(memory and int(memory.group(1)) >= 512 * 1024, 'InsufficientMemory')
 
 
 def check_clean():
@@ -352,7 +356,7 @@ def main(argv=None):
         else:
             result = status(spec)
         print(json.dumps(result, sort_keys=True))
-        return 1 if result['state'] == 'needs_recovery' else 0
+        return 0 if result['state'] in ('preflight_ok', 'local_ready') else 1
     except DeployError as exc:
         print(json.dumps({'state': 'blocked', 'error': str(exc)}))
         return 1
