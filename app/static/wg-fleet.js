@@ -46,6 +46,7 @@ window.pushokWgFleet = (() => {
     wg_fleet_endpoint_observer_inactive:'Включите дополнительный адрес и подключите его отдельного наблюдателя.',
     wg_fleet_endpoint_observer_receipt_unavailable:'Доступ проверки этого адреса уже заменён, отозван или устарел. Обновите состояние.'
   };
+  Object.assign(messages,window.pushokObserverHosts?.messages||{});
   function el(tag,text,cls){const node=document.createElement(tag);if(text!==undefined)node.textContent=text;if(cls)node.className=cls;return node;}
   async function fleetApi(path,{method='GET',body}={}){
     try {
@@ -57,8 +58,8 @@ window.pushokWgFleet = (() => {
   function notice(message){const node=$('wg-fleet-status');if(node)node.textContent=message;}
 
   const planCleanups=new Set();
-  let activeHost=null,activeRoute='',pollTimer=null;
-  function reset(){for(const clear of [...planCleanups])clear();clearTimeout(pollTimer);pollTimer=null;if(activeHost){activeHost.querySelectorAll('input[type=password]').forEach(node=>{node.value='';});activeHost.replaceChildren();}activeHost=null;}
+  let activeHost=null,activeRoute='',pollTimer=null,observerHosts=null;
+  function reset(){observerHosts?.clear();observerHosts=null;for(const clear of [...planCleanups])clear();clearTimeout(pollTimer);pollTimer=null;if(activeHost){activeHost.querySelectorAll('input[type=password]').forEach(node=>{node.value='';});activeHost.replaceChildren();}activeHost=null;}
   const staff = () => canGroup('servers_read');
   const numeric = value => typeof value === 'number' && Number.isFinite(value);
   const display = value => numeric(value) ? value.toLocaleString('ru-RU',{maximumFractionDigits:1}) : '—';
@@ -743,9 +744,12 @@ const separations={any:'Любой другой сервер',different_provider
         const add=el('details',undefined,'wg-fleet-add');add.append(el('summary','Добавить сервер'));
         const slot=el('div');add.append(slot);slot.append(connectionForm(null,done,()=>{add.open=false;},alive));content.append(add);
       }
+      observerHosts=window.pushokObserverHosts?.mount({api:(action,body)=>fleetApi('/vpn/fleet/'+action,{method:'POST',body}),canManage,alive,pollUrl:new URL(basePath+'/api/admin/wg-fleet/observer-hosts/poll',location.origin).href,theme:'shop'});
+      if(observerHosts)content.append(observerHosts.box);
       content.append(nodes,operations,live);
       const cards=new Map();
       function updateSnapshot(next){
+        observerHosts?.update(next.observer_hosts,next.capabilities?.observer_hosts);
         summary.replaceChildren(fact('Всего узлов',String(next.nodes.length)),fact('Панель отвечает',String(next.nodes.filter(node=>node.health==='ok').length)),fact('Готовы к выдаче',String(next.nodes.filter(node=>node.readiness?.eligible_for_new===true).length)));
         for(const row of next.nodes){
           if(cards.has(row.id))cards.get(row.id).paint(row);
@@ -763,7 +767,7 @@ const separations={any:'Любой другой сервер',different_provider
         if(document.hidden||polling){pollTimer=setTimeout(poll,12000);return;}
         polling=true;
         try{const next=await fleetApi('/vpn/fleet');if(alive()){if(next.can_manage!==data.can_manage){await show(target);return;}updateSnapshot(next);live.textContent='';live.classList.remove('wg-fleet-warning');}}
-        catch(error){if(alive()){for(const card of cards.values())card.markStale();live.textContent='Автообновление приостановлено: '+error.message;live.classList.add('wg-fleet-warning');}}
+        catch(error){if(alive()){observerHosts?.markStale();for(const card of cards.values())card.markStale();live.textContent='Автообновление приостановлено: '+error.message;live.classList.add('wg-fleet-warning');}}
         finally{polling=false;if(alive())pollTimer=setTimeout(poll,12000);}
       };
       pollTimer=setTimeout(poll,12000);

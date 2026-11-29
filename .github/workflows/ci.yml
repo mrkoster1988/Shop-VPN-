@@ -78,6 +78,7 @@ jobs:
           node --check app/static/app.js
           node --check app/static/admin.js
           node --check app/static/wg-fleet.js
+          node --check app/static/observer-hosts.js
       - name: Test admin and customer UI data handling
         run: node --test tests/test_*_ui.cjs
       - name: Check Python and shell syntax
@@ -140,6 +141,9 @@ jobs:
       - name: Verify observer runner upgrade and recovery with real systemd
         run: |
           sudo python3 tests/wg_fleet_probe_upgrade_staging.py --disposable --report "$RUNNER_TEMP/shop-wg-probe-upgrade.json"
+      - name: Verify observer host queue and interruption with real systemd and local HTTPS
+        run: |
+          sudo python3 tests/wg_observer_host_staging.py --disposable --report "$RUNNER_TEMP/shop-wg-observer-host.json"
 
   installer-staging:
     runs-on: ubuntu-24.04

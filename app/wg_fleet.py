@@ -90,6 +90,8 @@ def create_schema(conn):
     wg_fleet_endpoint_probes.create_schema(conn)
     from . import wg_fleet_topology
     wg_fleet_topology.create_schema(conn)
+    from . import wg_observer_hosts
+    wg_observer_hosts.create_schema(conn)
 
 
 def policy(conn):

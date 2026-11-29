@@ -44,7 +44,10 @@ logging.getLogger('httpcore').setLevel(logging.WARNING)
 STATIC = Path(__file__).parent / 'static'
 # Content fingerprints prevent older cached CSS/JS from surviving a deployment.
 ASSET_VERSIONS = {name: hashlib.sha256((STATIC / name).read_bytes()).hexdigest()[:16]
-                  for name in ('style.css', 'storefront.css', 'admin.js', 'app.js', 'flow-links.js', 'wg-fleet.js', 'wg-fleet.css')}
+                  for name in ('style.css', 'storefront.css', 'admin.js', 'app.js', 'flow-links.js',
+                               'wg-fleet.js', 'wg-fleet.css', 'observer-hosts.js', 'observer-hosts.css')}
+OBSERVER_HOST_POLL = '/api/admin/wg-fleet/observer-hosts/poll'
+OBSERVER_HOST_BODY_LIMIT = 512 * 1024
 
 @asynccontextmanager
 async def lifespan(app):
@@ -86,7 +89,10 @@ async def lifespan(app):
 app = FastAPI(title='Pushok VPN', lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 # Registered before safety below, so rate/CSRF/maintenance admission stays
 # outside the bounded body read. Routing and mutation happen only afterward.
-app.add_middleware(RequestBodyLimitMiddleware)
+app.add_middleware(RequestBodyLimitMiddleware, post_limits={
+    OBSERVER_HOST_POLL: OBSERVER_HOST_BODY_LIMIT,
+    c.BASE_PATH + OBSERVER_HOST_POLL: OBSERVER_HOST_BODY_LIMIT,
+})
 from . import wg_fleet_management, wg_fleet_endpoint_probes, flow_wireguard_v2, flow_connectivity
 app.include_router(wg_fleet_management.router)
 app.include_router(wg_fleet_endpoint_probes.router)
@@ -124,20 +130,21 @@ async def safety(request, call_next):
         lengths = request.headers.getlist('content-length')
         if len(lengths) > 1 or lengths and (not lengths[0].isascii() or not lengths[0].isdecimal()):
             return JSONResponse({'detail': 'Некорректная длина запроса'}, status_code=400)
-        if lengths and (len(lengths[0]) > 5 or int(lengths[0]) > 16384):
+        maximum = OBSERVER_HOST_BODY_LIMIT if path == OBSERVER_HOST_POLL and request.method == 'POST' else 16384
+        if lengths and (len(lengths[0]) > len(str(maximum)) or int(lengths[0]) > maximum):
             return JSONResponse({'detail': 'Слишком большой запрос'}, status_code=413)
     if private_feed or path.startswith('/api/'):
         ip = request.client.host if request.client else 'unknown'
         category='sub' if private_feed else 'id_approval' if path=='/api/auth/pushok-id/approve' else 'id_auth' if path.startswith('/api/auth/pushok-id/') else 'auth' if path.startswith('/api/auth/') else 'api'
         if path in ('/api/admin/wg-fleet/probes/assignment','/api/admin/wg-fleet/probes/report',
                     '/api/admin/wg-fleet/endpoint-probes/assignment',
-                    '/api/admin/wg-fleet/endpoint-probes/report'):
+                    '/api/admin/wg-fleet/endpoint-probes/report', OBSERVER_HOST_POLL):
             # Many enrolled probes may share one monitoring host/NAT. Bound
             # their rate independently; authentication is still mandatory.
             credential=request.headers.get('authorization','')[:220]
-            category='wg_probe'
+            category='wg_observer_host' if path == OBSERVER_HOST_POLL else 'wg_probe'
             ip=ip+':'+hashlib.sha256(credential.encode()).hexdigest()
-        limit = 60 if private_feed or category=='wg_probe' else 120 if category=='id_approval' else 30 if category=='id_auth' else 20 if path.startswith(('/api/auth/','/api/admin/auth/')) else 180
+        limit = 30 if category=='wg_observer_host' else 60 if private_feed or category=='wg_probe' else 120 if category=='id_approval' else 30 if category=='id_auth' else 20 if path.startswith(('/api/auth/','/api/admin/auth/')) else 180
         # Fixed-size identities also bound memory when a proxy supplies an
         # unusually long client address. Credentials are never retained.
         identity = hashlib.sha256(ip.encode()).digest()
