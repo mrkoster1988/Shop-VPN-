@@ -24,6 +24,7 @@ HERE = Path(__file__).resolve().parent
 CONFIG_FIELDS = frozenset(('job_id','shop_url','name','location','capacity',
                            'caddy_image','allow','service_token_file'))
 FINAL = 'awaiting_independent_traffic_acceptance'
+ADMITTED = 'admitted'
 STAGES = frozenset(('running','bootstrap_needs_review','api_key_needs_review',
     'dns_pending','dns_needs_review','public_dns_pending',
     'https_preflight_needs_review','https_needs_review','tls_pending',
@@ -120,7 +121,7 @@ def validate(reply, job, offer):
             'ApprovedOfferMismatch')
     require(row.get('decision') in ('pending','approved','rejected')
             and type(row.get('version')) is int and 1<=row['version']<9007199254740991
-            and (row.get('stage') is None or row['stage'] in STAGES),
+            and (row.get('stage') is None or row['stage'] in STAGES or row['stage']==ADMITTED),
             'InvalidJobResponse')
     require(row['decision']=='approved' or row.get('stage') is None,
             'InvalidJobResponse')
@@ -160,6 +161,11 @@ def step(conn,cfg,*,resume=False):
     if row['decision']!='approved':
         return view(row)
     pending=saved['pending_stage']
+    if row['stage']==ADMITTED:
+        if pending:
+            require(pending==FINAL,'UnexpectedAdmissionBeforeFinalReport')
+            set_pending(conn,job,None)
+        return view(row)
     if pending:
         # A lost report is retried only as a report; do not repeat VPS work.
         if row['stage']!=pending:
