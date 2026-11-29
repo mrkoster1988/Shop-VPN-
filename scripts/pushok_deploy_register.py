@@ -159,7 +159,7 @@ def public(row):
 
 
 def register(conn, job_id, shop_url, confirm_ip, name, location, capacity,
-             api_token, owner_token):
+             api_token, owner_token, *, sender=None):
     job = ctrl.load(conn, job_id)
     require(confirm_ip == job['ip'], 'ExplicitTargetConfirmationRequired')
     require(shop_url in SHOP_URLS, 'ApprovedShopOriginRequired')
@@ -179,7 +179,7 @@ def register(conn, job_id, shop_url, confirm_ip, name, location, capacity,
     row = intent(conn, job_id, shop_url, payload)
     # The job UUID is the existing Fleet idempotency key. A disconnect leaves
     # an intent; replay uses exactly the same UUID and body, never a new one.
-    result = validate_reply(send(shop_url, job_id, payload, owner_token), job)
+    result = validate_reply((sender or send)(shop_url, job_id, payload, owner_token), job)
     if row['state'] == 'registered':
         require(row['server_id'] == result['server_id'] and row['domain'] == result['domain']
                 and result['version'] >= row['version'], 'RegisteredNodeChanged')
