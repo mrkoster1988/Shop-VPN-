@@ -95,6 +95,7 @@ class EndpointUpdate(ProbeNode):
 
 def snapshot(conn, *, developer=False):
     from . import wg_fleet_endpoint_health
+    now = int(time.time())
     nodes = []
     for raw in conn.execute("""SELECT s.*,n.domain,n.endpoint_ip,n.dns_state,
             COALESCE(n.archived,0) AS archived FROM servers s
@@ -107,27 +108,29 @@ def snapshot(conn, *, developer=False):
             profile = {}
         if profile.get('api') != 'wgdashboard' and not row['domain']:
             continue
-        counts = fleet.counts(conn, row['id'])
-        state = health.health_summary(conn, row['id'], row['version'])
+        counts = fleet.counts(conn, row['id'], now)
+        state = health.health_summary(conn, row['id'], row['version'], now=now)
         score=None
-        if all(state[key] is not None for key in ('cpu_percent','rx_bps','tx_bps','bandwidth_capacity_bps')):
+        if state['metrics_status'] == 'available':
             score=max(state['cpu_percent']/100,max(state['rx_bps'],state['tx_bps'])/state['bandwidth_capacity_bps'],
                       (counts['occupied']+counts['reserved'])/row['capacity'] if row['capacity'] else 0)
         item = {k: row[k] for k in ('id','name','location','domain','endpoint_ip','state','health','capacity','version','error_code')}
         item.update({
             'dns_state': row['dns_state'] or 'unconfigured', 'archived': bool(row['archived']),
-            'traffic_verified': state['healthy'], 'checked_at': state['checked_at'],
+            'traffic_verified': state['traffic_verified'], 'checked_at': state['checked_at'],
+            'traffic_status': state['traffic_status'], 'traffic_expires_at': state['traffic_expires_at'],
+            'metrics_status': state['metrics_status'], 'failure_domain': state['failure_domain'],
             'api_checked_at': row['checked_at'], 'probe_status': state['status'],
             'load_score': score,
             'occupied': counts['occupied'] + counts['reserved'],
             'primary_count': counts['primary_count'], 'standby_count': counts['standby_count'],
-            'readiness': readiness.evaluate(conn,row),
-            'observer': readiness.observer(conn,row['id'],row['version']),
+            'readiness': readiness.evaluate(conn,row,now=now),
+            'observer': readiness.observer(conn,row['id'],row['version'],now=now),
             'endpoints': endpoints.inventory(conn,row['id']),
         })
         for endpoint in item['endpoints']:
             if not endpoint['is_default']:
-                endpoint['health'] = wg_fleet_endpoint_health.summary(conn,endpoint['id'])
+                endpoint['health'] = wg_fleet_endpoint_health.summary(conn,endpoint['id'],now=now)
         if developer:
             item['settings'] = {key: profile.get(key) for key in ('api','url','configuration','schedule_expiry','panel_timezone')}
             item['settings']['token_configured'] = bool(profile.get('token'))

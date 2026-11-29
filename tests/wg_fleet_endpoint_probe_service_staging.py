@@ -153,6 +153,7 @@ def main():
         code.mkdir(mode=0o700)
         state.mkdir(mode=0o700)
         shutil.copyfile(SCRIPTS / 'wg_fleet_endpoint_probe.py', code / 'wg_fleet_endpoint_probe.py')
+        shutil.copyfile(SCRIPTS / 'wg_fleet_probe_transport.py', code / 'wg_fleet_probe_transport.py')
         shutil.copyfile(__file__, code / 'check.py')
         private_key = run('Generate disposable key', ['wg', 'genkey'])
         client_key = run('Derive disposable public key', ['wg', 'pubkey'], stdin=private_key + '\n')

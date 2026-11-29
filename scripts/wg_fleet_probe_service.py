@@ -3,7 +3,7 @@
 
 Never configures networking, enrolls peers, changes tokens or resets sequence.
 Plan/status are read-only. Install/remove touch only this instance's own units
-and protected runner copy; all operator-supplied files remain in place.
+and protected runner bundle; all operator-supplied files remain in place.
 """
 import argparse
 from contextlib import contextmanager
@@ -26,6 +26,7 @@ SEARCH_DIRS = [UNIT_DIR, Path('/run/systemd/system'), Path('/usr/local/lib/syste
 WORK_ROOT = Path('/var/lib/pushok-wg-probe-services')
 PRIVATE_TMP_ROOTS = (Path('/tmp'), Path('/var/tmp'))
 SOURCE = Path(__file__).with_name('wg_fleet_probe.py')
+HELPER_SOURCE = Path(__file__).with_name('wg_fleet_probe_transport.py')
 MARK = '# Managed by Pushok wg_fleet_probe_service.py'
 
 
@@ -99,6 +100,7 @@ def _locations(name):
     stem = 'pushok-wg-probe-' + name
     work = WORK_ROOT / name
     return work, {'runner': work / 'wg_fleet_probe.py', 'manifest': work / 'manifest.json',
+                  'transport': work / 'wg_fleet_probe_transport.py',
                   'service': UNIT_DIR / (stem + '.service'), 'timer': UNIT_DIR / (stem + '.timer')}
 
 
@@ -170,15 +172,18 @@ def _owned(name):
     manifest = None
     if work.exists() or work.is_symlink():
         _directory(work, private=True)
-        require({p.name for p in work.iterdir()} == {'manifest.json', 'wg_fleet_probe.py'}, 'UnknownManagedDirectory')
         manifest = json.loads(_read(paths['manifest']))
         require(isinstance(manifest, dict) and set(manifest) == {
             'schema_version', 'name', 'config', 'config_sha256', 'state_file', 'interval_seconds', 'hashes'}
-            and manifest['schema_version'] == 1 and manifest['name'] == name
-            and set(manifest['hashes']) == {'runner', 'service', 'timer'}, 'InvalidManifest')
+            and type(manifest['schema_version']) is int and manifest['schema_version'] in (1, 2)
+            and manifest['name'] == name and isinstance(manifest['hashes'], dict), 'InvalidManifest')
+        kinds = ('runner', 'service', 'timer') + (('transport',) if manifest['schema_version'] == 2 else ())
+        require(set(manifest['hashes']) == set(kinds), 'InvalidManifest')
+        require({p.name for p in work.iterdir()} == {'manifest.json', *(paths[kind].name for kind in kinds
+                if kind in ('runner', 'transport'))}, 'UnknownManagedDirectory')
         expected_units = _units(name, manifest['config'], manifest['state_file'], manifest['interval_seconds'])
-        for kind in ('runner', 'service', 'timer'):
-            raw = _read(paths[kind], private=kind == 'runner')
+        for kind in kinds:
+            raw = _read(paths[kind], private=kind in ('runner', 'transport'))
             require(hashlib.sha256(raw).hexdigest() == manifest['hashes'][kind], 'ManagedFileChanged')
             if kind in expected_units:
                 require(raw == expected_units[kind], 'ManagedUnitChanged')
@@ -208,7 +213,8 @@ def plan(name, config_path, interval=60):
     manifest, paths, _ = _owned(name)
     payloads = _units(name, config_path, config['state_file'], interval)
     payloads['runner'] = _read(SOURCE, private=False)
-    desired = {'schema_version': 1, 'name': name, 'config': str(_path(config_path)),
+    payloads['transport'] = _read(HELPER_SOURCE, private=False)
+    desired = {'schema_version': 2, 'name': name, 'config': str(_path(config_path)),
                'config_sha256': digest, 'state_file': config['state_file'], 'interval_seconds': interval,
                'hashes': {key: hashlib.sha256(value).hexdigest() for key, value in payloads.items()}}
     require(manifest is None or manifest == desired, 'ManagedInstallationChangedRemoveThenInstall')
@@ -273,8 +279,8 @@ def install(name, config_path, interval=60):
         created = []
         starting = False
         try:
-            for kind in ('runner', 'service', 'timer'):
-                _create(paths[kind], payloads[kind], 0o700 if kind == 'runner' else 0o644)
+            for kind in ('transport', 'runner', 'service', 'timer'):
+                _create(paths[kind], payloads[kind], 0o700 if kind in ('runner', 'transport') else 0o644)
                 created.append((paths[kind], payloads[kind]))
             raw_manifest = (json.dumps(manifest, sort_keys=True) + '\n').encode()
             _create(paths['manifest'], raw_manifest, 0o600)
@@ -343,7 +349,8 @@ def remove(name):
         _systemctl(['disable', '--now', paths['timer'].name])
         _systemctl(['stop', paths['service'].name])
         _owned(name)
-        for kind in ('timer', 'service', 'manifest', 'runner'):
+        kinds = ('timer', 'service', 'manifest', 'runner') + (('transport',) if manifest['schema_version'] == 2 else ())
+        for kind in kinds:
             paths[kind].unlink()
             _fsync_directory(paths[kind].parent)
         paths['manifest'].parent.rmdir()

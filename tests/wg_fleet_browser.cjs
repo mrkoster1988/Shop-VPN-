@@ -285,6 +285,47 @@ async function run(browser,width){
   await contains(page,'[data-node-id="server-1"] .wg-fleet-feedback','Работа интернета оценивается отдельно');
   assert.match(await first.locator('.wg-fleet-health-detail').textContent(),/Проверка трафика не прошла/);
 
+  // The operator must see traffic, capacity measurements and recovery reasons
+  // independently. A valid 503 cannot be presented as a proved tunnel failure.
+  const original=clone(state.nodes[0]);
+  Object.assign(state.nodes[0],{traffic_verified:false,traffic_status:'check_unavailable',
+   traffic_expires_at:null,failure_domain:'control_service',metrics_status:'available'});
+  Object.assign(state.nodes[0].observer,{failure_code:'https_service_unavailable',failure_domain:'control_service',
+   traffic_verified:false,traffic_status:'check_unavailable',traffic_expires_at:null,metrics_status:'available',
+   recovery:{confirmed:false,reason:'control_service_unavailable',consecutive_failures:0,required_failures:2}});
+  await home();await open();
+  assert.match(await first.locator('.wg-fleet-health-detail').textContent(),/Контрольный HTTPS-сервис недоступен/);
+  assert.doesNotMatch(await first.locator('.wg-fleet-health-detail').textContent(),/Проверка трафика не прошла|Трафик подтверждён/);
+  assert.match(await first.locator('.wg-fleet-recovery').textContent(),/Автоматический перенос не подтверждён/);
+  assert.match(await first.locator('.wg-fleet-observer-facts').textContent(),/Данные о нагрузке получены/);
+  await layout(page);
+
+  Object.assign(state.nodes[0],{traffic_verified:true,traffic_status:'verified',
+   traffic_expires_at:1800000170,failure_domain:'metrics',metrics_status:'unavailable',load_score:null});
+  Object.assign(state.nodes[0].observer,{failure_code:'metrics_failed',failure_domain:'metrics',
+   traffic_verified:true,traffic_status:'verified',traffic_expires_at:1800000170,metrics_status:'unavailable',
+   recovery:{confirmed:false,reason:'traffic_verified',consecutive_failures:0,required_failures:2}});
+  await home();await open();
+  assert.match(await first.locator('.wg-fleet-health-detail').textContent(),/Трафик подтверждён/);
+  assert.match(await first.locator('.wg-fleet-observer-facts').textContent(),/Нет данных о нагрузке/);
+  assert.doesNotMatch(await first.locator('.wg-fleet-facts').textContent(),/25%/);
+  assert.equal(await first.locator('.wg-fleet-readiness').getAttribute('data-ready'),'false');
+  assert.equal(await first.getByRole('button',{name:'Режим',exact:true}).isEnabled(),true);
+  await first.getByRole('button',{name:'Режим',exact:true}).click();
+  assert.equal(await first.locator('select option[value="active"]').isDisabled(),true,'Traffic proof alone cannot enable an unmeasured node');
+  await home();
+
+  Object.assign(state.nodes[0],{traffic_verified:false,traffic_status:'stale',traffic_expires_at:null,
+   probe_status:'stale',metrics_status:'stale'});
+  Object.assign(state.nodes[0].observer,{status:'stale',traffic_verified:false,traffic_status:'stale',
+   traffic_expires_at:null,metrics_status:'stale',
+   recovery:{confirmed:false,reason:'observation_stale',consecutive_failures:0,required_failures:2}});
+  await open();
+  assert.match(await first.locator('.wg-fleet-health-detail').textContent(),/Проверка трафика устарела/);
+  assert.match(await first.locator('.wg-fleet-observer-facts').textContent(),/Данные о нагрузке устарели/);
+  assert.match(await first.locator('.wg-fleet-recovery').textContent(),/Автоматический перенос по ним не запускается/);
+  state.nodes[0]=original;await home();await open();
+
   await page.locator('.wg-fleet-add > summary').click();const form=page.locator('.wg-fleet-add form');
   await form.getByLabel('Название сервера',{exact:true}).fill('Варшава');
   await form.getByLabel('Расположение',{exact:true}).fill('Польша');

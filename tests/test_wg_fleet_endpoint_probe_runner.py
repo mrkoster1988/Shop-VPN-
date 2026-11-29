@@ -17,6 +17,7 @@ from app import wg_fleet_endpoint_health as health
 
 
 SOURCE = Path(__file__).resolve().parents[1] / 'scripts' / 'wg_fleet_endpoint_probe.py'
+sys.path.insert(0, str(SOURCE.parent))
 spec = importlib.util.spec_from_file_location('endpoint_probe_runner_test', SOURCE)
 probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
@@ -47,7 +48,8 @@ def runtime(tmp_path, monkeypatch):
     settings = config(tmp_path)
     state = SimpleNamespace(config=settings, calls=[], transfers=0, endpoint_reads=0,
         endpoint_change=False, extra_interface=False, wrong_client=False,
-        dns_wrong_family=False, fail_ipv6=False, counter_reset=False, host_route=False)
+        dns_wrong_family=False, fail_ipv6=False, counter_reset=False, host_route=False,
+        dns_answers={}, https_outcomes={})
     monkeypatch.setattr(probe, '_binary', lambda name: '/usr/bin/' + name)
 
     def run(argv, *, deadline, **kwargs):
@@ -81,9 +83,14 @@ def runtime(tmp_path, monkeypatch):
         if '--internal-dns' in argv:
             if argv[-1] == '6' and state.fail_ipv6:
                 raise probe.ProbeFailure('probe_failed')
+            if argv[-1] in state.dns_answers:
+                return json.dumps(state.dns_answers[argv[-1]])
             return json.dumps(['8.8.8.8' if argv[-1] == '4' or state.dns_wrong_family else '2606:4700:4700::1001'])
-        if '/usr/bin/curl' in argv:
-            return '204'
+        if '--https' in argv:
+            outcome = state.https_outcomes.get(argv[-2], '204')
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
         raise AssertionError('Unexpected command')
 
     monkeypatch.setattr(probe, '_run', run)
@@ -96,16 +103,14 @@ def test_complete_dual_inner_report_pins_exact_outer_endpoint_and_https_identity
     assert data['endpoint_ok'] and data['failure_code'] is None
     assert all(data[f'inner_ipv{family}']['failure_code'] is None for family in (4, 6))
     assert runtime.endpoint_reads >= 3  # Before, after family traffic, and final.
-    curls = [args for args in runtime.calls if '/usr/bin/curl' in args]
-    assert len(curls) == 2
-    assert '--ipv4' in curls[0] and '--ipv6' in curls[1]
-    assert 'control.example:443:8.8.8.8' in curls[0]
-    assert 'control.example:443:[2606:4700:4700::1001]' in curls[1]
-    for args in curls:
-        assert 'if!wgcheck' in args and '--noproxy' in args and '*' in args
-        assert '--proto' in args and '=https' in args and '--tlsv1.2' in args
-        assert not {'-k', '--insecure', '-L', '--location'}.intersection(args)
-        assert args[-1].startswith('https://control.example/health?pushok_probe_nonce=')
+    requests = [args for args in runtime.calls if '--https' in args]
+    assert len(requests) == 2
+    for args, family, address in zip(requests, ('4', '6'), ('8.8.8.8', '2606:4700:4700::1001')):
+        assert args[:4] == ['/usr/bin/ip', 'netns', 'exec', runtime.config['namespace']]
+        assert args[args.index('--https') + 1:args.index('--https') + 3] == ['control.example', '443']
+        assert args[-4:-1] == ['wgcheck', family, address]
+        assert args[-5].startswith('/health?pushok_probe_nonce=')
+        assert str(SOURCE.with_name('wg_fleet_probe_transport.py')) in args
     assert not any('set' in args or 'setconf' in args or 'dump' in args for args in runtime.calls)
     assert len(json.dumps(data).encode()) < 4096
 
@@ -129,14 +134,14 @@ def test_ipv6_failure_does_not_overwrite_successful_ipv4_or_trigger_other_family
     assert data['endpoint_ok'] and data['failure_code'] is None
     assert data['inner_ipv4']['failure_code'] is None
     assert data['inner_ipv6']['failure_code'] == 'dns_failed'
-    assert len([args for args in runtime.calls if '/usr/bin/curl' in args]) == 1
+    assert len([args for args in runtime.calls if '--https' in args]) == 1
 
 
 def test_ipv4_dns_result_cannot_satisfy_ipv6_probe(runtime):
     runtime.dns_wrong_family = True
     data = probe.collect(runtime.config, 1)
     assert data['inner_ipv6']['failure_code'] == 'dns_failed'
-    assert not any('--ipv6' in args for args in runtime.calls)
+    assert not any('--https' in args and args[-3] == '6' for args in runtime.calls)
 
 
 def test_unconfigured_family_stays_null_and_does_not_run(runtime):
@@ -150,7 +155,7 @@ def test_direct_route_is_rejected_before_dns_or_https(runtime):
     runtime.host_route = True
     data = probe.collect(runtime.config, 1)
     assert data['inner_ipv4']['failure_code'] == data['inner_ipv6']['failure_code'] == 'route_mismatch'
-    assert not any('--internal-dns' in args or '/usr/bin/curl' in args for args in runtime.calls)
+    assert not any('--internal-dns' in args or '--https' in args for args in runtime.calls)
 
 
 def test_counter_reset_is_failure_not_invented_positive_transfer(runtime):
@@ -158,6 +163,30 @@ def test_counter_reset_is_failure_not_invented_positive_transfer(runtime):
     data = probe.collect(runtime.config, 1)
     assert data['inner_ipv4']['failure_code'] == 'traffic_missing'
     assert data['inner_ipv4']['rx_delta_bytes'] == data['inner_ipv4']['tx_delta_bytes'] == 0
+
+
+@pytest.mark.parametrize('status', ['301', '429', '503'])
+def test_authenticated_service_status_is_not_path_failure_or_retry(runtime, status):
+    runtime.config['inner_ipv6'] = None
+    runtime.dns_answers['4'] = ['8.8.8.8', '1.1.1.1']
+    runtime.https_outcomes['8.8.8.8'] = status
+    data = probe.collect(runtime.config, 1)
+    health.validate_report(data)
+    assert data['endpoint_ok'] and data['failure_code'] is None
+    cell = data['inner_ipv4']
+    assert cell['failure_code'] == 'https_service_unavailable' and not cell['https_ok']
+    assert cell['dns_ok'] and cell['rx_delta_bytes'] > 0 and cell['tx_delta_bytes'] > 0
+    assert [args[-2] for args in runtime.calls if '--https' in args] == ['8.8.8.8']
+
+
+def test_another_same_family_address_can_recover_transport_failure(runtime):
+    runtime.config['inner_ipv6'] = None
+    runtime.dns_answers['4'] = ['8.8.8.8', '8.8.8.8', '1.1.1.1']
+    runtime.https_outcomes['8.8.8.8'] = probe.ProbeFailure('probe_failed')
+    data = probe.collect(runtime.config, 1)
+    assert data['inner_ipv4']['failure_code'] is None
+    assert [args[-2] for args in runtime.calls if '--https' in args] == ['8.8.8.8', '1.1.1.1']
+    assert [args[-1] for args in runtime.calls if 'route' in args] == ['9.9.9.9', '8.8.8.8', '1.1.1.1']
 
 
 def test_shared_deadline_terminates_a_real_stuck_child_process():

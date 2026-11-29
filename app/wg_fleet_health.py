@@ -12,6 +12,8 @@ import re
 import secrets
 import time
 
+from . import wg_fleet_observation as observation
+
 
 HEALTH_TTL_SECONDS = 180
 REPORT_MAX_AGE_SECONDS = 90
@@ -23,6 +25,7 @@ FAILURE_CODES = frozenset({
     'namespace_unavailable', 'interface_mismatch', 'peer_mismatch',
     'route_mismatch', 'dns_failed', 'https_failed', 'handshake_missing',
     'handshake_stale', 'traffic_missing', 'metrics_failed', 'probe_failed',
+    'https_service_unavailable',
 })
 REPORT_FIELDS = frozenset({
     'schema_version', 'server_id', 'server_version', 'generation', 'probe_id',
@@ -170,21 +173,8 @@ def validate_report(report, *, now=None):
 
 
 def _failure(data):
-    if data['failure_code']:
-        return data['failure_code']
-    if not data['dns_ok']:
-        return 'dns_failed'
-    if not data['https_ok']:
-        return 'https_failed'
-    if not data['handshake_at']:
-        return 'handshake_missing'
-    if data['finished_at'] - data['handshake_at'] > HANDSHAKE_MAX_AGE_SECONDS:
-        return 'handshake_stale'
-    if not data['rx_delta_bytes'] or not data['tx_delta_bytes']:
-        return 'traffic_missing'
-    if any(data[field] is None for field in ('cpu_percent', 'rx_bps', 'tx_bps', 'bandwidth_capacity_bps')):
-        return 'metrics_failed'
-    return None
+    return observation.assess(data, require_metrics=True,
+                              handshake_max_age=HANDSHAKE_MAX_AGE_SECONDS).failure_code
 
 
 def ingest(conn, report, authenticated_probe_id, *, now=None):
@@ -236,7 +226,8 @@ def health_summary(conn, sid, version, *, now=None):
             'probe_id': registration['probe_id'] if registration else None,
             'cpu_percent': None, 'rx_bps': None, 'tx_bps': None,
             'bandwidth_capacity_bps': None, 'handshake_at': None,
-            'bandwidth_utilization_percent': None, 'failure_code': None}
+            'bandwidth_utilization_percent': None, 'failure_code': None,
+            'traffic_expires_at': None, **observation.unknown()}
     if not registration:
         return base
     if registration['revoked_at'] is not None:
@@ -251,16 +242,23 @@ def health_summary(conn, sid, version, *, now=None):
     base.update({field: data[field] for field in ('received_at', 'cpu_percent', 'rx_bps', 'tx_bps',
                                                 'bandwidth_capacity_bps', 'handshake_at', 'failure_code')})
     base['checked_at'] = data['finished_at']
-    if all(data[field] is not None for field in ('rx_bps', 'tx_bps', 'bandwidth_capacity_bps')):
-        base['bandwidth_utilization_percent'] = 100 * max(data['rx_bps'], data['tx_bps']) / data['bandwidth_capacity_bps']
+    measured = observation.assess(data, require_metrics=True,
+                                  handshake_max_age=HANDSHAKE_MAX_AGE_SECONDS)
+    base['failure_domain'] = measured.failure_domain
     if not -CLOCK_SKEW_SECONDS <= now - data['finished_at'] <= HEALTH_TTL_SECONDS:
-        return {**base, 'status': 'stale'}
+        return {**base, 'status': 'stale', 'traffic_status': 'stale', 'metrics_status': 'stale'}
     # Fresh transfer evidence is bounded again at selection time: a report's
     # remaining TTL must not make a subsequently stale handshake look fresh.
-    if data['healthy'] and now - data['handshake_at'] > HANDSHAKE_MAX_AGE_SECONDS:
-        return {**base, 'status': 'stale', 'failure_code': 'handshake_stale'}
-    return {**base, 'healthy': bool(data['healthy']),
-            'status': 'healthy' if data['healthy'] else 'unhealthy'}
+    if measured.traffic_verified and now - data['handshake_at'] > HANDSHAKE_MAX_AGE_SECONDS:
+        return {**base, 'status': 'stale', 'traffic_status': 'stale',
+                'metrics_status': measured.metrics_status, 'failure_code': 'handshake_stale'}
+    base.update(measured.public())
+    if measured.metrics_status == 'available':
+        base['bandwidth_utilization_percent'] = 100 * max(data['rx_bps'], data['tx_bps']) / data['bandwidth_capacity_bps']
+    if measured.traffic_verified:
+        base['traffic_expires_at'] = min(data['finished_at'] + HEALTH_TTL_SECONDS,
+                                         data['handshake_at'] + HANDSHAKE_MAX_AGE_SECONDS)
+    return {**base, 'status': 'healthy' if measured.healthy else 'unhealthy'}
 
 
 def probe_blocker(status):

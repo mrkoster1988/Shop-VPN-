@@ -164,7 +164,7 @@ window.pushokWgFleet = (() => {
     dns_unconfigured:'Укажите IP подключения и настройте DNS.',dns_pending:'Дождитесь подтверждения DNS.',dns_failed:'Проверка DNS не прошла.',
     probe_unregistered:'Подключите независимый наблюдатель.',probe_never_reported:'Дождитесь первого отчёта наблюдателя.',
     probe_stale:'Свежий отчёт наблюдателя не получен.',probe_configuration_changed:'После изменения узла подключите наблюдатель заново.',
-    probe_unhealthy:'Проверка трафика или нагрузки не прошла.',probe_revoked:'Доступ наблюдателя отозван.',
+    probe_unhealthy:'Нет всех подтверждений трафика и нагрузки для выдачи подключений.',probe_revoked:'Доступ наблюдателя отозван.',
     policy_disabled:'Распределение подключений выключено.',node_inactive:'Выберите активный режим узла.',
     assignments_disabled:'Выдача новых подключений для этого узла выключена.',capacity_full:'Все места для подключений заняты.',
     load_full:'Достигнут предел нагрузки сервера или канала.',unknown:'Готовность пока не подтверждена.'
@@ -175,10 +175,33 @@ window.pushokWgFleet = (() => {
   const probeFailures = {namespace_unavailable:'Среда независимой проверки недоступна.',interface_mismatch:'Интерфейс проверки не совпадает с настройкой.',
     peer_mismatch:'Проверка использует другой ключ сервера.',route_mismatch:'Маршрут проверки не проходит через нужный туннель.',
     dns_failed:'Не прошла проверка DNS через туннель.',https_failed:'Не прошла проверка HTTPS через туннель.',
+    https_service_unavailable:'Контрольный HTTPS-сервис ответил с неожиданным статусом. Это не подтверждает отказ туннеля.',
     handshake_missing:'Не подтверждён обмен ключами.',handshake_stale:'Обмен ключами устарел.',traffic_missing:'Не подтверждён ответный трафик.',
     metrics_failed:'Не получены данные о нагрузке сервера.',probe_failed:'Независимая проверка не завершена.',
     client_identity_mismatch:'Нужен отдельный технический ключ наблюдателя.',endpoint_mismatch:'Проверка использует другой внешний адрес.',
     endpoint_changed:'Внешний адрес изменился во время проверки.',deadline_exceeded:'Истекло время проверки адреса.'};
+  const metricStates={available:'Данные о нагрузке получены',unavailable:'Нет данных о нагрузке',stale:'Данные о нагрузке устарели',unknown:'Нагрузка пока не проверена'};
+  const recoveryReasons={traffic_verified:'Свежий трафик подтверждён.',
+    control_service_unavailable:'Ответ контрольного сервиса не учитывается как отказ туннеля. Автоматический перенос не подтверждён.',
+    observer_unavailable:'Независимая проверка недоступна. Автоматический перенос не подтверждён.',
+    metrics_unavailable:'Данных о нагрузке недостаточно. Автоматический перенос не подтверждён.',
+    observation_stale:'Данные устарели. Автоматический перенос по ним не запускается.',
+    observation_unavailable:'Нет свежего наблюдения для автоматического переноса.',
+    awaiting_confirmation:'Ожидается повторное подтверждение отказа пути.',
+    confirmed_datapath_failure:'Получены два последовательных отказа пути. Перенос возможен при готовом резерве.'};
+  function trafficText(value){
+    if(numeric(value?.traffic_expires_at)&&value.traffic_expires_at<Date.now()/1000)return 'Проверка трафика устарела';
+    if(value?.traffic_verified===true)return 'Трафик подтверждён';
+    if(value?.traffic_status==='check_unavailable')return value.failure_domain==='control_service'?'Контрольный HTTPS-сервис недоступен · трафик не подтверждён':'Независимая проверка недоступна · трафик не подтверждён';
+    if(value?.traffic_status==='failed')return 'Проверка трафика не прошла';
+    const status=value?.probe_status||value?.status;
+    if(value?.traffic_status==='stale'||status==='stale')return 'Проверка трафика устарела';
+    if(status==='configuration_changed')return 'Нужна новая проверка трафика';
+    // Older Shop snapshots lack the separate evidence fields. Only their
+    // explicit datapath reason can label traffic as failed.
+    if(['dns_failed','https_failed','handshake_missing','handshake_stale','traffic_missing'].includes(value?.failure_code||value?.observer?.failure_code))return 'Проверка трафика не прошла';
+    return 'Трафик не подтверждён';
+  }
   function paintReadiness(host,row){
     const ready=row.readiness,valid=ready&&typeof ready.can_activate==='boolean'&&typeof ready.eligible_for_new==='boolean';
     host.dataset.ready=valid?String(ready.eligible_for_new):'unknown';
@@ -199,8 +222,10 @@ window.pushokWgFleet = (() => {
     host.append(el('p',observerStates[current?.status]||'Сведения о наблюдателе пока не получены','wg-fleet-observer-status'));
     if(current?.failure_code)host.append(el('p',probeFailures[current.failure_code]||probeFailures.probe_failed,'wg-fleet-error'));
     const facts=el('dl',undefined,'wg-fleet-observer-facts');
-    facts.append(fact('Проверка завершена',when(current?.checked_at)),fact('Отчёт получен',when(current?.received_at)),fact('Проверка действует до',when(current?.report_expires_at)));
+    facts.append(fact('Трафик',trafficText(current)),fact('Нагрузка',metricStates[current?.metrics_status]||metricStates.unknown),
+      fact('Проверка завершена',when(current?.checked_at)),fact('Отчёт получен',when(current?.received_at)),fact('Срок свежести отчёта',when(current?.report_expires_at)));
     host.append(facts);
+    if(current?.recovery?.reason)host.append(el('p',recoveryReasons[current.recovery.reason]||recoveryReasons.observation_unavailable,'wg-fleet-note wg-fleet-recovery'));
   }
   function publicSetup(value){
     if(!value||![1,2].includes(value.schema_version)||!value.config_template||typeof value.config_template!=='object'||value.config_template.schema_version!==value.schema_version)return null;
@@ -364,7 +389,7 @@ window.pushokWgFleet = (() => {
           el('p',endpoint.enabled?'Использование после проверки разрешено':'Использование выключено','wg-fleet-note'));
         const value=health(),facts=el('dl',undefined,'wg-fleet-endpoint-health'),now=Date.now()/1000;
         const expired=cell=>numeric(cell?.expires_at)&&cell.expires_at<now;
-        const inner=cell=>cell?.status==='stale'||expired(cell)?'Проверка устарела':cell?.status==='healthy'&&cell.healthy===true&&numeric(cell.expires_at)?'Работает':cell?.status==='unhealthy'?'Ошибка проверки':'Нет данных';
+        const inner=cell=>cell?.status==='stale'||expired(cell)?'Проверка устарела':cell?.status==='healthy'&&cell.healthy===true&&numeric(cell.expires_at)?'Работает':cell?.status==='unhealthy'?(cell.failure_domain==='control_service'?'Контрольный HTTPS-сервис недоступен':cell.failure_domain==='observer'?'Независимая проверка недоступна':'Ошибка проверки'):'Нет данных';
         const outer=value?.status==='stale'||expired(value)?'Проверка устарела':value?.outer_verified===true&&value.status==='healthy'&&numeric(value.expires_at)?'Подтверждён':value?.status==='unhealthy'?'Ошибка проверки':'Не подтверждён';
         facts.append(fact('Доступ к IPv'+endpoint.family+' адресу',outer),fact('IPv4 внутри туннеля',inner(value?.inner_ipv4)),fact('IPv6 внутри туннеля',inner(value?.inner_ipv6)));
         item.append(facts,el('p',(observerStates[value?.status]||({disabled:'Использование выключено'})[value?.status]||'Сведения о проверке пока не получены')+' · '+when(value?.checked_at),'wg-fleet-endpoint-status'),
@@ -407,8 +432,7 @@ window.pushokWgFleet = (() => {
       health.dataset.health=row.health||'unknown';
       health.textContent=((({ok:'Панель отвечает',error:'Проверка панели не прошла',unknown:'Панель ещё не проверена'})[row.health])||'Состояние панели неизвестно')+' · '+when(row.api_checked_at);
       const dns=({pending:'DNS ожидает настройки',ready:'DNS настроен',error:'Ошибка DNS',unconfigured:'DNS не настроен'})[row.dns_state]||'DNS не проверен';
-      const traffic=row.traffic_verified?'Трафик подтверждён':({unhealthy:'Проверка трафика не прошла',stale:'Проверка трафика устарела',configuration_changed:'Нужна новая проверка трафика'})[row.probe_status]||'Трафик не проверен';
-      detail.textContent=traffic+' · '+when(row.checked_at)+' · '+dns;
+      detail.textContent=trafficText(row)+' · '+when(row.checked_at)+' · '+dns;
       facts.replaceChildren(fact('Основные',display(row.primary_count)),fact('Резервные',display(row.standby_count)),
         fact('Занято',display(row.occupied)),fact('Нагрузка',numeric(row.load_score)?Math.round(row.load_score*100)+'%':'—'));
       capacityLabel.textContent=row.capacity===0?'Занято: '+display(row.occupied)+' · лимит не задан':'Места: '+display(row.occupied)+' из '+display(row.capacity);

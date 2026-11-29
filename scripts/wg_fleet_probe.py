@@ -27,15 +27,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+# Managed runner bundles are immutable, including when launched manually.
+sys.dont_write_bytecode = True
+import wg_fleet_probe_transport as transport
+from wg_fleet_probe_transport import Deadline, ProbeFailure
+
 
 MAX_CONFIG_BYTES = 65536
 SAFE_PATH = '/usr/sbin:/usr/bin:/sbin:/bin'
 ENV = {'PATH': SAFE_PATH, 'LANG': 'C', 'LC_ALL': 'C'}
 REPORT_SUFFIX = '/api/admin/wg-fleet/probes/report'
-
-
-class ProbeFailure(Exception):
-    pass
 
 
 def _protected_read(path, *, maximum=MAX_CONFIG_BYTES):
@@ -134,52 +135,64 @@ def _binary(name):
     return result
 
 
-def _run(argv, *, timeout=5, stdin=None):
+def _run(argv, *, timeout=5, stdin=None, deadline=None):
     try:
         result = subprocess.run(argv, input=stdin, capture_output=True, text=True,
-                                timeout=timeout, check=False, env=ENV)
+                                timeout=deadline.timeout(timeout) if deadline else timeout, check=False, env=ENV)
+    except subprocess.TimeoutExpired:
+        if deadline:
+            deadline.timeout(1)
+        raise ProbeFailure('ProbeCommandFailed') from None
     except (OSError, subprocess.SubprocessError):
         raise ProbeFailure('ProbeCommandFailed') from None
+    if deadline:
+        deadline.timeout(1)
     if result.returncode or len(result.stdout) > MAX_CONFIG_BYTES:
         raise ProbeFailure('ProbeCommandFailed')
     return result.stdout.strip()
 
 
-def _in_namespace(config, arguments, *, timeout=5):
-    return _run([_binary('ip'), 'netns', 'exec', config['namespace'], *arguments], timeout=timeout)
+def _in_namespace(config, arguments, *, timeout=5, deadline=None):
+    return _run([_binary('ip'), 'netns', 'exec', config['namespace'], *arguments], timeout=timeout, deadline=deadline)
 
 
-def verify_probe_interface(config):
+def verify_probe_interface(config, deadline=None):
     try:
         links = json.loads(_run([_binary('ip'), '-n', config['namespace'], '-d', '-j',
-                                'link', 'show', 'dev', config['interface']]))
-    except (ValueError, ProbeFailure):
+                                'link', 'show', 'dev', config['interface']], deadline=deadline))
+    except (ValueError, ProbeFailure) as error:
+        if str(error) == 'deadline_exceeded':
+            raise
         raise ProbeFailure('namespace_unavailable') from None
     if (len(links) != 1 or links[0].get('linkinfo', {}).get('info_kind') != 'wireguard'
             or 'UP' not in links[0].get('flags', [])):
         raise ProbeFailure('interface_mismatch')
     try:
-        peers = _in_namespace(config, [_binary('wg'), 'show', config['interface'], 'peers']).splitlines()
-    except ProbeFailure:
+        peers = _in_namespace(config, [_binary('wg'), 'show', config['interface'], 'peers'], deadline=deadline).splitlines()
+    except ProbeFailure as error:
+        if str(error) == 'deadline_exceeded':
+            raise
         raise ProbeFailure('interface_mismatch') from None
     if peers != [config['server_public_key']]:
         raise ProbeFailure('peer_mismatch')
 
 
-def verify_route(config, address):
+def verify_route(config, address, deadline=None):
     try:
         ipaddress.IPv4Address(address)
         rows = json.loads(_run([_binary('ip'), '-n', config['namespace'], '-j',
-                               'route', 'get', address]))
-    except (ValueError, ProbeFailure):
+                               'route', 'get', address], deadline=deadline))
+    except (ValueError, ProbeFailure) as error:
+        if str(error) == 'deadline_exceeded':
+            raise
         raise ProbeFailure('route_mismatch') from None
     if len(rows) != 1 or rows[0].get('dev') != config['interface'] or rows[0].get('type') in ('local', 'blackhole', 'unreachable'):
         raise ProbeFailure('route_mismatch')
 
 
-def wg_counters(config):
+def wg_counters(config, deadline=None):
     def read(field):
-        output = _in_namespace(config, [_binary('wg'), 'show', config['interface'], field])
+        output = _in_namespace(config, [_binary('wg'), 'show', config['interface'], field], deadline=deadline)
         rows = [line.split() for line in output.splitlines()]
         match = [row[1:] for row in rows if row and row[0] == config['server_public_key']]
         if len(match) != 1:
@@ -256,49 +269,45 @@ def dns_query(server, interface, hostname):
         raise ProbeFailure('dns_failed') from None
 
 
-def probe_traffic(config):
+def probe_traffic(config, deadline=None):
+    deadline = deadline or Deadline(35)
     result = {'handshake_at': 0, 'rx_delta_bytes': 0, 'tx_delta_bytes': 0,
               'dns_ok': False, 'https_ok': False, 'failure_code': None}
     before = None
     try:
-        verify_probe_interface(config)
-        verify_route(config, config['dns_server'])
-        before = wg_counters(config)
+        verify_probe_interface(config, deadline)
+        verify_route(config, config['dns_server'], deadline)
+        before = wg_counters(config, deadline)
         parsed = _safe_url(config['https_url'])
         try:
             addresses = json.loads(_in_namespace(config, [sys.executable, str(Path(__file__).resolve()),
-                '--internal-dns', config['dns_server'], config['interface'], parsed.hostname], timeout=7))
-            if not isinstance(addresses, list) or not addresses:
-                raise ValueError()
-            ipaddress.IPv4Address(addresses[0])
-        except (ProbeFailure, ValueError):
+                '--internal-dns', config['dns_server'], config['interface'], parsed.hostname], timeout=7, deadline=deadline))
+            addresses = transport.approved_addresses(addresses, 4)
+        except (ProbeFailure, ValueError) as error:
+            if str(error) == 'deadline_exceeded':
+                raise
             raise ProbeFailure('dns_failed') from None
         result['dns_ok'] = True
-        address = addresses[0]
-        verify_route(config, address)
-        url = config['https_url'] + '?pushok_probe_nonce=' + secrets.token_hex(12)
-        port = parsed.port or 443
-        with tempfile.TemporaryDirectory(prefix='pushok-probe-') as directory:
+
+        def attempt(address, attempt_deadline):
+            verify_route(config, address, attempt_deadline)
             try:
-                status = _in_namespace(config, [_binary('curl'), '-q', '--silent', '--show-error',
-                    '--noproxy', '*', '--proto', '=https', '--tlsv1.2',
-                    '--interface', config['interface'], '--connect-timeout', '5', '--max-time', '12',
-                    '--max-filesize', '65536', '--header', 'Cache-Control: no-cache',
-                    '--resolve', f'{parsed.hostname}:{port}:{address}',
-                    '--output', str(Path(directory) / 'body'), '--write-out', '%{http_code}', url], timeout=14)
+                return _in_namespace(config,
+                    transport.https_command(parsed, config['interface'], 4, address, attempt_deadline),
+                    timeout=transport.ATTEMPT_SECONDS, deadline=attempt_deadline)
             except ProbeFailure:
                 raise ProbeFailure('https_failed') from None
-            if status != str(config['https_status']):
-                raise ProbeFailure('https_failed')
+
+        transport.probe_addresses(addresses, 4, config['https_status'], deadline.child(12, reserve=2), attempt)
         result['https_ok'] = True
     except ProbeFailure as failure:
         result['failure_code'] = str(failure) if str(failure) in {
             'namespace_unavailable', 'interface_mismatch', 'peer_mismatch',
-            'route_mismatch', 'dns_failed', 'https_failed'} else 'probe_failed'
+            'route_mismatch', 'dns_failed', 'https_failed', 'https_service_unavailable'} else 'probe_failed'
     finally:
         if before is not None:
             try:
-                after = wg_counters(config)
+                after = wg_counters(config, deadline)
                 result.update(handshake_at=after['handshake_at'],
                     rx_delta_bytes=max(0, after['rx'] - before['rx']),
                     tx_delta_bytes=max(0, after['tx'] - before['tx']))
@@ -335,7 +344,7 @@ print(json.dumps({'cpu_percent': round(100*(total-delta[3]-delta[4])/total, 6),
 '''
 
 
-def collect_metrics(config):
+def collect_metrics(config, deadline=None):
     """Read-only fixed SSH command, pinned host keys, no configurable shell code."""
     ssh = config['metrics_ssh']
     try:
@@ -347,7 +356,7 @@ def collect_metrics(config):
             '-oClearAllForwardings=yes', '-oConnectTimeout=5', '-oConnectionAttempts=1',
             '-oUserKnownHostsFile=' + ssh['known_hosts_file'], '-i', ssh['private_key_file'],
             '-p', str(ssh['port']), ssh['user'] + '@' + ssh['host'], '/usr/bin/python3', '-'],
-            stdin=script, timeout=10)
+            stdin=script, timeout=10, deadline=deadline)
         data = json.loads(output)
         if (not isinstance(data, dict) or set(data) != {'cpu_percent', 'rx_bps', 'tx_bps'}
                 or type(data['cpu_percent']) not in (float, int) or not 0 <= data['cpu_percent'] <= 100
@@ -458,10 +467,11 @@ def submit(config, report):
 
 
 def collect(config, sequence):
+    deadline = Deadline(48)
     started = int(time.time())
-    traffic = probe_traffic(config)
+    traffic = probe_traffic(config, deadline.child(35, reserve=12))
     try:
-        metrics = collect_metrics(config)
+        metrics = collect_metrics(config, deadline)
     except ProbeFailure:
         metrics = dict.fromkeys(('cpu_percent', 'rx_bps', 'tx_bps', 'bandwidth_capacity_bps'))
         traffic['failure_code'] = traffic['failure_code'] or 'metrics_failed'

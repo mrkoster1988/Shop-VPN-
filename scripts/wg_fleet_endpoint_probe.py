@@ -2,8 +2,8 @@
 """Check one preconfigured optional WG endpoint; never change networking.
 
 Run on an independent monitoring host, with a separate synthetic client peer.
-The installed runner is self-contained and uses only Python's standard library
-plus ip, wg and curl. No keys, tokens or response bodies enter its diagnostics.
+The installed runner bundle uses only Python's standard library plus ip and wg.
+No keys, tokens or response bodies enter its diagnostics.
 """
 import argparse
 import base64
@@ -28,6 +28,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+# Managed runner bundles are immutable, including when launched manually.
+sys.dont_write_bytecode = True
+import wg_fleet_probe_transport as transport
+from wg_fleet_probe_transport import Deadline, ProbeFailure
+
 
 MAX_CONFIG_BYTES = 65536
 MAX_REPORT_BYTES = 4096
@@ -39,27 +44,9 @@ BINDING_FIELDS = ('server_id', 'server_version', 'endpoint_id',
 FAILURE_CODES = frozenset({
     'namespace_unavailable', 'interface_mismatch', 'peer_mismatch',
     'client_identity_mismatch', 'endpoint_mismatch', 'endpoint_changed',
-    'route_mismatch', 'dns_failed', 'https_failed', 'handshake_missing',
+    'route_mismatch', 'dns_failed', 'https_failed', 'https_service_unavailable', 'handshake_missing',
     'handshake_stale', 'traffic_missing', 'probe_failed', 'deadline_exceeded',
 })
-
-
-class ProbeFailure(Exception):
-    pass
-
-
-class Deadline:
-    def __init__(self, seconds=60, *, end=None):
-        self.end = time.monotonic() + seconds if end is None else end
-
-    def timeout(self, maximum):
-        remaining = self.end - time.monotonic()
-        if remaining <= 0:
-            raise ProbeFailure('deadline_exceeded')
-        return min(maximum, remaining)
-
-    def child(self, maximum, *, reserve=0):
-        return Deadline(end=min(self.end - reserve, time.monotonic() + maximum))
 
 
 def _protected_read(path, *, maximum=MAX_CONFIG_BYTES):
@@ -349,33 +336,25 @@ def probe_family(config, family, deadline):
             addresses = json.loads(_in_namespace(config, [sys.executable, str(Path(__file__).resolve()),
                 '--internal-dns', cell['dns_server'], config['interface'], parsed.hostname, str(family)],
                 deadline=deadline, timeout=4))
-            if not isinstance(addresses, list) or not addresses:
-                raise ValueError()
-            address = str(_public_ip(addresses[0], family))
+            addresses = transport.approved_addresses(addresses, family)
         except (ProbeFailure, ValueError) as error:
             if str(error) == 'deadline_exceeded':
                 raise
             raise ProbeFailure('dns_failed') from None
         result['dns_ok'] = True
-        verify_route(config, address, family, deadline)
-        port = parsed.port or 443
-        pinned = f'[{address}]' if family == 6 else address
-        with tempfile.TemporaryDirectory(prefix='pushok-endpoint-probe-') as directory:
+
+        def attempt(address, attempt_deadline):
+            verify_route(config, address, family, attempt_deadline)
             try:
-                status = _in_namespace(config, [_binary('curl'), '-q', '--silent', '--show-error',
-                    '--noproxy', '*', '--proto', '=https', '--tlsv1.2', f'--ipv{family}',
-                    '--interface', 'if!' + config['interface'], '--connect-timeout', '3', '--max-time', '8',
-                    '--max-filesize', '65536', '--header', 'Cache-Control: no-cache',
-                    '--resolve', f'{parsed.hostname}:{port}:{pinned}',
-                    '--output', str(Path(directory) / 'body'), '--write-out', '%{http_code}',
-                    cell['https_url'] + '?pushok_probe_nonce=' + secrets.token_hex(12)],
-                    deadline=deadline, timeout=9)
+                return _in_namespace(config,
+                    transport.https_command(parsed, config['interface'], family, address, attempt_deadline),
+                    deadline=attempt_deadline, timeout=transport.ATTEMPT_SECONDS)
             except ProbeFailure as error:
                 if str(error) == 'deadline_exceeded':
                     raise
                 raise ProbeFailure('https_failed') from None
-            if status != str(cell['https_status']):
-                raise ProbeFailure('https_failed')
+
+        transport.probe_addresses(addresses, family, cell['https_status'], deadline.child(8, reserve=2), attempt)
         result['https_ok'] = True
     except ProbeFailure as error:
         result['failure_code'] = str(error) if str(error) in FAILURE_CODES else 'probe_failed'

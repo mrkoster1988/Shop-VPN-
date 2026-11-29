@@ -62,6 +62,8 @@ def evaluate(conn, original, *, now=None, include_policy=True):
 
 
 def observer(conn, sid, version, *, now=None):
+    from . import wg_fleet as fleet
+    now = int(time.time()) if now is None else now
     state = health.health_summary(conn, sid, version, now=now)
     expires = None
     if state['checked_at'] is not None:
@@ -72,6 +74,10 @@ def observer(conn, sid, version, *, now=None):
         'registered': state['probe_id'] is not None and state['status'] != 'revoked',
         'probe_id': state['probe_id'], 'generation': state['generation'],
         'status': state['status'], 'failure_code': state['failure_code'],
+        'failure_domain': state['failure_domain'],
+        'traffic_verified': state['traffic_verified'], 'traffic_status': state['traffic_status'],
+        'traffic_expires_at': state['traffic_expires_at'], 'metrics_status': state['metrics_status'],
+        'recovery': fleet.recovery_decision(conn, sid, version, now=now),
         'checked_at': state['checked_at'], 'received_at': state['received_at'],
         'report_expires_at': expires,
     }
