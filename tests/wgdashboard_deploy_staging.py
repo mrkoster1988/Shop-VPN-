@@ -47,6 +47,19 @@ def loopback_fixture(spec):
           'InvalidLoopbackFixture')
 
 
+def fixture_clean():
+    # The CI image may have unrelated preinstalled web software. This
+    # disposable loopback test never binds 80/443 or changes its configs.
+    check(not os.path.lexists(boot.ROOT), 'ExistingFixtureState')
+    check(not boot.command(['docker','ps','-aq'],capture=True), 'DockerHostNotEmpty')
+    sockets=boot.command(['ss','-H','-lntu'],capture=True)
+    for line in sockets.splitlines():
+        fields=line.split()
+        check(len(fields)>=5, 'UnexpectedSocketListing')
+        check(fields[4].rsplit(':',1)[-1] not in ('10086','51820'),
+              'FixturePortInUse')
+
+
 async def peer_roundtrip(report, token, directory):
     import httpx
     from app.wgdashboard import WGDashboard
@@ -110,8 +123,8 @@ def run(args, report):
     check(re.fullmatch(boot.IMAGE,args.image), 'PinnedOfficialImageRequired')
     # Reject existing deployments and occupied Docker hosts before changes.
     check(not os.path.lexists(boot.ROOT), 'ExistingProductionState')
-    boot.check_clean()
-    check(not boot.command(['docker','ps','-aq'],capture=True), 'DockerHostNotEmpty')
+    fixture_clean()
+    event(report,'disposable_loopback_preflight')
     spec = {'ip':'127.0.0.1','image':args.image}
     with tempfile.TemporaryDirectory(prefix='pushok-deploy-ci-') as name:
         parent=Path(name)
@@ -119,6 +132,7 @@ def run(args, report):
         boot.LOCK=parent/'deploy.lock'
         original_target=boot.target
         boot.check_host=loopback_fixture
+        boot.check_clean=fixture_clean
         boot.target=lambda ip,image: (spec.copy() if ip==spec['ip'] and image==spec['image']
                                        else original_target(ip,image))
         report['image']=args.image
@@ -159,7 +173,7 @@ def main(argv=None):
         # Exception messages and HTTP bodies can include private keys, TOTP
         # seeds or WGDashboard's full API token. Report only fixed stage/error types.
         report['error_type']=type(exc).__name__
-        if isinstance(exc,StageFailure):
+        if isinstance(exc,(StageFailure,boot.DeployError,api.KeyFailure)):
             report['error_code']=str(exc)
     finally:
         fd=os.open(args.report,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
