@@ -157,3 +157,36 @@ jobs:
       - name: Real installer CLI on Ubuntu 24.04 with existing Docker
         run: |
           sudo python3 tests/installer_staging.py --disposable --source "$GITHUB_WORKSPACE" --report "$RUNNER_TEMP/shop-installer-staging.json"
+
+  wgdashboard-deploy-staging:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          persist-credentials: false
+      - name: Install disposable test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends wireguard-tools iproute2 iputils-ping
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -r requirements-dev.txt
+      - name: Resolve real WGDashboard release image for isolated test
+        run: |
+          sudo docker pull ghcr.io/wgdashboard/wgdashboard:v4.3.4
+          image="$(sudo docker image inspect ghcr.io/wgdashboard/wgdashboard:v4.3.4 --format '{{index .RepoDigests 0}}')"
+          printf '%s\n' "$image" | grep -Eq '^ghcr\.io/wgdashboard/wgdashboard@sha256:[0-9a-f]{64}$'
+          printf 'WG_TEST_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
+      - name: Real bootstrap, TOTP key, Shop adapter and WireGuard handshake
+        run: |
+          sudo .venv/bin/python tests/wgdashboard_deploy_staging.py --disposable --image "$WG_TEST_IMAGE" --report "$RUNNER_TEMP/wgdashboard-deploy.json"
+      - name: Retain only sanitized test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wgdashboard-deploy-staging
+          path: ${{ runner.temp }}/wgdashboard-deploy.json
+          if-no-files-found: ignore
+          retention-days: 14
