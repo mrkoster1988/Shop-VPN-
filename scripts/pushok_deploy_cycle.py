@@ -183,9 +183,9 @@ def remote_bundle(job, config, sources, mode, spec):
 def shop_request(shop_url, service_token, job_id, action, *, payload=None, request_id=None):
     require(shop_url in handoff.SHOP_URLS, 'ApprovedShopOriginRequired')
     require(re.fullmatch(r'[0-9a-f]{64}', service_token), 'InvalidServiceCredential')
-    require(str(uuid.UUID(job_id)) == job_id and action in ('register','status','check'),
+    require(str(uuid.UUID(job_id)) == job_id and action in ('register','status','check','offer','poll','report'),
             'InvalidServiceOperation')
-    require((action == 'register' and request_id is None)
+    require((action in ('register','offer','poll','report') and request_id is None and isinstance(payload,dict))
             or (action == 'status' and payload is None and request_id is None)
             or (action == 'check' and payload is None and request_id is not None),
             'InvalidServiceOperation')
