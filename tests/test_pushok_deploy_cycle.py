@@ -22,7 +22,7 @@ CADDY = 'docker.io/library/caddy@sha256:'+'b'*64
 SHOP = 'https://pushok.shop/shop'
 DOMAIN = 'wg7.pushok.shop'
 SOURCES = {'pushok_deploy_api_key':b'key module', 'pushok_deploy_https':b'https module'}
-OWNER = 'owner-'+'o'*40
+OWNER = 'c'*64
 KEY = 'k'*43
 CONFIG = cycle.settings({'ip':IP,'image':IMAGE}, SHOP, 'Test','Test',100,
                         CADDY,['1.1.1.1'],SOURCES)
@@ -60,9 +60,10 @@ def system(tmp_path, monkeypatch):
             return 'tls_pending'
         return state['tls']
     monkeypatch.setattr(cycle,'remote_bundle',remote)
-    def register(conn, job, shop, confirm, name, location, cap, key, owner):
+    def register(conn, job, shop, confirm, name, location, cap, key, owner, *, sender):
         calls.append('register')
         assert key == KEY and owner == OWNER and confirm == IP
+        assert sender is cycle.register_sender
         conn.execute("INSERT INTO deploy_registrations VALUES (?,?,?,'registered',?,?,1,0)",
                      (JOB,SHOP,'fingerprint',SERVER,DOMAIN))
         conn.commit()
@@ -177,3 +178,28 @@ def test_node_version_change_blocks_before_publication():
                       'schedule_expiry':True,'panel_timezone':'Europe/Moscow','token_configured':True}}
     with pytest.raises(cycle.CycleError,match='RegisteredNodeChanged'):
         cycle.validate_node(node,{'ip':IP},registered)
+
+
+def test_scoped_transport_never_sends_general_management_command(monkeypatch):
+    seen = []
+    class Response:
+        status=200
+        def __enter__(self): return self
+        def __exit__(self,*_): pass
+        def read(self,*_): return b'{"node":{}}'
+    class Client:
+        def open(self, req, timeout):
+            seen.append((req.full_url, json.loads(req.data), req.get_header('Authorization')))
+            return Response()
+    monkeypatch.setattr(cycle.urllib.request,'build_opener',lambda *_:Client())
+    cycle.register_sender(SHOP,JOB,{'api_token':KEY},OWNER)
+    cycle.shop_request(SHOP,OWNER,JOB,'status')
+    cycle.shop_request(SHOP,OWNER,JOB,'check',request_id=str(uuid.uuid4()))
+    assert all(url==SHOP+'/api/admin/wg-fleet/deploy' and auth=='Bearer '+OWNER
+               for url,_,auth in seen)
+    assert [body['action'] for _,body,_ in seen]==['register','status','check']
+    assert all(body['job_id']==JOB for _,body,_ in seen)
+    with pytest.raises(cycle.CycleError):
+        cycle.shop_request(SHOP,OWNER,JOB,'state')
+    with pytest.raises(cycle.CycleError):
+        cycle.shop_request(SHOP,OWNER,JOB,'check',payload={'id':'another'},request_id=JOB)
