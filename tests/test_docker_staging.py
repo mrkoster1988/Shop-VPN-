@@ -254,6 +254,7 @@ def test_fleet_migration_allows_only_reviewed_empty_tables_and_exact_disabled_po
         'wg_fleet_endpoint_probe_tokens','wg_fleet_endpoint_health',
         'wg_fleet_topology','wg_fleet_resilience_policy',
         'wg_observer_hosts','wg_observer_installations','wg_observer_jobs',
+        'wg_observer_batches','wg_observer_batch_jobs',
     }
     with sqlite3.connect(database) as conn:
         assert conn.execute('SELECT * FROM wg_fleet_policy').fetchall()==[(1,0,1,1,0)]
@@ -383,6 +384,7 @@ def test_restore_fleet_allowlist_keeps_session_cleanup_and_business_digest_check
 
 
 OBSERVER_TABLES = ('wg_observer_hosts', 'wg_observer_installations', 'wg_observer_jobs')
+ROLLOUT_TABLES = ('wg_observer_batches', 'wg_observer_batch_jobs')
 
 
 def seed_observer_control(conn, server_id='existing-node'):
@@ -409,6 +411,67 @@ def seed_observer_control(conn, server_id='existing-node'):
          error_code,created,updated,delivery) VALUES (?,?,4,'fixture-slot','upgrade','v2.035',?,'server',?,
          'delivered',NULL,100,110,?)''',
         (job_id, host_id, 'c' * 64, json.dumps(binding, sort_keys=True), json.dumps(delivery, sort_keys=True)))
+
+
+def seed_observer_batch(conn):
+    host_id = 'cd93cc3b-9cb8-4b27-921c-f368845ffb7c'
+    job_id = '173fe36c-1c88-4302-b266-3b953f199165'
+    batch_id = '8bd13f10-acf3-4293-bdab-4b97fdd69c89'
+    checked = {'tag': 'v2.035', 'commit': 'd' * 40, 'published_at': 90, 'checked_at': 100,
+               'url': 'https://github.com/mrkoster1988/Shop-VPN-/releases/tag/v2.035'}
+    conn.execute('''INSERT INTO wg_observer_batches
+        (id,host_id,generation,version,state,action,release,created,updated,stop_job_id,stop_reason,release_check)
+        VALUES (?,?,4,2,'active','upgrade','v2.035',100,110,NULL,NULL,?)''',
+        (batch_id, host_id, json.dumps(checked, sort_keys=True)))
+    conn.execute('INSERT INTO wg_observer_batch_jobs(job_id,batch_id,ordinal) VALUES (?,?,0)',
+                 (job_id, batch_id))
+
+
+@pytest.mark.parametrize('restore', [False, True])
+def test_2036_observer_control_migrates_to_empty_batches_without_rewriting_poll_receipts(
+        fleet_migration_snapshot, monkeypatch, restore):
+    from app import wg_fleet
+    stage, _, database, data = fleet_migration_snapshot
+    with sqlite3.connect(database) as conn:
+        seed_observer_control(conn)
+        conn.execute('DROP TABLE wg_observer_batch_jobs')
+        conn.execute('DROP TABLE wg_observer_batches')
+    before = data.snapshot(str(database))
+    with sqlite3.connect(database) as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        wg_fleet.create_schema(conn)
+        assert conn.in_transaction
+        assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
+    current = data.snapshot(str(database))
+    assert set(current['table_digests']) - set(before['table_digests']) == set(ROLLOUT_TABLES)
+    assert all(current['counts'][table] == 0 for table in ROLLOUT_TABLES)
+    assert all(current['table_digests'][table] == before['table_digests'][table] for table in OBSERVER_TABLES)
+    compare_fleet_snapshot(stage, before, current, monkeypatch, restore)
+
+
+@pytest.mark.parametrize('restore', [False, True])
+@pytest.mark.parametrize('table', ROLLOUT_TABLES)
+def test_populated_rollout_history_and_membership_are_checked_by_migration_digests(
+        fleet_migration_snapshot, monkeypatch, restore, table):
+    from app import wg_fleet
+    stage, _, database, data = fleet_migration_snapshot
+    with sqlite3.connect(database) as conn:
+        seed_observer_control(conn)
+        seed_observer_batch(conn)
+    before = data.snapshot(str(database))
+    with sqlite3.connect(database) as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        wg_fleet.create_schema(conn)
+        assert conn.in_transaction
+        assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
+    current = data.snapshot(str(database))
+    assert all(current['counts'][name] == 1 for name in OBSERVER_TABLES + ROLLOUT_TABLES)
+    compare_fleet_snapshot(stage, before, current, monkeypatch, restore)
+    with sqlite3.connect(database) as conn:
+        conn.execute('UPDATE wg_observer_batches SET version=1' if table == 'wg_observer_batches'
+                     else 'UPDATE wg_observer_batch_jobs SET ordinal=1')
+    with pytest.raises(s.StageError, match='changed=' + table):
+        compare_fleet_snapshot(stage, before, data.snapshot(str(database)), monkeypatch, restore)
 
 
 @pytest.mark.parametrize('restore', [False, True])
@@ -450,7 +513,8 @@ def test_real_encrypted_backup_restore_preserves_host_fence_inventory_and_delive
     from test_backup import b
     with sqlite3.connect(c.DB) as conn:
         seed_observer_control(conn, 'test-wg')
-        before = {table: conn.execute('SELECT * FROM ' + table).fetchall() for table in OBSERVER_TABLES}
+        seed_observer_batch(conn)
+        before = {table: conn.execute('SELECT * FROM ' + table).fetchall() for table in OBSERVER_TABLES + ROLLOUT_TABLES}
     archive = tmp_path / 'observer-host-control.pvb'
     b.create(c.DB, ('ENCRYPTION_KEY=' + os.environ['ENCRYPTION_KEY'] + '\n').encode(),
              archive, 'observer-fixture-backup-password')
@@ -459,6 +523,6 @@ def test_real_encrypted_backup_restore_preserves_host_fence_inventory_and_delive
     monkeypatch.setattr(c, 'DB', restored / 'shop.db')
     init_db()
     with sqlite3.connect(c.DB) as conn:
-        after = {table: conn.execute('SELECT * FROM ' + table).fetchall() for table in OBSERVER_TABLES}
+        after = {table: conn.execute('SELECT * FROM ' + table).fetchall() for table in OBSERVER_TABLES + ROLLOUT_TABLES}
         assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
     assert after == before

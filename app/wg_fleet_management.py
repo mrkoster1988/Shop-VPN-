@@ -18,12 +18,15 @@ from . import wg_fleet_endpoints as endpoints
 from . import wg_fleet_readiness as readiness
 from . import wg_fleet_topology as topology
 from . import wg_observer_hosts as observer_hosts
+from . import wg_observer_releases as observer_releases
 from .db import db
 from .security import admin
 
 router = APIRouter(prefix='/api/admin/wg-fleet')
 HOST_MUTATIONS = frozenset(('observer_host_enroll', 'observer_host_revoke',
-                           'observer_host_jobs', 'observer_host_cancel'))
+                           'observer_host_jobs', 'observer_host_cancel',
+                           'observer_host_batch_cancel'))
+HOST_PLAN = 'observer_host_plan'
 MUTATIONS = frozenset(('create','update','check','state','drain','retry','policy','probe_enroll','probe_revoke',
                        'endpoint_update','endpoint_probe_enroll','endpoint_probe_revoke')) | HOST_MUTATIONS
 DEVELOPER_ACTIONS = MUTATIONS | {'probe_setup','endpoint_probe_setup'}
@@ -158,7 +161,7 @@ def snapshot(conn, *, developer=False):
     return {'nodes': nodes, 'operations': operations, 'policy': fleet.policy(conn),
             'observer_hosts': observer_hosts.snapshot(conn),
             'capabilities': {'drain_plan': True, 'standby_separation': True, 'topology': True,
-                             'observer_hosts': True}}
+                             'observer_hosts': True, 'observer_host_rollouts': True}}
 
 
 def _node(conn, sid, developer=True):
@@ -319,6 +322,9 @@ def _cached_response(conn, data, fingerprint, cached):
                         if host['id'] == data.payload.get('id')), None)
         if current is not None:
             result['host'] = current
+        if 'batch' in result:
+            result['batch'] = observer_hosts.batch_snapshot(
+                conn, data.payload['id'], result['batch']['id'])
         return result
     if data.action in ('endpoint_probe_enroll','endpoint_probe_revoke'):
         from . import wg_fleet_endpoint_probes
@@ -437,13 +443,14 @@ def _update(conn, payload):
     return {'node':_node(conn,row['id'])}
 
 
-def _execute(conn, action, payload):
+def _execute(conn, action, payload, *, actor=None, release_check=None):
     if action=='snapshot':
         return snapshot(conn,developer=True)
-    if action in HOST_MUTATIONS:
+    if action in HOST_MUTATIONS or action == HOST_PLAN:
         if action == 'observer_host_enroll':
             _probe_tls()
-        return observer_hosts.execute(conn, action, payload)
+        return observer_hosts.execute(conn, action, payload, actor=actor,
+                                      release_check=release_check)
     if action=='create':
         return _create(conn,payload)
     if action=='update':
@@ -517,12 +524,38 @@ def _execute(conn, action, payload):
 async def command(data, actor, *, developer):
     if data.action in DEVELOPER_ACTIONS and not developer:
         raise HTTPException(403, 'Управление узлами доступно разработчику.')
-    if data.action not in MUTATIONS | {'snapshot','migration','drain_plan','probe_setup','endpoint_probe_setup'}:
+    if data.action not in MUTATIONS | {'snapshot','migration','drain_plan','probe_setup','endpoint_probe_setup',HOST_PLAN}:
         raise HTTPException(422, 'Неизвестное действие.')
     if data.action in MUTATIONS and data.request_id is None:
         raise HTTPException(422, 'Для действия требуется request_id UUID.')
     fingerprint = hashlib.sha256(json.dumps([data.action,data.payload],sort_keys=True,separators=(',',':')).encode()).hexdigest()
     rid = str(data.request_id) if data.request_id else None
+    release_check = None
+    if data.action == HOST_PLAN or (data.action == 'observer_host_jobs' and 'plan_token' in data.payload):
+        # The catalogue is remote I/O: do not hold either the SQLite write lock
+        # or the fleet reconciliation lock while waiting. A lost-ACK retry must
+        # return its receipt even after the plan expires or GitHub is offline.
+        with db() as conn:
+            conn.execute('BEGIN')
+            cached = conn.execute('SELECT fingerprint,response FROM wg_fleet_requests WHERE actor=? AND request_id=?',
+                                  (actor,rid)).fetchone() if rid else None
+            if cached:
+                return _cached_response(conn,data,fingerprint,cached)
+            tag = observer_hosts.preflight(conn,data.action,data.payload,actor)
+        if tag is not None:
+            try:
+                release_check = await observer_releases.check(tag)
+            except HTTPException:
+                # A parallel worker may have accepted this exact request while
+                # the catalogue was being read. Its receipt remains decisive.
+                if rid:
+                    with db() as conn:
+                        conn.execute('BEGIN')
+                        cached = conn.execute('SELECT fingerprint,response FROM wg_fleet_requests WHERE actor=? AND request_id=?',
+                                              (actor,rid)).fetchone()
+                        if cached:
+                            return _cached_response(conn,data,fingerprint,cached)
+                raise
     async with service.lock:
         with db() as conn:
             # A receipt must be checked against one consistent registration;
@@ -556,7 +589,7 @@ async def command(data, actor, *, developer):
                         raise HTTPException(409,'Настройки сервера изменились во время проверки.')
                     result = {'node':_node(conn,check['id'])}
                 else:
-                    result = _execute(conn,data.action,data.payload)
+                    result = _execute(conn,data.action,data.payload,actor=actor,release_check=release_check)
                 if data.action in MUTATIONS:
                     conn.execute('INSERT INTO wg_fleet_requests VALUES (?,?,?,?,?)', (actor,rid,fingerprint,_stored_response(data.action,result),int(time.time())))
                     target = data.payload.get('id') or result.get('node',{}).get('id')
@@ -577,6 +610,19 @@ async def get_fleet(actor=Depends(admin)):
 async def local_command(data: Command, response: Response, actor=Depends(admin)):
     response.headers['Cache-Control'] = 'private, no-store'
     return await command(data,'shop:'+str(actor.get('id','owner')),developer=actor.get('role')=='owner')
+
+
+class ObserverPlanRequest(BaseModel):
+    model_config = {'extra': 'forbid'}
+    payload: dict
+
+
+@router.post('/observer-host-plan')
+async def local_observer_plan(data: ObserverPlanRequest, response: Response, actor=Depends(admin)):
+    """A dedicated read route keeps the general commands endpoint owner-only."""
+    response.headers['Cache-Control'] = 'private, no-store'
+    return await command(Command(action=HOST_PLAN,payload=data.payload),
+                         'shop:'+str(actor.get('id','owner')),developer=actor.get('role')=='owner')
 
 
 @router.post('/bridge')

@@ -29,7 +29,8 @@ MAX_JOBS = 100
 FRESH_SECONDS = 180
 MAX_INTEGER = 2**63 - 1
 ACTIONS = frozenset({'observer_host_enroll', 'observer_host_revoke',
-                     'observer_host_jobs', 'observer_host_cancel'})
+                     'observer_host_jobs', 'observer_host_cancel',
+                     'observer_host_plan', 'observer_host_batch_cancel'})
 RESULT_ERRORS = frozenset({
     'local_configuration_invalid', 'installation_changed', 'assignment_changed',
     'release_unavailable', 'release_invalid', 'downgrade_refused', 'install_failed',
@@ -41,6 +42,7 @@ JOB_ACTIONS = frozenset({'install', 'upgrade', 'recover'})
 ACTION_STATUS = {'install': 'prepared', 'upgrade': 'installed', 'recover': 'recovery_required'}
 RESULT_STATES = frozenset({'succeeded', 'failed', 'interrupted'})
 OUTSTANDING = ('queued', 'delivered')
+JOB_STATES = (*OUTSTANDING, 'succeeded', 'failed', 'interrupted', 'cancelled', 'unconfirmed')
 BASE_BINDING = frozenset({'server_id', 'server_version', 'probe_id', 'generation'})
 ENDPOINT_BINDING = BASE_BINDING | {'endpoint_id', 'endpoint_version'}
 INSTALLATION_FIELDS = frozenset({
@@ -181,6 +183,22 @@ def create_schema(conn):
             ON wg_observer_jobs(host_id,state,created)""",
         """CREATE INDEX IF NOT EXISTS wg_observer_job_history
             ON wg_observer_jobs(host_id,created) WHERE state NOT IN ('queued','delivered')""",
+        """CREATE TABLE IF NOT EXISTS wg_observer_batches (
+            id TEXT PRIMARY KEY,host_id TEXT NOT NULL REFERENCES wg_observer_hosts(id),
+            generation INTEGER NOT NULL CHECK(generation>0),version INTEGER NOT NULL CHECK(version>0),
+            state TEXT NOT NULL CHECK(state IN ('active','paused','finished')),
+            action TEXT NOT NULL CHECK(action IN ('install','upgrade','recover')),release TEXT,
+            created INTEGER NOT NULL,updated INTEGER NOT NULL,stop_job_id TEXT REFERENCES wg_observer_jobs(id),
+            stop_reason TEXT CHECK(stop_reason IN ('failed','interrupted','unconfirmed','cancelled','host_revoked','generation_changed')),
+            release_check TEXT)""",
+        """CREATE TABLE IF NOT EXISTS wg_observer_batch_jobs (
+            job_id TEXT PRIMARY KEY REFERENCES wg_observer_jobs(id),
+            batch_id TEXT NOT NULL REFERENCES wg_observer_batches(id),
+            ordinal INTEGER NOT NULL CHECK(ordinal>=0 AND ordinal<64),UNIQUE(batch_id,ordinal))""",
+        """CREATE INDEX IF NOT EXISTS wg_observer_batch_queue
+            ON wg_observer_batches(host_id,state,created)""",
+        """CREATE INDEX IF NOT EXISTS wg_observer_batch_history
+            ON wg_observer_batches(host_id,created) WHERE state='finished'""",
     )
     for statement in statements:
         conn.execute(statement)
@@ -248,6 +266,83 @@ def _job_public(row):
     return {key: row[key] for key in JOB_PUBLIC}
 
 
+def _batch_public(conn, row):
+    jobs = conn.execute("""SELECT j.id,j.state FROM wg_observer_batch_jobs m
+        JOIN wg_observer_jobs j ON j.id=m.job_id WHERE m.batch_id=? ORDER BY m.ordinal""", (row['id'],)).fetchall()
+    counts = dict.fromkeys(JOB_STATES, 0)
+    for job in jobs:
+        counts[job['state']] += 1
+    return {key: row[key] for key in ('id', 'generation', 'version', 'state', 'action', 'release',
+                                    'created', 'updated', 'stop_job_id', 'stop_reason')} | {
+        'job_ids': [job['id'] for job in jobs], 'counts': counts,
+        'release_check': json.loads(row['release_check']) if row['release_check'] else None,
+        'commit_pinned': False,
+    }
+
+
+def batch_snapshot(conn, host_id, batch_id):
+    """Fetch current history independently of the bounded host projection."""
+    row = conn.execute('SELECT * FROM wg_observer_batches WHERE host_id=? AND id=?',
+                       (host_id, batch_id)).fetchone()
+    if row is None:
+        _reject('batch_missing', 404)
+    return _batch_public(conn, row)
+
+
+def _batches(conn, host_id):
+    rows = conn.execute("""SELECT * FROM wg_observer_batches WHERE host_id=?
+        AND state IN ('active','paused') ORDER BY created DESC,rowid DESC""", (host_id,)).fetchall()
+    if len(rows) < MAX_JOBS:
+        rows += conn.execute("""SELECT * FROM wg_observer_batches WHERE host_id=? AND state='finished'
+            ORDER BY created DESC,rowid DESC LIMIT ?""", (host_id, MAX_JOBS - len(rows))).fetchall()
+    return [_batch_public(conn, row) for row in rows]
+
+
+def _sync_batch(conn, batch_id, now, *, reason=None, job_id=None):
+    """Called once per real transition, never for replayed terminal receipts."""
+    row = conn.execute('SELECT * FROM wg_observer_batches WHERE id=?', (batch_id,)).fetchone()
+    if row is None:
+        return
+    counts = _batch_public(conn, row)['counts']
+    first_reason = row['stop_reason'] or reason
+    first_job = row['stop_job_id'] if row['stop_reason'] else job_id
+    if not counts['queued'] and not counts['delivered']:
+        state = 'finished'
+    elif counts['queued'] and (row['state'] == 'paused' or first_reason in ('failed', 'interrupted', 'unconfirmed')):
+        state = 'paused'
+    else:
+        state = 'active'
+    conn.execute("""UPDATE wg_observer_batches SET version=version+1,state=?,updated=?,
+        stop_reason=?,stop_job_id=? WHERE id=?""", (state, now, first_reason, first_job, batch_id))
+
+
+def _job_batch_changed(conn, job_id, now, *, reason=None):
+    row = conn.execute('SELECT batch_id FROM wg_observer_batch_jobs WHERE job_id=?', (job_id,)).fetchone()
+    if row:
+        _sync_batch(conn, row['batch_id'], now, reason=reason, job_id=job_id if reason else None)
+
+
+def _checked_batch(conn, host, payload):
+    bid = _uuid(payload['batch_id'])
+    row = conn.execute('SELECT * FROM wg_observer_batches WHERE host_id=? AND id=?', (host['id'], bid)).fetchone()
+    if row is None:
+        _reject('batch_missing', 404)
+    if row['version'] != _integer(payload['batch_version']) or row['generation'] != host['generation']:
+        _reject('batch_changed')
+    return row
+
+
+def _cancel_batch(conn, host, payload, now):
+    batch = _checked_batch(conn, host, payload)
+    changed = conn.execute("""UPDATE wg_observer_jobs SET state='cancelled',updated=? WHERE state='queued'
+        AND id IN (SELECT job_id FROM wg_observer_batch_jobs WHERE batch_id=?)""", (now, batch['id'])).rowcount
+    if changed:
+        _sync_batch(conn, batch['id'], now, reason='cancelled')
+        conn.execute('UPDATE wg_observer_hosts SET version=version+1,updated=? WHERE id=?', (now, host['id']))
+    return {'host': _host_public(conn, _host(conn, host['id']), _Bindings(conn), now),
+            'batch': batch_snapshot(conn, host['id'], batch['id'])}
+
+
 def _installation_public(row, bindings):
     binding = json.loads(row['binding'])
     status, _ = bindings.current(row['kind'], binding)
@@ -279,6 +374,7 @@ def _host_public(conn, row, bindings, now):
         'online': row['status'] == 'active' and _fresh(row['last_seen'], now),
         'installations': [_installation_public(item, bindings) for item in installations],
         'jobs': [_job_public(item) for item in jobs],
+        'batches': _batches(conn, row['id']),
     }
 
 
@@ -339,11 +435,16 @@ def _checked_host(conn, payload, *, active=True):
     return host
 
 
-def _invalidate_jobs(conn, host_id, now):
+def _invalidate_jobs(conn, host_id, now, *, reason='host_revoked'):
+    affected = conn.execute("""SELECT DISTINCT m.batch_id FROM wg_observer_batch_jobs m
+        JOIN wg_observer_jobs j ON j.id=m.job_id WHERE j.host_id=? AND j.state IN ('queued','delivered')""",
+        (host_id,)).fetchall()
     conn.execute("""UPDATE wg_observer_jobs SET state='cancelled',error_code=NULL,updated=?
         WHERE host_id=? AND state='queued'""", (now, host_id))
     conn.execute("""UPDATE wg_observer_jobs SET state='unconfirmed',error_code='result_unconfirmed',updated=?
         WHERE host_id=? AND state='delivered'""", (now, host_id))
+    for row in affected:
+        _sync_batch(conn, row['batch_id'], now, reason=reason)
 
 
 def _enroll(conn, payload, now):
@@ -353,7 +454,7 @@ def _enroll(conn, payload, now):
     name, token = _name(payload['name']), secrets.token_urlsafe(48)
     if 'id' in payload:
         before = _checked_host(conn, payload, active=False)
-        _invalidate_jobs(conn, before['id'], now)
+        _invalidate_jobs(conn, before['id'], now, reason='generation_changed')
         conn.execute("""UPDATE wg_observer_hosts SET name=?,version=version+1,generation=generation+1,
             status='active',token_hash=?,updated=?,last_seen=NULL,last_sequence=0,request_hash=NULL,response=NULL
             WHERE id=?""", (name, hashlib.sha256(token.encode()).hexdigest(), now, before['id']))
@@ -370,7 +471,7 @@ def _enroll(conn, payload, now):
             'host_setup': _setup(row)}
 
 
-def _queue(conn, host, items, now):
+def _prepare_queue(conn, host, items, now):
     if not isinstance(items, list) or not 1 <= len(items) <= MAX_BATCH:
         _reject('invalid', 422)
     pending = conn.execute("""SELECT count(*) FROM wg_observer_jobs
@@ -406,31 +507,64 @@ def _queue(conn, host, items, now):
                 AND state IN ('queued','delivered')""", (host['id'], iid)).fetchone():
             _reject('busy')
         prepared.append((iid, item['action'], release, row['fingerprint'], row['kind'], row['binding']))
+    return prepared
+
+
+def _queue(conn, host, items, now, *, reviewed=False, release_check=None):
+    prepared = _prepare_queue(conn, host, items, now)
+    batch_id = None
+    if reviewed:
+        batch_id = str(uuid.uuid4())
+        conn.execute("""INSERT INTO wg_observer_batches
+            (id,host_id,generation,version,state,action,release,created,updated,release_check)
+            VALUES (?,?,?,1,'active',?,?,?,?,?)""", (batch_id, host['id'], host['generation'],
+            prepared[0][1], prepared[0][2], now, now, _json(release_check) if release_check is not None else None))
     jobs = []
-    for iid, action, release, fingerprint, kind, binding in prepared:
+    for position, (iid, action, release, fingerprint, kind, binding) in enumerate(prepared):
         jid = str(uuid.uuid4())
         conn.execute("""INSERT INTO wg_observer_jobs(id,host_id,generation,installation_id,action,release,
             fingerprint,kind,binding,state,created,updated) VALUES (?,?,?,?,?,?,?,?,?,'queued',?,?)""",
             (jid, host['id'], host['generation'], iid, action, release, fingerprint, kind, binding, now, now))
+        if batch_id:
+            conn.execute('INSERT INTO wg_observer_batch_jobs(job_id,batch_id,ordinal) VALUES (?,?,?)',
+                         (jid, batch_id, position))
         jobs.append(_job_public(conn.execute('SELECT * FROM wg_observer_jobs WHERE id=?', (jid,)).fetchone()))
     conn.execute('UPDATE wg_observer_hosts SET version=version+1,updated=? WHERE id=?', (now, host['id']))
-    return {'host': _host_public(conn, _host(conn, host['id']), bindings, now), 'jobs': jobs}
+    result = {'host': _host_public(conn, _host(conn, host['id']), _Bindings(conn), now), 'jobs': jobs}
+    if batch_id:
+        result['batch'] = batch_snapshot(conn, host['id'], batch_id)
+    return result
 
 
-def execute(conn, action, payload):
+def preflight(conn, action, payload, actor):
+    from . import wg_observer_host_plan as plans
+    return plans.preflight(conn, action, payload, actor)
+
+
+def execute(conn, action, payload, *, actor=None, release_check=None):
     """Management authorization and request UUID receipts belong to the caller."""
     if not isinstance(action, str) or action not in ACTIONS:
         _reject('invalid', 422)
+    if action == 'observer_host_plan':
+        from . import wg_observer_host_plan as plans
+        return plans.build(conn, payload, actor, release_check)
     with _atomic(conn):
         now = int(time.time())
         if action == 'observer_host_enroll':
             return _enroll(conn, payload, now)
         required = {'id', 'version'} | ({'items'} if action == 'observer_host_jobs'
+                                       else {'batch_id', 'batch_version'} if action == 'observer_host_batch_cancel'
                                        else {'job_id'} if action == 'observer_host_cancel' else set())
-        _fields(payload, required)
+        _fields(payload, required, {'plan_token'} if action == 'observer_host_jobs' else ())
+        reviewed = action == 'observer_host_jobs' and 'plan_token' in payload
+        if reviewed:
+            from . import wg_observer_host_plan as plans
+            plans.verify(conn, payload, actor, release_check)
         host = _checked_host(conn, payload, active=action != 'observer_host_revoke')
         if action == 'observer_host_jobs':
-            return _queue(conn, host, payload['items'], now)
+            return _queue(conn, host, payload['items'], now, reviewed=reviewed, release_check=release_check)
+        if action == 'observer_host_batch_cancel':
+            return _cancel_batch(conn, host, payload, now)
         if action == 'observer_host_revoke':
             _invalidate_jobs(conn, host['id'], now)
             conn.execute('UPDATE wg_observer_installations SET owner_key=NULL WHERE host_id=?', (host['id'],))
@@ -447,6 +581,7 @@ def execute(conn, action, payload):
             if row['state'] != 'queued':
                 _reject('already_delivered')
             conn.execute("UPDATE wg_observer_jobs SET state='cancelled',updated=? WHERE id=?", (now, jid))
+            _job_batch_changed(conn, jid, now)
             conn.execute('UPDATE wg_observer_hosts SET version=version+1,updated=? WHERE id=?', (now, host['id']))
         return {'host': _host_public(conn, _host(conn, host['id']), _Bindings(conn), now),
                 'job': _job_public(conn.execute('SELECT * FROM wg_observer_jobs WHERE id=?', (jid,)).fetchone())}
@@ -597,6 +732,8 @@ def _ack(conn, host, receipt, now):
     elif row['state'] == 'delivered':
         conn.execute('UPDATE wg_observer_jobs SET state=?,error_code=?,updated=? WHERE id=?',
                      (receipt['state'], receipt['error_code'], now, row['id']))
+        _job_batch_changed(conn, row['id'], now,
+                           reason=receipt['state'] if receipt['state'] in ('failed', 'interrupted') else None)
     else:
         _reject('poll_rejected')
     return row['id']
@@ -612,6 +749,10 @@ def _deliver(conn, host, bindings, now):
     queued = conn.execute("""SELECT * FROM wg_observer_jobs WHERE host_id=? AND state='queued'
         ORDER BY created,rowid LIMIT ?""", (host['id'], MAX_JOBS)).fetchall()
     for job in queued:
+        batch = conn.execute("""SELECT b.state FROM wg_observer_batches b
+            JOIN wg_observer_batch_jobs m ON m.batch_id=b.id WHERE m.job_id=?""", (job['id'],)).fetchone()
+        if batch and batch['state'] != 'active':
+            continue
         item = conn.execute('SELECT * FROM wg_observer_installations WHERE host_id=? AND id=?',
                             (host['id'], job['installation_id'])).fetchone()
         error = None
@@ -626,6 +767,7 @@ def _deliver(conn, host, bindings, now):
         if error:
             conn.execute("UPDATE wg_observer_jobs SET state='failed',error_code=?,updated=? WHERE id=?",
                          (error, now, job['id']))
+            _job_batch_changed(conn, job['id'], now, reason='failed')
             continue
         delivery = _job_public(job) | {
             'state': 'delivered', 'updated': now, 'fingerprint': job['fingerprint'],
@@ -634,6 +776,7 @@ def _deliver(conn, host, bindings, now):
         }
         conn.execute("UPDATE wg_observer_jobs SET state='delivered',updated=?,delivery=? WHERE id=?",
                      (now, _json(delivery), job['id']))
+        _job_batch_changed(conn, job['id'], now)
         return delivery
     return None
 

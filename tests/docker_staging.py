@@ -42,6 +42,7 @@ WG_FLEET_EMPTY_TABLES=frozenset({
     'wg_fleet_endpoint_probe_tokens','wg_fleet_endpoint_health',
     'wg_fleet_topology','sqlite_sequence',
     'wg_observer_hosts','wg_observer_installations','wg_observer_jobs',
+    'wg_observer_batches','wg_observer_batch_jobs',
 })
 WG_FLEET_NEW_TABLES=WG_FLEET_EMPTY_TABLES|{'wg_fleet_policy','wg_fleet_resilience_policy'}
 WG_FLEET_POLICY_COLUMNS=['id','enabled','standby_count','version','updated']

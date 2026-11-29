@@ -19,7 +19,7 @@ import time
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
-VERSION = 'v2.036'
+VERSION = 'v2.037'
 
 
 def run(args, **kwargs):

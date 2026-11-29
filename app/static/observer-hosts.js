@@ -3,6 +3,16 @@
 window.pushokObserverHosts = (() => {
   const messages = {
     wg_observer_host_upgrade_required:'Обновите Shop до 2.036 или новее для управления хостами наблюдателей.',
+    wg_observer_host_rollout_upgrade_required:'Обновите Shop до 2.037 или новее для проверяемых пакетов заданий.',
+    wg_observer_host_plan_invalid:'Shop не подтвердил план. Проверьте задания заново.',
+    wg_observer_host_plan_expired:'Срок плана истёк. Проверьте задания заново.',
+    wg_observer_host_plan_changed:'Параметры хоста, установок или выпуска изменились. Получите новый план.',
+    wg_observer_host_plan_not_ready:'План пока нельзя выполнить. Обновите список и устраните причины.',
+    wg_observer_host_release_unavailable:'Каталог выпусков недоступен. Проверка не завершена; задания не созданы.',
+    wg_observer_host_release_invalid:'Каталог не подтвердил этот стабильный выпуск. Проверьте его тег.',
+    wg_observer_host_release_rate_limited:'Каталог временно ограничил запросы. Повторите проверку позже.',
+    wg_observer_host_batch_missing:'Пакет не найден. Обновите список.',
+    wg_observer_host_batch_changed:'Пакет уже изменился. Проверьте его актуальный остаток и откройте отмену заново.',
     wg_observer_host_invalid:'Проверьте имя хоста и параметры задания.',
     wg_observer_host_missing:'Хост больше не найден. Обновите список.',
     wg_observer_host_changed:'Доступ или очередь хоста уже изменились. Обновите список и проверьте действие заново.',
@@ -24,6 +34,9 @@ window.pushokObserverHosts = (() => {
   const bindingStates={current:'Регистрация актуальна',changed:'Регистрация изменилась',revoked:'Регистрация отозвана',missing:'Регистрация не найдена'};
   const actions={install:'Установка',upgrade:'Обновление',recover:'Восстановление'};
   const actionStates={install:'prepared',upgrade:'installed',recover:'recovery_required'};
+  const batchStates={active:'Выполняется',paused:'Приостановлен',finished:'Завершён'};
+  const batchStops={failed:'Задание завершилось ошибкой',interrupted:'Выполнение задания прервано',unconfirmed:'Результат задания не подтверждён',cancelled:'Оставшиеся задания отменены',host_revoked:'Доступ агента отозван',generation_changed:'Доступ агента заменён'};
+  const releasePrefix='https://github.com/mrkoster1988/Shop-VPN-/releases/tag/';
   const id=value=>typeof value==='string'&&/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(value);
   const uuid=value=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
   const positive=value=>Number.isSafeInteger(value)&&value>0;
@@ -39,14 +52,48 @@ window.pushokObserverHosts = (() => {
   function note(text){return el('p',text,'oh-note');}
   function feedback(){const node=el('p','','oh-feedback');node.setAttribute('role','status');node.setAttribute('aria-live','polite');return node;}
   function fact(title,value){const cell=el('div');cell.append(el('dt',title),el('dd',value));return cell;}
+  function checkedRelease(value,tag){
+    if(tag===null){if(value!==null)throw new Error(messages.wg_observer_host_plan_invalid);return null;}
+    if(!release(tag)||!value||value.tag!==tag||typeof value.commit!=='string'||!/^[0-9a-f]{40}$/.test(value.commit)||!positive(value.published_at)||!positive(value.checked_at)||value.url!==releasePrefix+tag)throw new Error(messages.wg_observer_host_plan_invalid);
+    return {tag,commit:value.commit,published_at:value.published_at,checked_at:value.checked_at,url:value.url};
+  }
+  function checkedBatch(value){
+    if(!value||!uuid(value.id)||!positive(value.generation)||!positive(value.version)||!Object.hasOwn(batchStates,value.state)||!Object.hasOwn(actions,value.action)||value.commit_pinned!==false||!positive(value.created)||!positive(value.updated)||!(value.stop_job_id===null||uuid(value.stop_job_id))||!(value.stop_reason===null||Object.hasOwn(batchStops,value.stop_reason))||!Array.isArray(value.job_ids)||value.job_ids.length<1||value.job_ids.length>64||!value.job_ids.every(uuid)||new Set(value.job_ids).size!==value.job_ids.length)throw new Error(unknown);
+    const counts={};for(const key of Object.keys(jobStates)){if(!Number.isSafeInteger(value.counts?.[key])||value.counts[key]<0)throw new Error(unknown);counts[key]=value.counts[key];}
+    if(Object.values(counts).reduce((sum,n)=>sum+n,0)!==value.job_ids.length||(value.action==='recover'?value.release!==null:!release(value.release)))throw new Error(unknown);
+    let evidence;try{evidence=checkedRelease(value.release_check,value.release);}catch{throw new Error(unknown);}
+    return {id:value.id,generation:value.generation,version:value.version,state:value.state,action:value.action,release:value.release,created:value.created,updated:value.updated,stop_job_id:value.stop_job_id,stop_reason:value.stop_reason,job_ids:[...value.job_ids],counts,release_check:evidence,commit_pinned:false};
+  }
+  function batches(row){if(!Array.isArray(row?.batches))return [];return row.batches.flatMap(value=>{try{return [checkedBatch(value)];}catch{return [];}});}
+  function inputItem(value){
+    if(!value||!id(value.installation_id)||!fingerprint(value.fingerprint)||!Object.hasOwn(actions,value.action)||(value.action==='recover'?Object.hasOwn(value,'release'):!release(value.release))||Object.keys(value).some(key=>!['installation_id','fingerprint','action','release'].includes(key)))throw new Error(messages.wg_observer_host_plan_invalid);
+    return {installation_id:value.installation_id,fingerprint:value.fingerprint,action:value.action,...(value.action==='recover'?{}:{release:value.release})};
+  }
+  function checkedPlan(result,payload){
+    const value=result?.plan,host=result?.host;
+    if(!hostValid(host)||host.id!==payload.id||host.version!==payload.version||!value||value.schema_version!==1||value.host_id!==host.id||value.host_version!==host.version||value.host_generation!==host.generation||value.read_only!==true||value.stop_on_failure!==true||value.can_start!==true||value.commit_pinned!==false||!positive(value.generated_at)||!positive(value.expires_at)||value.expires_at<=value.generated_at||value.expires_at-value.generated_at>180||Date.now()/1000>=value.expires_at||!Array.isArray(value.items)||value.items.length!==payload.items.length||typeof value.plan_token!=='string'||value.plan_token.length>2048||!/^[-_A-Za-z0-9]{32,}={0,2}$/.test(value.plan_token))throw new Error(messages.wg_observer_host_plan_invalid);
+    const items=value.items.map(inputItem);if(JSON.stringify(items)!==JSON.stringify(payload.items.map(inputItem)))throw new Error(messages.wg_observer_host_plan_invalid);
+    const evidence=checkedRelease(value.release_check,items[0].action==='recover'?null:items[0].release);
+    if(evidence&&(evidence.checked_at>value.generated_at||value.generated_at-evidence.checked_at>180))throw new Error(messages.wg_observer_host_plan_invalid);
+    return {host,plan:{host_id:host.id,host_version:host.version,host_generation:host.generation,generated_at:value.generated_at,expires_at:value.expires_at,items,release_check:evidence,plan_token:value.plan_token}};
+  }
+  function releaseEvidence(evidence){
+    if(!evidence)return note('Восстановление выполняется по локальному журналу. Проверка каталога выпусков для него не требуется.');
+    const box=el('section',undefined,'oh-release-check'),details=el('details'),facts=el('dl',undefined,'oh-facts'),link=el('a','Открыть выпуск в каталоге','oh-release-link');link.href=evidence.url;link.target='_blank';link.rel='noopener noreferrer';
+    facts.append(fact('Выпуск',evidence.tag),fact('Опубликован',when(evidence.published_at)),fact('Проверен',when(evidence.checked_at)));
+    details.append(el('summary','Сведения о проверке'),facts,el('p',evidence.commit,'oh-release-sha'),note('Это SHA каталога на момент проверки. Выполнение по этому SHA не закреплено: агент повторно разрешает тег перед установкой.'),link);
+    box.append(note('Выпуск найден в каталоге. Перед установкой агент проверит его заново.'),details);return box;
+  }
   function newerHost(before,after){
     if(!before)return after;
-    if(before.version!==after.version)return before.version>after.version?before:after;
-    if((before.last_seen||0)!==(after.last_seen||0))return (before.last_seen||0)>(after.last_seen||0)?before:after;
+    let chosen=after;
+    if(before.version!==after.version)chosen=before.version>after.version?before:after;
+    else if((before.last_seen||0)!==(after.last_seen||0))chosen=(before.last_seen||0)>(after.last_seen||0)?before:after;
     // Poll timestamps are seconds. Preserve an already observed delivery/result
     // when an earlier response with the same second arrives after a command ACK.
     const rank=state=>state==='queued'?0:state==='delivered'?1:2;
-    return {...after,jobs:after.jobs.map(job=>{const previous=before.jobs.find(item=>item.id===job.id);return previous&&((previous.updated||0)>(job.updated||0)||rank(previous.state)>rank(job.state))?previous:job;})};
+    const known=new Map([...batches(before),...batches(after)].map(batch=>[batch.id,batch]));for(const batch of batches(before))if(batch.version>(known.get(batch.id)?.version||0))known.set(batch.id,batch);
+    return {...chosen,jobs:chosen.jobs.map(job=>{const previous=before.jobs.find(item=>item.id===job.id);return previous&&((previous.updated||0)>(job.updated||0)||rank(previous.state)>rank(job.state))?previous:job;}),batches:batches(chosen).map(batch=>known.get(batch.id))};
   }
 
   function checkedEnrollment(result,payload,pollUrl){
@@ -59,7 +106,7 @@ window.pushokObserverHosts = (() => {
   }
 
   function mount({api,canManage,alive,pollUrl,theme='mini'}){
-    let disposed=false,supported=false,snapshotHealthy=true,timer=null,secret=null,newEditor=null;
+    let disposed=false,supported=false,rolloutsSupported=false,snapshotHealthy=true,timer=null,secret=null,newEditor=null;
     const hosts=new Map(),cards=new Map(),accepted=new Map();
     const box=el('details',undefined,'observer-hosts');box.dataset.theme=theme;
     const summary=el('summary'),title=el('span','Хосты наблюдателей'),total=el('span','', 'oh-count');summary.append(title,total);
@@ -68,6 +115,7 @@ window.pushokObserverHosts = (() => {
     content.append(note('Агент управляет только заранее подготовленными локальными установками наблюдателей. Его связь с Shop и результаты заданий не подтверждают работу трафика WireGuard.'),availability,toolbar,newSlot,list,empty);box.append(summary,content);
     const active=()=>!disposed&&alive()&&box.isConnected;
     const writable=()=>active()&&supported&&canManage;
+    const reviewable=()=>active()&&supported&&rolloutsSupported;
     const current=host=>hosts.get(host.id);
     function clearSecret(){if(!secret)return;secret.input.value='';secret.template.textContent='';secret.panel.remove();secret=null;}
     function acceptHost(row){if(!hostValid(row))throw new Error(unknown);const chosen=newerHost(hosts.get(row.id),row);hosts.set(row.id,chosen);accepted.set(row.id,chosen);paintHosts();}
@@ -91,11 +139,11 @@ window.pushokObserverHosts = (() => {
       const form=el('form',undefined,'oh-form'),heading=el('h4',titleText),body=el('div',undefined,'oh-form-body'),controls=el('div',undefined,'oh-actions'),status=feedback(),submit=button(submitText),cancel=button('Закрыть');submit.type='submit';controls.append(submit,cancel);form.append(heading,body,controls,status);slot.replaceChildren(form);
       let pending=null,busy=false,dead=false,onClose=()=>{};
       const valid=()=>!dead&&active()&&form.isConnected;
-      const state={form,body,submit,cancel,status,get pending(){return pending!==null;},get busy(){return busy;},onClose:fn=>{onClose=fn;},dispose(){dead=true;pending=null;form.querySelectorAll('input[type=password]').forEach(input=>{input.value='';});},check:()=>{},refresh:()=>{}};
+      const state={form,body,submit,cancel,status,valid,permitted:()=>true,rejected:()=>{},get pending(){return pending!==null;},get busy(){return busy;},onClose:fn=>{onClose=fn;},dispose(){dead=true;pending=null;form.querySelectorAll('input[type=password]').forEach(input=>{input.value='';});},check:()=>{},refresh:()=>{}};
       cancel.onclick=()=>{if(busy||pending)return;state.dispose();slot.replaceChildren();onClose();};
       function freeze(on){body.querySelectorAll('input,select,button').forEach(node=>{node.disabled=on;});cancel.disabled=on;}
       state.send=async(action,payload,validate,done)=>{
-        if(!valid()||!writable()||busy)return;
+        if(!valid()||!writable()||!state.permitted()||busy)return;
         if(!pending)pending={action,request_id:crypto.randomUUID(),payload:JSON.parse(JSON.stringify(payload))};
         busy=true;freeze(true);submit.disabled=true;status.textContent='Ожидаем подтверждения Shop…';
         try{
@@ -105,10 +153,10 @@ window.pushokObserverHosts = (() => {
           pending=null;busy=false;freeze(false);status.textContent='';done(checked);
         }catch(error){
           if(!valid())return;
-          const known=messages[error?.message]||Object.values(messages).find(message=>message===error?.message);
-          if(known){pending=null;freeze(false);status.textContent=known;submit.textContent=submitText;}
+          const code=Object.keys(messages).find(key=>key===error?.message||messages[key]===error?.message),known=messages[code];
+          if(known){pending=null;freeze(false);status.textContent=known;submit.textContent=submitText;state.rejected(code);}
           else {status.textContent=unknown;submit.textContent='Повторить тот же запрос';}
-        }finally{busy=false;if(valid()){submit.disabled=!writable();if(!pending)state.check();}}
+        }finally{busy=false;if(valid()){submit.disabled=!writable()||!state.permitted();if(!pending)state.check();}}
       };
       form.onsubmit=event=>event.preventDefault();return state;
     }
@@ -149,30 +197,88 @@ window.pushokObserverHosts = (() => {
     }
 
     function queueForm(card,selectedId){
-      if(!writable()||card.editor?.pending)return;card.editor?.dispose();
+      if(!reviewable()||card.editor?.pending)return;card.editor?.dispose();
       const e=editor(card.slot,'Задания для хоста','Поставить в очередь');card.editor=e;
       const select=el('select'),tag=el('input'),checks=el('div',undefined,'oh-selection'),selectionStatus=note(''),review=el('section',undefined,'oh-review'),preview=button('Проверить выбранные задания'),choose=button('Выбрать доступные (до 64)'),fields=el('div',undefined,'oh-fields'),checkInputs=new Map();
       for(const [value,text] of Object.entries(actions)){const option=el('option',text);option.value=value;select.append(option);}const chosen=card.row.installations.find(item=>item.id===selectedId)||card.row.installations.find(item=>eligible(card.row,item));select.value=chosen?.status==='installed'?'upgrade':chosen?.status==='recovery_required'?'recover':'install';
-      tag.type='text';tag.placeholder='v2.035';tag.maxLength=40;tag.autocomplete='off';const releaseField=field('Стабильный релиз Shop',tag);fields.append(field('Действие',select),releaseField);
+      tag.type='text';tag.placeholder='v2.036';tag.maxLength=40;tag.autocomplete='off';const releaseField=field('Стабильный релиз Shop',tag);fields.append(field('Действие',select),releaseField);
       for(const item of card.row.installations){if(!id(item.id))continue;const input=el('input');input.type='checkbox';input.value=item.id;input.checked=item.id===selectedId;const label=el('label',undefined,'oh-choice'),text=el('span',safeText(item.name,item.id)),why=el('small');label.append(input,text,why);checks.append(label);checkInputs.set(item.id,{input,why});}
-      e.body.append(note('Один агент выполняет задания последовательно. Установка подходит для подготовленной проверки, обновление — для установленной, восстановление — для незавершённой локальной операции. Новые сетевые настройки здесь не создаются.'),fields,choose,checks,selectionStatus,preview,review);
-      let reviewed=null;
+      e.body.append(note('Один пакет содержит одно действие для выбранных установок этого хоста. Сначала Shop проверит параметры и доступность выпуска. Проверка плана не создаёт задания.'),fields,choose,checks,selectionStatus,preview,review);
+      if(!canManage)e.body.append(note('Вы можете проверить план. Запустить пакет может разработчик.'));e.submit.hidden=!canManage;e.permitted=()=>rolloutsSupported;
+      let reviewed=null,loading=false,epoch=0,expiryTimer=null;
+      const dispose=e.dispose;e.dispose=()=>{epoch++;clearTimeout(expiryTimer);if(reviewed)reviewed.plan_token='';reviewed=null;dispose();};
       const selected=()=>[...checkInputs].filter(([,value])=>value.input.checked).map(([key])=>card.row.installations.find(item=>item.id===key)).filter(Boolean);
-      function reviewCurrent(){return reviewed&&card.row.version===reviewed.version&&card.row.generation===reviewed.generation&&reviewed.items.every(item=>{const now=card.row.installations.find(row=>row.id===item.installation_id);return now&&now.fingerprint===item.fingerprint&&actionEligible(card.row,now,item.action);});}
-      function invalidate(message=''){reviewed=null;review.replaceChildren();e.submit.disabled=true;if(message)e.status.textContent=message;}
+      const inputs=()=>selected().map(item=>({installation_id:item.id,fingerprint:item.fingerprint,action:select.value,...(select.value==='recover'?{}:{release:tag.value.trim()})}));
+      function reviewCurrent(){return reviewable()&&reviewed&&Date.now()/1000<reviewed.expires_at&&card.row.version===reviewed.host_version&&card.row.generation===reviewed.host_generation&&JSON.stringify(inputs())===JSON.stringify(reviewed.items)&&reviewed.items.every(item=>{const now=card.row.installations.find(row=>row.id===item.installation_id);return now&&now.fingerprint===item.fingerprint&&actionEligible(card.row,now,item.action);});}
+      function invalidate(message=''){clearTimeout(expiryTimer);expiryTimer=null;if(reviewed)reviewed.plan_token='';reviewed=null;review.replaceChildren();e.submit.disabled=true;if(message)e.status.textContent=message;}
+      e.collapse=()=>{if(!e.pending){epoch++;invalidate();}};
+      e.rejected=code=>{if(code?.startsWith('wg_observer_host_plan_'))invalidate();};
       e.refresh=()=>{
-        if(e.pending||e.busy)return;
+        if(e.pending||e.busy){e.submit.disabled=e.busy||!writable()||!rolloutsSupported;return;}
+        if(loading){e.submit.disabled=true;return;}
         for(const [key,value] of checkInputs){const item=card.row.installations.find(row=>row.id===key);value.input.disabled=!item||!actionEligible(card.row,item,select.value);value.why.textContent=item?(eligible(card.row,item)&&item.status!==actionStates[select.value]?'Для этого действия нужно состояние «'+installStates[actionStates[select.value]]+'».':unavailable(card.row,item)):'Установка отсутствует в свежем списке';}
-        if(reviewed&&!reviewCurrent())invalidate('Состав, версия хоста или свежесть данных изменились. Проверьте задания заново.');
-        const count=selected().length;selectionStatus.textContent='Выбрано: '+count+' из 64 за один запрос.';choose.disabled=!writable();preview.disabled=!writable()||count<1||count>64||selected().some(item=>!actionEligible(card.row,item,select.value));releaseField.hidden=select.value==='recover';tag.required=select.value!=='recover';e.submit.disabled=!writable()||!reviewCurrent();
+        if(reviewed&&!reviewCurrent())invalidate(Date.now()/1000>=reviewed.expires_at?'Срок плана истёк. Проверьте задания заново.':'Состав, версия хоста или свежесть данных изменились. Проверьте задания заново.');
+        const count=selected().length;selectionStatus.textContent='Выбрано: '+count+' из 64 за один пакет.';choose.disabled=!reviewable();preview.disabled=!reviewable()||count<1||count>64||selected().some(item=>!actionEligible(card.row,item,select.value));releaseField.hidden=select.value==='recover';tag.required=select.value!=='recover';e.submit.disabled=!writable()||!reviewCurrent();
       };
       e.check=e.refresh;e.onClose(()=>{card.editor=null;card.paint(card.row);});
       checks.onchange=()=>{invalidate();e.refresh();};select.onchange=()=>{for(const [key,{input}] of checkInputs){const item=card.row.installations.find(row=>row.id===key);if(!item||!actionEligible(card.row,item,select.value))input.checked=false;}invalidate();e.refresh();};tag.oninput=()=>{invalidate();e.refresh();};
       choose.onclick=()=>{let count=0;for(const {input} of checkInputs.values()){input.checked=!input.disabled&&count++<64;}invalidate();e.refresh();};
-      preview.onclick=()=>{if(!writable()||e.pending||e.busy)return;const items=selected();if(!items.length||items.length>64||items.some(item=>!actionEligible(card.row,item,select.value))){invalidate('Выберите от 1 до 64 актуальных установок, подходящих для этого действия и не ожидающих других заданий.');return;}if(select.value!=='recover'&&!release(tag.value.trim())){invalidate('Укажите стабильный тег Shop, например v2.035.');return;}
-        reviewed={version:card.row.version,generation:card.row.generation,items:items.map(item=>({installation_id:item.id,fingerprint:item.fingerprint,action:select.value,...(select.value==='recover'?{}:{release:tag.value.trim()})}))};
-        const ul=el('ul');for(const item of items)ul.append(el('li',safeText(item.name,item.id)+' · '+actions[select.value]+(select.value==='recover'?'':' → '+tag.value.trim())));review.replaceChildren(el('h4','Будет поставлено в очередь: '+items.length),ul,note('Этот просмотр не запускает выполнение. Проверьте список и подтвердите постановку в очередь.'));e.status.textContent='';e.refresh();};
-      e.form.onsubmit=event=>{event.preventDefault();if(!e.pending){e.refresh();if(e.submit.disabled||!reviewed)return;}const payload={id:card.row.id,version:reviewed?.version,items:reviewed?.items};if(!e.pending&&new TextEncoder().encode(JSON.stringify({request_id:'00000000-0000-0000-0000-000000000000',payload})).length>16384){e.status.textContent='Размер запроса превышает лимит Shop. Выберите меньше установок.';return;}void e.send('observer_host_jobs',payload,result=>{if(!hostValid(result?.host)||result.host.id!==card.row.id||!Array.isArray(result.jobs)||result.jobs.length!==reviewed.items.length||new Set(result.jobs.map(job=>job.installation_id)).size!==reviewed.items.length||new Set(result.jobs.map(job=>job.id)).size!==reviewed.items.length||result.jobs.some(job=>!uuid(job.id)||!Object.hasOwn(jobStates,job.state)||!reviewed.items.some(item=>item.installation_id===job.installation_id&&item.action===job.action&&(item.release||null)===(job.release||null))))throw new Error(unknown);return result;},result=>{e.dispose();card.editor=null;card.slot.replaceChildren();acceptHost(result.host);card.history.open=true;card.status.textContent='Задания приняты в очередь: '+result.jobs.length+'. Состояние выполнения показано в очереди и истории.';});};e.refresh();card.paint(card.row);
+      preview.onclick=async()=>{
+        if(!reviewable()||e.pending||e.busy||loading)return;const items=selected();
+        if(!items.length||items.length>64||items.some(item=>!actionEligible(card.row,item,select.value))){invalidate('Выберите от 1 до 64 актуальных установок, подходящих для этого действия и не ожидающих других заданий.');return;}
+        if(select.value!=='recover'&&!release(tag.value.trim())){invalidate('Укажите стабильный тег Shop, например v2.036.');return;}
+        invalidate();const request=++epoch,payload={id:card.row.id,version:card.row.version,items:inputs()};loading=true;e.body.querySelectorAll('input,select,button').forEach(input=>{input.disabled=true;});e.status.textContent='Shop проверяет план'+(select.value==='recover'?'…':' и каталог выпусков…');
+        try{
+          const response=await api('observer_host_plan',{payload});if(!e.valid()||request!==epoch||!reviewable()||!box.open)return;
+          const checked=checkedPlan(response,payload);acceptHost(checked.host);reviewed=checked.plan;
+          if(!reviewCurrent()){invalidate('Параметры изменились во время проверки. Получите новый план.');return;}
+          const ul=el('ul');for(const item of reviewed.items){const local=card.row.installations.find(row=>row.id===item.installation_id);ul.append(el('li',safeText(local?.name,item.installation_id)+' · '+actions[item.action]+(item.action==='recover'?'':' → '+item.release)));}
+          review.replaceChildren(el('h4','План проверен · заданий: '+reviewed.items.length),ul,releaseEvidence(reviewed.release_check),note('Первый сбой остановит выдачу оставшихся заданий этого пакета. Уже переданное задание ожидает результата. Другие пакеты и отдельное восстановление не приостанавливаются.'),note('Действует до '+when(reviewed.expires_at)+'. Задания появятся только после подтверждения разработчиком.'));e.status.textContent='';
+          expiryTimer=setTimeout(()=>{if(!e.pending&&e.valid())e.refresh();},Math.max(1,reviewed.expires_at*1000-Date.now()+1));
+        }catch(error){if(e.valid()&&request===epoch)invalidate(messages[error?.message]||Object.values(messages).find(text=>text===error?.message)||'Не удалось проверить план. Повторите проверку.');}
+        finally{loading=false;if(e.valid()){select.disabled=false;tag.disabled=false;e.refresh();}}
+      };
+      e.form.onsubmit=event=>{
+        event.preventDefault();if(!e.pending){e.refresh();if(e.submit.disabled||!reviewed)return;}
+        const payload={id:card.row.id,version:reviewed?.host_version,items:reviewed?.items,plan_token:reviewed?.plan_token};
+        if(!e.pending&&new TextEncoder().encode(JSON.stringify({request_id:'00000000-0000-0000-0000-000000000000',payload})).length>16384){e.status.textContent='Размер запроса превышает лимит Shop. Выберите меньше установок.';return;}
+        void e.send('observer_host_jobs',payload,result=>{
+          if(!hostValid(result?.host)||result.host.id!==card.row.id||!Array.isArray(result.jobs)||result.jobs.length!==reviewed.items.length||new Set(result.jobs.map(job=>job.installation_id)).size!==reviewed.items.length||new Set(result.jobs.map(job=>job.id)).size!==reviewed.items.length||result.jobs.some(job=>!uuid(job.id)||!Object.hasOwn(jobStates,job.state)||!reviewed.items.some(item=>item.installation_id===job.installation_id&&item.action===job.action&&(item.release||null)===(job.release||null))))throw new Error(unknown);
+          const batch=checkedBatch(result.batch);if(batch.generation!==reviewed.host_generation||batch.action!==reviewed.items[0].action||batch.release!==(reviewed.items[0].release||null)||batch.job_ids.length!==result.jobs.length||batch.job_ids.some((key,index)=>key!==result.jobs[index].id))throw new Error(unknown);return {...result,batch};
+        },result=>{e.dispose();card.editor=null;card.slot.replaceChildren();acceptHost(result.host);card.batchHistory.open=true;card.status.textContent='Задания приняты в пакет: '+result.jobs.length+'. Показаны актуальные счётчики пакета и результаты отдельных заданий.';});
+      };e.refresh();card.paint(card.row);
+    }
+
+    function cancelBatchForm(card,batch){
+      if(!writable()||!rolloutsSupported||card.editor?.pending)return;card.editor?.dispose();
+      const original={id:card.row.id,version:card.row.version,generation:card.row.generation,batch_id:batch.id,batch_version:batch.version};
+      const e=editor(card.slot,'Отменить оставшиеся задания пакета','Отменить остаток пакета');card.editor=e;e.permitted=()=>rolloutsSupported;let rejected=false;
+      e.body.append(note('Будут отменены только задания, ещё не переданные агенту: '+batch.counts.queued+'. Уже переданные задания остаются в ожидании результата. Прежняя причина остановки пакета сохраняется.'),note('Продолжения этого пакета нет. Для новой попытки получите свежий план и создайте отдельный пакет.'));
+      e.check=()=>{if(e.pending){e.submit.disabled=e.busy||!writable()||!rolloutsSupported;return;}const currentBatch=batches(card.row).find(row=>row.id===batch.id);const changed=rejected||card.row.version!==original.version||card.row.generation!==original.generation||!currentBatch||currentBatch.version!==original.batch_version||currentBatch.counts.queued<1;e.submit.disabled=!writable()||!rolloutsSupported||changed;if(changed)e.status.textContent=messages.wg_observer_host_batch_changed;};
+      e.rejected=code=>{if(['wg_observer_host_batch_changed','wg_observer_host_changed'].includes(code))rejected=true;};e.onClose(()=>{card.editor=null;card.paint(card.row);});
+      e.form.onsubmit=event=>{event.preventDefault();e.check();if(e.submit.disabled)return;const payload={id:original.id,version:original.version,batch_id:original.batch_id,batch_version:original.batch_version};void e.send('observer_host_batch_cancel',payload,result=>{if(!hostValid(result?.host)||result.host.id!==original.id)throw new Error(unknown);const currentBatch=checkedBatch(result.batch);if(currentBatch.id!==original.batch_id||currentBatch.generation!==batch.generation||currentBatch.version<original.batch_version||currentBatch.counts.queued!==0)throw new Error(unknown);return {...result,batch:currentBatch};},result=>{e.dispose();card.editor=null;card.slot.replaceChildren();acceptHost(result.host);card.batchHistory.open=true;card.status.textContent='Оставшиеся задания пакета отменены. Состояние уже переданных заданий показано отдельно.';});};e.check();card.paint(card.row);
+    }
+
+    function renderBatches(target,row,card){
+      target.replaceChildren();const rows=batches(row);
+      if(!rolloutsSupported){target.append(note('Планы и пакеты с остановкой при ошибке требуют Shop 2.037 или новее. Прямое создание заданий из этого интерфейса отключено.'));return;}
+      if(!rows.length){target.append(note('Проверяемых пакетов пока нет. Прежние отдельные задания остаются в очереди и истории ниже.'));return;}
+      for(const batch of rows){
+        const tile=el('section',undefined,'oh-batch');tile.dataset.batchId=batch.id;tile.dataset.state=batch.state;
+        const header=el('div',undefined,'oh-heading');header.append(el('h4',actions[batch.action]+(batch.release?' · '+batch.release:'')),el('span',batchStates[batch.state],'oh-badge'));
+        const counts=el('dl',undefined,'oh-batch-counts');for(const key of Object.keys(jobStates))counts.append(fact(jobStates[key],String(batch.counts[key])));
+        tile.append(header,note('Пакет '+batch.id+' · обновлён '+when(batch.updated)),counts);
+        if(batch.stop_reason)tile.append(el('p',batchStops[batch.stop_reason],'oh-batch-stop'));
+        if(batch.state==='paused')tile.append(note('Выдача оставшихся заданий этого пакета остановлена. Отмените остаток и получите новый план. Отдельное восстановление проблемной установки доступно после свежего локального отчёта.'));
+        if(batch.counts.delivered)tile.append(note('Переданные задания ожидают результата. Удалённая отмена их выполнения недоступна.'));
+        tile.append(releaseEvidence(batch.release_check));
+        const details=el('details',undefined,'oh-batch-jobs');details.append(el('summary','Задания пакета · '+batch.job_ids.length));const items=el('ul');let missing=0;
+        for(const jobId of batch.job_ids){const job=row.jobs.find(value=>value.id===jobId);if(!job){missing++;continue;}const local=row.installations.find(value=>value.id===job.installation_id);items.append(el('li',safeText(local?.name,job.installation_id)+' · '+(jobStates[job.state]||'Состояние неизвестно')));}details.append(items);if(missing)details.append(note('В текущий список последних заданий не входят: '+missing+'. Счётчики пакета выше включают все его задания.'));tile.append(details);
+        if(canManage&&batch.generation===row.generation&&row.status==='active'&&batch.counts.queued>0){const cancel=button('Отменить остаток пакета',()=>cancelBatchForm(card,batch));cancel.disabled=!writable()||!!card.editor;tile.append(cancel);}
+        const stopJob=row.jobs.find(job=>job.id===batch.stop_job_id),failed=stopJob&&row.installations.find(item=>item.id===stopJob.installation_id);
+        if(batch.state==='paused'&&failed&&actionEligible(row,failed,'recover')){const recover=button('План восстановления',()=>queueForm(card,failed.id));recover.disabled=!reviewable()||!!card.editor;tile.append(recover);}
+        target.append(tile);
+      }
     }
 
     function hostCard(row){
@@ -181,15 +287,16 @@ window.pushokObserverHosts = (() => {
       const rotate=button('Заменить доступ',()=>enrollForm(card.row,card.slot,card)),revoke=button('Отозвать доступ',()=>confirmForm(card,'revoke')),queue=button('Создать задания',()=>queueForm(card));buttons.append(queue,rotate,revoke);
       const inventory=el('details',undefined,'oh-inventory'),inventoryTitle=el('summary'),installations=el('div',undefined,'oh-installations');inventory.append(inventoryTitle,installations);
       const history=el('details',undefined,'oh-history'),historyTitle=el('summary'),jobs=el('div',undefined,'oh-jobs');history.append(historyTitle,jobs);card.history=history;
-      card.tile.append(heading,facts,buttons,card.slot,card.status,inventory,history);
+      const batchHistory=el('details',undefined,'oh-batches'),batchTitle=el('summary'),batchList=el('div',undefined,'oh-batch-list');batchHistory.append(batchTitle,batchList);card.batchHistory=batchHistory;
+      card.tile.append(heading,facts,buttons,card.slot,card.status,inventory,batchHistory,history);
       let rendered='';
       card.paint=next=>{
         if(!next)return;card.row=next;name.textContent=safeText(next.name,'Хост наблюдателей');
         const online=snapshotHealthy&&next.status==='active'&&next.online===true&&fresh(next.last_seen);state.textContent=next.status==='revoked'?'Доступ отозван':online?'Агент на связи':'Нет свежей связи';state.dataset.state=online?'online':'unknown';
         facts.replaceChildren(fact('Последний отчёт агента',when(next.last_seen)),fact('Локальных установок',String(next.installations.length)),fact('Ожидают результата',String(next.jobs.filter(job=>['queued','delivered'].includes(job.state)).length)));
-        buttons.hidden=!canManage;for(const control of [rotate,revoke,queue])control.disabled=!writable()||!!card.editor;
-        revoke.disabled||=next.status!=='active';queue.disabled||=!next.installations.some(item=>eligible(next,item));
-        const signature=JSON.stringify([next.installations,next.jobs,next.version,next.status,online,snapshotHealthy,supported,!!card.editor,next.installations.map(item=>fresh(item.reported_at))]);
+        buttons.hidden=!supported;rotate.hidden=revoke.hidden=!canManage;for(const control of [rotate,revoke])control.disabled=!writable()||!!card.editor;
+        revoke.disabled||=next.status!=='active';queue.textContent=canManage?'Создать задания':'Проверить план';queue.disabled=!reviewable()||!!card.editor||!next.installations.some(item=>eligible(next,item));
+        const signature=JSON.stringify([next.installations,next.jobs,batches(next),next.version,next.status,online,snapshotHealthy,supported,rolloutsSupported,!!card.editor,next.installations.map(item=>fresh(item.reported_at))]);
         if(signature===rendered){card.editor?.check();return;}rendered=signature;
         inventoryTitle.textContent='Локальные установки · '+next.installations.length;installations.replaceChildren();
         if(!next.installations.length)installations.append(note('Агент ещё не сообщил о локальных установках. Заполните его локальный список и дождитесь отчёта.'));
@@ -197,8 +304,9 @@ window.pushokObserverHosts = (() => {
           const tile=el('section',undefined,'oh-installation');tile.dataset.installationId=safeText(item.id,'');const title=el('h4',safeText(item.name,item.id)),meta=el('p',(item.kind==='endpoint'?'Дополнительный адрес':'Основная проверка')+' · '+(installStates[item.status]||'Состояние неизвестно'),'oh-installation-meta');
           const details=el('dl',undefined,'oh-installation-facts');details.append(fact('Релиз',release(item.release)?item.release:'не указан'),fact('Таймер',item.timer_enabled===true?(item.timer_active===true?'Включён и активен':'Включён; не активен'):item.timer_enabled===false?'Выключен':'нет данных'),fact('Отчёт об установке',when(item.reported_at)),fact('Локальный ID',id(item.id)?item.id:'не указан'));
           tile.append(title,meta,details,note(unavailable(next,item)));if(resultErrors[item.error_code])tile.append(note(resultErrors[item.error_code]));
-          if(canManage){const single=button('Задание для установки',()=>queueForm(card,item.id));single.disabled=!writable()||!!card.editor||!eligible(next,item);tile.append(single);}installations.append(tile);
+          const single=button(canManage?'Задание для установки':'План для установки',()=>queueForm(card,item.id));single.disabled=!reviewable()||!!card.editor||!eligible(next,item);tile.append(single);installations.append(tile);
         }
+        const managed=batches(next),paused=managed.filter(batch=>batch.state==='paused').length;batchTitle.textContent=rolloutsSupported?'Пакеты заданий · '+managed.length+(paused?' · приостановлено '+paused:''):'Пакеты заданий · требуется Shop 2.037';batchHistory.dataset.paused=String(paused>0);renderBatches(batchList,next,card);
         historyTitle.textContent='Очередь и история · '+next.jobs.length;jobs.replaceChildren();
         if(!next.jobs.length)jobs.append(note('Заданий пока нет.'));
         for(const job of next.jobs){const item=next.installations.find(item=>item.id===job.installation_id),tile=el('section',undefined,'oh-job');tile.dataset.jobId=safeText(job.id,'');tile.dataset.state=Object.hasOwn(jobStates,job.state)?job.state:'unknown';tile.append(el('h4',safeText(item?.name,job.installation_id)+' · '+(actions[job.action]||'Задание')),el('p',(jobStates[job.state]||'Результат неизвестен')+(release(job.release)?' · '+job.release:''),'oh-job-state'),note('Обновлено: '+when(job.updated)));
@@ -219,11 +327,12 @@ window.pushokObserverHosts = (() => {
       for(const row of hosts.values()){if(cards.has(row.id))cards.get(row.id).paint(row);else{const card=hostCard(row);cards.set(row.id,card);list.append(card.tile);}}
       for(const [key,card] of cards)if(!hosts.has(key)){card.clear();card.tile.remove();cards.delete(key);}newEditor?.check();
     }
-    function update(rows,capability){if(disposed)return;supported=capability===true;snapshotHealthy=true;const before=new Map(hosts);hosts.clear();if(supported&&Array.isArray(rows))for(const row of rows)if(hostValid(row))hosts.set(row.id,newerHost(before.get(row.id),row));if(supported){for(const [key,row] of accepted){const seen=hosts.get(key);if(seen&&(seen.version>row.version||(seen.version===row.version&&(seen.last_seen||0)>=(row.last_seen||0))))accepted.delete(key);else hosts.set(key,newerHost(seen,row));}}else accepted.clear();paintHosts();}
+    function update(rows,capability,rolloutCapability){if(disposed)return;supported=capability===true;rolloutsSupported=supported&&rolloutCapability===true;snapshotHealthy=true;const before=new Map(hosts);hosts.clear();if(supported&&Array.isArray(rows))for(const row of rows)if(hostValid(row))hosts.set(row.id,newerHost(before.get(row.id),row));if(supported){for(const [key,row] of accepted){const seen=hosts.get(key);if(seen&&(seen.version>row.version||(seen.version===row.version&&(seen.last_seen||0)>=(row.last_seen||0))))accepted.delete(key);else hosts.set(key,newerHost(seen,row));}}else accepted.clear();paintHosts();}
     function markStale(){snapshotHealthy=false;paintHosts();}
     function clear(){disposed=true;clearTimeout(timer);clearSecret();newEditor?.dispose();newEditor=null;for(const card of cards.values())card.clear();cards.clear();hosts.clear();accepted.clear();}
-    summary.addEventListener('click',()=>{if(box.open)clearSecret();});
-    box.addEventListener('toggle',()=>{if(!box.open)clearSecret();});
+    const collapse=()=>{clearSecret();for(const card of cards.values())card.editor?.collapse?.();};
+    summary.addEventListener('click',()=>{if(box.open)collapse();});
+    box.addEventListener('toggle',()=>{if(!box.open)collapse();});
     const tick=()=>{if(disposed)return;if(!alive()){clear();return;}paintHosts();const expires=[...hosts.values()].flatMap(row=>[row.last_seen,...row.installations.map(item=>item.reported_at)]).filter(value=>typeof value==='number').map(value=>value*1000+180001-Date.now()).filter(value=>value>0);timer=setTimeout(tick,Math.max(1,expires.reduce((wait,value)=>Math.min(wait,value),15000)));};timer=setTimeout(tick,15000);
     return {box,update,markStale,clear};
   }

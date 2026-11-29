@@ -91,7 +91,7 @@ async function run(browser,width){
  const endpointWrites=new Map(),endpointEnrollments=new Map();
  let actorRole='owner',snapshots=0,firstCreate=true,enrollments=0,firstEnroll=true,mixedEnrollment=true,failSnapshot=false,replaceDuringRevoke=false;
  let firstEndpointUpdate=true,firstEndpointEnroll=true,mixedEndpointEnroll=true;
- const plans=[],drainReceipts=new Map();let planBlocked=false,firstDrain=true;
+ const plans=[],hostPlans=[],drainReceipts=new Map();let planBlocked=false,firstDrain=true;
  page.on('pageerror',error=>errors.push(error.message));
  page.on('console',message=>consoleText.push(message.text()));
  await page.route('**/*',async route=>{
@@ -111,8 +111,13 @@ async function run(browser,width){
    if(actorRole!=='owner')data.nodes.forEach(node=>delete node.settings);
    return route.fulfill({json:data});
   }
+  if(p===base+'/api/admin/wg-fleet/observer-host-plan'&&method==='POST'){
+   const body=request.postDataJSON();assert.deepEqual(Object.keys(body),['payload']);hostPlans.push(clone(body));const host=state.observer_hosts.find(row=>row.id===body.payload.id),now=Math.floor(await page.evaluate(()=>Date.now()/1000));
+   return route.fulfill({json:{host:clone(host),plan:{schema_version:1,host_id:host.id,host_version:host.version,host_generation:host.generation,generated_at:now,expires_at:now+180,read_only:true,stop_on_failure:true,can_start:true,items:clone(body.payload.items),release_check:null,commit_pinned:false,plan_token:'gAAAAA_fixture_readonly_host_rollout_token_1234567890=='}}});
+  }
   if(p===base+'/api/admin/wg-fleet/commands'&&method==='POST'){
    const body=request.postDataJSON();const {action,payload}=body;
+   assert.notEqual(action,'observer_host_plan','Host preview must use the dedicated servers_read endpoint');
    if(action==='drain_plan'){assert.equal('request_id' in body,false);plans.push(clone(body));const row=state.nodes.find(node=>node.id===payload.id);return route.fulfill({json:{plan:planFixture(row,payload,planBlocked)}});}
    writes.push(body);
    if(actorRole!=='owner')return route.fulfill({status:403,json:{detail:'Управление узлами доступно разработчику.'}});
@@ -570,6 +575,7 @@ async function run(browser,width){
   assert.equal(await secret.evaluate(input=>input.value),'');await secret.dispose();
   await count(page,'.wg-fleet-card',0);
 
+  const hostTime=Math.floor(await page.evaluate(()=>Date.now()/1000));state.capabilities={...state.capabilities,observer_hosts:true,observer_host_rollouts:true};state.observer_hosts=[{id:'40000000-0000-4000-8000-000000000001',name:'Наблюдатель для проверки прав',version:1,generation:1,status:'active',last_seen:hostTime,online:true,installations:[{id:'read-only-slot',name:'wg1',kind:'server',fingerprint:'a'.repeat(64),status:'recovery_required',reported_at:hostTime,binding_status:'current'}],jobs:[],batches:[]}];
   await role('administrator',['servers_read']);await open();await layout(page);
   const writesBefore=writes.length;
   assert.equal(await page.locator('.wg-fleet-add').count(),0);
@@ -581,6 +587,7 @@ async function run(browser,width){
   assert.equal(writes.length,writesBefore);await layout(page);
   await first.locator('.wg-fleet-plan-form').screenshot({path:path.join(output,'wg-fleet-'+width+'-plan-readonly.png')});
   await first.getByRole('button',{name:'Закрыть',exact:true}).click();
+  await page.locator('.observer-hosts > summary').click();await page.locator('.observer-hosts').getByRole('button',{name:'Проверить план',exact:true}).click();const hostForm=page.locator('.observer-hosts .oh-form');await hostForm.locator('.oh-choice input').check();await hostForm.getByRole('button',{name:'Проверить выбранные задания',exact:true}).click();await contains(page,'.observer-hosts .oh-review','План проверен');assert.equal(hostPlans.length,1);assert.equal(writes.length,writesBefore);assert.equal(await hostForm.getByRole('button',{name:'Поставить в очередь',exact:true}).isVisible(),false);await hostForm.getByRole('button',{name:'Закрыть',exact:true}).click();
   await page.screenshot({path:path.join(output,'wg-fleet-'+width+'-readonly.png'),fullPage:true});
   await home();await count(page,'.wg-fleet-card',0);
 
@@ -592,7 +599,7 @@ async function run(browser,width){
   await count(page,'.wg-fleet-card',0);
   assert.equal(consoleText.some(text=>text.includes(panelToken)||text.includes(probeToken)||text.includes(planToken)||text.includes(endpointToken)),false,'Credentials must not be logged');
   assert.deepEqual(errors,[]);assert.deepEqual(unexpected,[]);
-  return {width,checks:['read-only migration preview','capacity blockers','source and option invalidation','preview expiry','same drain UUID and payload after lost ACK','opaque plan never rendered or persisted','admin read-only planning','role-scoped navigation','API versus traffic','separate endpoint IP','metadata preserves credentials',
+  return {width,checks:['read-only migration preview','capacity blockers','source and option invalidation','preview expiry','same drain UUID and payload after lost ACK','opaque plan never rendered or persisted','admin read-only planning','observer plan uses dedicated staff read endpoint without mutation UUID','role-scoped navigation','API versus traffic','separate endpoint IP','metadata preserves credentials',
    'same UUID after timed-out create and enrollment with intervening poll and mixed template identity','readiness versus policy and stale snapshot','observer CAS revoke and safe replay after replacement',
    'alternate occupied-node preservation and stale endpoint CAS','alternate enrollment UUID replay and exact endpoint identity','independent outer/inner family evidence',
    'alternate revoke leaves legacy observer unchanged','nested v2 setup whitelist and endpoint credential cleanup','revoking and preparing are pending','one-time secret close/navigation/logout cleanup','no horizontal overflow']};
