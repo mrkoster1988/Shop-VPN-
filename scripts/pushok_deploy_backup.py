@@ -205,6 +205,12 @@ def age_binary():
     return str(path)
 
 
+def ciphertext_digest(path):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+    with os.fdopen(fd,'rb') as stream:
+        return digest_stream(stream,MAX_BYTES+MAX_MANIFEST+64*1024**2)[1]
+
+
 def create(output,to,confirm_ip):
     to=recipient(to)
     output=safe_destination(output)
@@ -242,6 +248,7 @@ def create(output,to,confirm_ip):
                 boot.sync_directory(output.parent)
     return {'status':'encrypted_snapshot','ip':state['ip'],'image':state['image'],
             'files':len(entries),'ciphertext_bytes':output.stat().st_size,
+            'ciphertext_sha256':ciphertext_digest(output),
             'verified_restore':False,'activation_allowed':False}
 
 
@@ -339,11 +346,13 @@ def verify_extracted(root,value):
     return count
 
 
-def stage(archive,identity,destination,expected_ip):
+def stage(archive,identity,destination,expected_ip,expected_sha256):
     archive=Path(archive)
     protected_dir(archive.parent)
     boot.private_file(archive)
     require(0<archive.stat().st_size<=MAX_BYTES+MAX_MANIFEST+64*1024**2,'ArchiveSizeExceeded')
+    require(isinstance(expected_sha256,str) and re.fullmatch(r'[0-9a-f]{64}',expected_sha256)
+            and ciphertext_digest(archive)==expected_sha256,'TrustedBackupDigestMismatch')
     identity=private_identity(identity)
     destination=safe_destination(destination)
     require(destination!=boot.ROOT and boot.ROOT not in destination.parents,
@@ -373,6 +382,7 @@ def stage(archive,identity,destination,expected_ip):
                 process.kill()
                 process.wait()
                 raise
+        require(ciphertext_digest(archive)==expected_sha256,'TrustedBackupDigestMismatch')
         databases=verify_extracted(root,value)
         require(not os.path.lexists(destination),'DestinationAlreadyExists')
         os.rename(root,destination)
@@ -394,12 +404,13 @@ def main(argv=None):
     verify.add_argument('--identity',required=True,type=Path)
     verify.add_argument('--destination',required=True,type=Path)
     verify.add_argument('--confirm-ip',required=True)
+    verify.add_argument('--sha256',required=True,help='Ciphertext digest from a separate trusted backup catalog')
     args=parser.parse_args(argv)
     try:
         require(os.geteuid()==0,'RootRequired')
         os.umask(0o077)
         out=(create(args.output,args.recipient,args.confirm_ip) if args.action=='create'
-             else stage(args.archive,args.identity,args.destination,args.confirm_ip))
+             else stage(args.archive,args.identity,args.destination,args.confirm_ip,args.sha256))
         print(json.dumps(out,sort_keys=True))
         return 0
     except (BackupFailure,boot.DeployError,https.HTTPSFailure) as exc:
