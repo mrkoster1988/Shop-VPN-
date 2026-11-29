@@ -9,6 +9,7 @@ import base64
 import hashlib
 import http.client
 import json
+import re
 from pathlib import Path
 import shlex
 import sqlite3
@@ -179,17 +180,24 @@ def remote_bundle(job, config, sources, mode, spec):
     return reply['state']
 
 
-def shop_request(shop_url, owner_token, *, payload=None):
+def shop_request(shop_url, service_token, job_id, action, *, payload=None, request_id=None):
     require(shop_url in handoff.SHOP_URLS, 'ApprovedShopOriginRequired')
-    require(handoff.TOKEN.fullmatch(owner_token), 'InvalidOwnerCredential')
-    headers = {'Authorization':'Bearer ' + owner_token, 'Accept':'application/json'}
-    path = '/api/admin/wg-fleet'
-    data = None
+    require(re.fullmatch(r'[0-9a-f]{64}', service_token), 'InvalidServiceCredential')
+    require(str(uuid.UUID(job_id)) == job_id and action in ('register','status','check'),
+            'InvalidServiceOperation')
+    require((action == 'register' and request_id is None)
+            or (action == 'status' and payload is None and request_id is None)
+            or (action == 'check' and payload is None and request_id is not None),
+            'InvalidServiceOperation')
+    envelope = {'action':action,'job_id':job_id}
     if payload is not None:
-        path += '/commands'
-        data = json.dumps(payload).encode()
-        headers['Content-Type'] = 'application/json'
-    req = urllib.request.Request(shop_url + path, data=data, headers=headers)
+        envelope['payload'] = payload
+    if request_id is not None:
+        envelope['request_id'] = request_id
+    headers = {'Authorization':'Bearer ' + service_token, 'Accept':'application/json',
+               'Content-Type':'application/json'}
+    req = urllib.request.Request(shop_url + '/api/admin/wg-fleet/deploy',
+                                 data=json.dumps(envelope).encode(), headers=headers)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), handoff.NoRedirect(),
                                         urllib.request.HTTPSHandler(context=ssl.create_default_context()))
     try:
@@ -204,6 +212,10 @@ def shop_request(shop_url, owner_token, *, payload=None):
     return reply
 
 
+def register_sender(shop_url, job_id, payload, service_token):
+    return shop_request(shop_url, service_token, job_id, 'register', payload=payload)
+
+
 def validate_node(node, job, registered):
     safe = handoff.validate_reply({'node':node}, job)
     require(all(safe[k] == registered[k] for k in ('server_id','domain','version')),
@@ -213,20 +225,14 @@ def validate_node(node, job, registered):
     return node
 
 
-def current_node(job, registered, owner_token):
-    reply = shop_request(registered['shop_url'], owner_token)
-    nodes = reply.get('nodes')
-    require(isinstance(nodes, list) and all(isinstance(row, dict) for row in nodes),
-            'UnexpectedShopResponse')
-    matches = [row for row in nodes if row.get('id') == registered['server_id']]
-    require(len(matches) == 1, 'RegisteredNodeMissing')
-    return validate_node(matches[0], job, registered)
+def current_node(job, registered, service_token):
+    reply = shop_request(registered['shop_url'], service_token, registered['job_id'], 'status')
+    return validate_node(reply.get('node'), job, registered)
 
 
-def check_api(job, registered, owner_token):
-    reply = shop_request(registered['shop_url'], owner_token,
-        payload={'action':'check','request_id':str(uuid.uuid4()),
-                 'payload':{'id':registered['server_id'],'version':registered['version']}})
+def check_api(job, registered, service_token):
+    reply = shop_request(registered['shop_url'], service_token, registered['job_id'], 'check',
+                         request_id=str(uuid.uuid4()))
     node = validate_node(reply.get('node'), job, registered)
     return node.get('health') == 'ok'
 
@@ -240,7 +246,8 @@ def result(job_id, state, registered=None, **extra):
     return output | extra
 
 
-def advance(conn, job_id, confirm_ip, owner_token, config, sources):
+def advance(conn, job_id, confirm_ip, service_token, config, sources):
+    require(re.fullmatch(r'[0-9a-f]{64}', service_token), 'InvalidServiceCredential')
     job = ctrl.load(conn, job_id)
     require(confirm_ip == job['ip'], 'ExplicitTargetConfirmationRequired')
     require(hashes(sources) == config['source_hashes'], 'DeploymentStageSourceChanged')
@@ -260,11 +267,11 @@ def advance(conn, job_id, confirm_ip, owner_token, config, sources):
         except CycleError:
             return result(job_id, 'api_key_needs_review')
         handoff.register(conn, job_id, config['shop_url'], confirm_ip, config['name'],
-                         config['location'], config['capacity'], key, owner_token)
+                         config['location'], config['capacity'], key, service_token, sender=register_sender)
         registered = handoff.registration(conn, job_id)
     require(registered['shop_url'] == config['shop_url'], 'RegistrationOriginChanged')
     # Re-read the actual registry, not just a stale registration receipt.
-    node = current_node(job, registered, owner_token)
+    node = current_node(job, registered, service_token)
     if node['dns_state'] != 'ready':
         return result(job_id, 'dns_pending' if node['dns_state'] == 'pending'
                       else 'dns_needs_review', registered)
@@ -281,7 +288,7 @@ def advance(conn, job_id, confirm_ip, owner_token, config, sources):
         except CycleError:
             return result(job_id, 'https_preflight_needs_review', registered)
         # Check the current registry again immediately before opening listeners.
-        fresh = current_node(job, registered, owner_token)
+        fresh = current_node(job, registered, service_token)
         require(fresh['dns_state'] == 'ready', 'DNSChangedBeforePublication')
         publication_state(conn, job_id, old, 'publishing')
         try:
@@ -300,9 +307,9 @@ def advance(conn, job_id, confirm_ip, owner_token, config, sources):
     publication_state(conn, job_id, old, remote_state)
     if remote_state != 'local_https_ready':
         return result(job_id, 'tls_pending', registered)
-    fresh = current_node(job, registered, owner_token)
+    fresh = current_node(job, registered, service_token)
     require(fresh['dns_state'] == 'ready', 'DNSChangedBeforeAPICheck')
-    if not check_api(job, registered, owner_token):
+    if not check_api(job, registered, service_token):
         return result(job_id, 'shop_api_needs_review', registered)
     # Existing independent observation and owner activation are mandatory.
     return result(job_id, 'awaiting_independent_traffic_acceptance', registered,
@@ -319,7 +326,7 @@ def main(argv=None):
     parser.add_argument('--capacity', type=int, default=0)
     parser.add_argument('--caddy-image', required=True)
     parser.add_argument('--allow-ip', action='append', default=[])
-    parser.add_argument('--owner-token-file', type=Path, required=True)
+    parser.add_argument('--service-token-file', type=Path, required=True)
     parser.add_argument('--wait-seconds', type=int, default=0)
     args = parser.parse_args(argv)
     try:
@@ -332,13 +339,13 @@ def main(argv=None):
             sources = module_sources()
             config = settings(job, args.shop_url, args.name, args.location, args.capacity,
                               args.caddy_image, args.allow_ip, sources)
-            owner = handoff.secret(args.owner_token_file)
+            service_token = handoff.secret(args.service_token_file)
         while True:
             with ctrl.locked() as conn:
                 schema(conn)
                 require(hashes(module_sources()) == config['source_hashes'],
                         'DeploymentStageSourceChanged')
-                out = advance(conn, args.job_id, args.confirm_ip, owner, config, sources)
+                out = advance(conn, args.job_id, args.confirm_ip, service_token, config, sources)
             remaining = deadline - time.monotonic()
             if out['state'] not in WAITABLE or remaining <= 0:
                 print(json.dumps(out, sort_keys=True))
