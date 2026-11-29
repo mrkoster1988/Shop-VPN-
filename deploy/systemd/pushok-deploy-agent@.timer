@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll Pushok Deploy job %i
+
+[Timer]
+OnBootSec=15s
+OnUnitInactiveSec=30s
+AccuracySec=5s
+Unit=pushok-deploy-agent@%i.service
+
+[Install]
+WantedBy=timers.target
