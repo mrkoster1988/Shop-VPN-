@@ -40,14 +40,17 @@ WG_FLEET_EMPTY_TABLES=frozenset({
     'wg_fleet_probe_tokens','wg_fleet_probes','wg_fleet_requests','wg_fleet_revocations',
     'wg_fleet_endpoint_alternates','wg_fleet_endpoint_probes',
     'wg_fleet_endpoint_probe_tokens','wg_fleet_endpoint_health',
-    'sqlite_sequence',
+    'wg_fleet_topology','sqlite_sequence',
 })
-WG_FLEET_NEW_TABLES=WG_FLEET_EMPTY_TABLES|{'wg_fleet_policy'}
+WG_FLEET_NEW_TABLES=WG_FLEET_EMPTY_TABLES|{'wg_fleet_policy','wg_fleet_resilience_policy'}
 WG_FLEET_POLICY_COLUMNS=['id','enabled','standby_count','version','updated']
 # Same row serialization as staging_data.snapshot(), so every stored policy
 # value is checked without adding a new privileged container-side query.
 WG_FLEET_INITIAL_POLICY_DIGEST=hashlib.sha256(json.dumps(
     [json.dumps((1,0,1,1,0),ensure_ascii=True)],sort_keys=True).encode()).hexdigest()
+WG_FLEET_RESILIENCE_COLUMNS=['id','standby_separation']
+WG_FLEET_INITIAL_RESILIENCE_DIGEST=hashlib.sha256(json.dumps(
+    [json.dumps((1,'any'),ensure_ascii=True)],sort_keys=True).encode()).hexdigest()
 
 
 def check_new_wg_fleet_tables(snapshot,added):
@@ -59,6 +62,11 @@ def check_new_wg_fleet_tables(snapshot,added):
               snapshot.get('table_columns',{}).get('wg_fleet_policy')==WG_FLEET_POLICY_COLUMNS and
               snapshot['table_digests'].get('wg_fleet_policy')==WG_FLEET_INITIAL_POLICY_DIGEST,
               'Unexpected initial WG fleet policy during migration')
+    if 'wg_fleet_resilience_policy' in added:
+        check(snapshot['counts'].get('wg_fleet_resilience_policy')==1 and
+              snapshot.get('table_columns',{}).get('wg_fleet_resilience_policy')==WG_FLEET_RESILIENCE_COLUMNS and
+              snapshot['table_digests'].get('wg_fleet_resilience_policy')==WG_FLEET_INITIAL_RESILIENCE_DIGEST,
+              'Unexpected initial WG fleet resilience policy during migration')
 
 
 def version(source):

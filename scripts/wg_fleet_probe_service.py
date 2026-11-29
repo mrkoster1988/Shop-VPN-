@@ -2,10 +2,12 @@
 """Manage a periodic external WG probe on an already prepared monitoring host.
 
 Never configures networking, enrolls peers, changes tokens or resets sequence.
-Plan/status are read-only. Install/remove touch only this instance's own units
-and protected runner bundle; all operator-supplied files remain in place.
+Plan/status/upgrade-plan are read-only. Bundle upgrades retain the installation,
+credentials and sequence, with a durable journal for interrupted replacements.
+All operator-supplied files remain in place.
 """
 import argparse
+import base64
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -104,6 +106,15 @@ def _locations(name):
                   'service': UNIT_DIR / (stem + '.service'), 'timer': UNIT_DIR / (stem + '.timer')}
 
 
+def _upgrade_path(name):
+    return WORK_ROOT / ('.upgrade-' + _name(name) + '.json')
+
+
+def _upgrade_pending(name):
+    path = _upgrade_path(name)
+    return path.exists() or path.is_symlink()
+
+
 def _configuration(config_path):
     config_path = _operator_path(config_path)
     raw = _read(config_path)
@@ -161,32 +172,32 @@ def _systemctl(arguments):
 
 
 def _info(unit):
-    fields = 'LoadState,FragmentPath,DropInPaths,UnitFileState,ActiveState,Result,ExecMainStatus,ExecMainStartTimestamp'
+    fields = ('LoadState,FragmentPath,DropInPaths,UnitFileState,ActiveState,Result,'
+              'ExecMainStatus,ExecMainStartTimestamp,MainPID,ControlPID')
     return dict(line.split('=', 1) for line in _systemctl(['show', unit, '--property=' + fields]).splitlines() if '=' in line)
 
 
-def _owned(name):
-    """Validate complete artifacts and systemd's resolved units, never a marker alone."""
-    work, paths = _locations(name)
-    _directory(UNIT_DIR)
-    manifest = None
-    if work.exists() or work.is_symlink():
-        _directory(work, private=True)
-        manifest = json.loads(_read(paths['manifest']))
-        require(isinstance(manifest, dict) and set(manifest) == {
-            'schema_version', 'name', 'config', 'config_sha256', 'state_file', 'interval_seconds', 'hashes'}
-            and type(manifest['schema_version']) is int and manifest['schema_version'] in (1, 2)
-            and manifest['name'] == name and isinstance(manifest['hashes'], dict), 'InvalidManifest')
-        kinds = ('runner', 'service', 'timer') + (('transport',) if manifest['schema_version'] == 2 else ())
-        require(set(manifest['hashes']) == set(kinds), 'InvalidManifest')
-        require({p.name for p in work.iterdir()} == {'manifest.json', *(paths[kind].name for kind in kinds
-                if kind in ('runner', 'transport'))}, 'UnknownManagedDirectory')
-        expected_units = _units(name, manifest['config'], manifest['state_file'], manifest['interval_seconds'])
-        for kind in kinds:
-            raw = _read(paths[kind], private=kind in ('runner', 'transport'))
-            require(hashlib.sha256(raw).hexdigest() == manifest['hashes'][kind], 'ManagedFileChanged')
-            if kind in expected_units:
-                require(raw == expected_units[kind], 'ManagedUnitChanged')
+def _bundle_kinds(manifest):
+    return ('runner',) + (('transport',) if manifest['schema_version'] == 2 else ())
+
+
+def _manifest(name, raw):
+    manifest = json.loads(raw)
+    require(isinstance(manifest, dict) and set(manifest) == {
+        'schema_version', 'name', 'config', 'config_sha256', 'state_file', 'interval_seconds', 'hashes'}
+        and type(manifest['schema_version']) is int and manifest['schema_version'] in (1, 2)
+        and manifest['name'] == name and isinstance(manifest['hashes'], dict)
+        and set(manifest['hashes']) == {'service', 'timer', *_bundle_kinds(manifest)}
+        and all(isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value)
+                for value in (manifest['config_sha256'], *manifest['hashes'].values())), 'InvalidManifest')
+    _operator_path(manifest['config'])
+    _operator_path(manifest['state_file'])
+    _units(name, manifest['config'], manifest['state_file'], manifest['interval_seconds'])
+    return manifest
+
+
+def _unit_ownership(name, manifest, paths):
+    """Check resolved units separately, also during interrupted bundle replacement."""
     infos = {}
     for kind in ('service', 'timer'):
         unit = paths[kind]
@@ -205,6 +216,28 @@ def _owned(name):
         else:
             require(info.get('FragmentPath', '') in ('', str(unit)), 'ForeignUnit')
         infos[kind] = info
+    return infos
+
+
+def _owned(name, *, allow_upgrade=False):
+    """Validate complete artifacts and systemd's resolved units, never a marker alone."""
+    work, paths = _locations(name)
+    require(allow_upgrade or not _upgrade_pending(name), 'UpgradeRecoveryRequired')
+    _directory(UNIT_DIR)
+    manifest = None
+    if work.exists() or work.is_symlink():
+        _directory(work, private=True)
+        manifest = _manifest(name, _read(paths['manifest']))
+        bundle = _bundle_kinds(manifest)
+        require({path.name for path in work.iterdir()} == {'manifest.json', *(paths[kind].name for kind in bundle)},
+                'UnknownManagedDirectory')
+        expected_units = _units(name, manifest['config'], manifest['state_file'], manifest['interval_seconds'])
+        for kind in (*bundle, 'service', 'timer'):
+            raw = _read(paths[kind], private=kind in bundle)
+            require(hashlib.sha256(raw).hexdigest() == manifest['hashes'][kind], 'ManagedFileChanged')
+            if kind in expected_units:
+                require(raw == expected_units[kind], 'ManagedUnitChanged')
+    infos = _unit_ownership(name, manifest, paths)
     return manifest, paths, infos
 
 
@@ -314,7 +347,302 @@ def install(name, config_path, interval=60):
                 'probe_started': 'scheduled', 'health': 'not_verified_by_installer'}
 
 
+def _operator_hashes(config_path, config):
+    paths = [config_path, config['token_file']]
+    if 'metrics_ssh' in config:
+        paths.extend(config['metrics_ssh'][key] for key in ('private_key_file', 'known_hosts_file'))
+    return {str(path): hashlib.sha256(_read(path)).hexdigest() for path in paths}
+
+
+def _timer_state(info):
+    require(info.get('UnitFileState') in ('enabled', 'enabled-runtime', 'disabled')
+            and info.get('ActiveState') in ('active', 'inactive'), 'TimerStateUnsupported')
+    return {'unit_file_state': info['UnitFileState'], 'active': info['ActiveState'] == 'active'}
+
+
+def _candidate_hashes(record):
+    # A pending journal from the first, single-file implementation remains
+    # recoverable after installing this newer service-management script.
+    return ({'runner': record['candidate_sha256']} if record['schema_version'] == 1
+            else record['candidate_hashes'])
+
+
+def _candidate_manifest(manifest, candidates):
+    changed = {**manifest, 'schema_version': 2 if 'transport' in candidates else 1,
+               'hashes': {**manifest['hashes'], **candidates}}
+    return (json.dumps(changed, sort_keys=True) + '\n').encode()
+
+
+def _upgrade_prepare(name):
+    manifest, paths, infos = _owned(name)
+    require(manifest is not None, 'InstallationRequired')
+    config, digest = _configuration(manifest['config'])
+    require(digest == manifest['config_sha256'] and config['state_file'] == manifest['state_file'],
+            'ConfigurationChangedRemoveThenInstall')
+    payloads = {}
+    for kind, source in (('transport', HELPER_SOURCE), ('runner', SOURCE)):
+        payloads[kind] = _read(source, private=False)
+        try:
+            compile(payloads[kind], str(source), 'exec', dont_inherit=True)
+        except (SyntaxError, ValueError):
+            raise Rejected('InvalidRunnerSource' if kind == 'runner' else 'InvalidTransportSource') from None
+    candidates = {kind: hashlib.sha256(raw).hexdigest() for kind, raw in payloads.items()}
+    previous = probe.sequence_state(config)
+    timer = _timer_state(infos['timer'])
+    old_manifest = _read(paths['manifest'])
+    old_payloads = {kind: _read(paths[kind]) for kind in _bundle_kinds(manifest)}
+    new_manifest = _candidate_manifest(manifest, candidates)
+    record = {'schema_version': 2, 'name': name,
+              'old_manifest': base64.b64encode(old_manifest).decode(),
+              'old_payloads': {kind: base64.b64encode(raw).decode() for kind, raw in old_payloads.items()},
+              'candidate_hashes': candidates, 'timer': timer,
+              'sequence_binding': previous['binding'], 'sequence_minimum': previous['sequence'],
+              'operator_hashes': _operator_hashes(manifest['config'], config)}
+    installed = {kind: manifest['hashes'][kind] for kind in _bundle_kinds(manifest)}
+    result = {'state': 'up_to_date' if manifest['schema_version'] == 2 and installed == candidates else 'upgrade_available',
+              'name': name, 'installed_sha256': manifest['hashes']['runner'],
+              'candidate_sha256': candidates['runner'],
+              'installed_schema_version': manifest['schema_version'], 'candidate_schema_version': 2,
+              'installed_hashes': installed, 'candidate_hashes': candidates,
+              'timer_enabled': timer['unit_file_state'] != 'disabled',
+              'timer_active': timer['active'], 'configuration_and_sequence': 'preserved',
+              'health': 'not_verified_by_installer'}
+    return result, record, payloads, new_manifest
+
+
+def upgrade_plan(name):
+    return _upgrade_prepare(name)[0]
+
+
+def _read_upgrade(name):
+    _directory(WORK_ROOT, private=True)
+    raw = _read(_upgrade_path(name), maximum=4 * 1024 * 1024)
+    record = json.loads(raw)
+    require(isinstance(record, dict) and type(record.get('schema_version')) is int
+            and record['schema_version'] in (1, 2), 'InvalidUpgradeJournal')
+    bundle_keys = {'old_runner', 'candidate_sha256'} if record['schema_version'] == 1 else {'old_payloads', 'candidate_hashes'}
+    require(set(record) == {
+        'schema_version', 'name', 'old_manifest', 'timer', 'sequence_binding',
+        'sequence_minimum', 'operator_hashes', *bundle_keys}
+        and record['name'] == name
+        and isinstance(record['timer'], dict) and set(record['timer']) == {'unit_file_state', 'active'}
+        and record['timer']['unit_file_state'] in ('enabled', 'enabled-runtime', 'disabled')
+        and type(record['timer']['active']) is bool
+        and isinstance(record['sequence_binding'], list)
+        and type(record['sequence_minimum']) is int and 1 <= record['sequence_minimum'] < 2**63 - 1
+        and isinstance(record['operator_hashes'], dict), 'InvalidUpgradeJournal')
+    candidates = _candidate_hashes(record)
+    require(isinstance(candidates, dict)
+            and set(candidates) == ({'runner'} if record['schema_version'] == 1 else {'runner', 'transport'})
+            and all(isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value)
+                    for value in candidates.values()), 'InvalidUpgradeJournal')
+    encoded = {'runner': record['old_runner']} if record['schema_version'] == 1 else record['old_payloads']
+    require(isinstance(encoded, dict) and set(encoded) in ({'runner'}, {'runner', 'transport'}), 'InvalidUpgradeJournal')
+    try:
+        old_payloads = {kind: base64.b64decode(value, validate=True) for kind, value in encoded.items()}
+        old_manifest = base64.b64decode(record['old_manifest'], validate=True)
+    except (TypeError, ValueError):
+        raise Rejected('InvalidUpgradeJournal') from None
+    require(all(len(raw) <= 1024 * 1024 for raw in (*old_payloads.values(), old_manifest)), 'InvalidUpgradeJournal')
+    manifest = _manifest(name, old_manifest)
+    require(set(old_payloads) == set(_bundle_kinds(manifest))
+            and (record['schema_version'] != 1 or manifest['schema_version'] == 1)
+            and all(hashlib.sha256(content).hexdigest() == manifest['hashes'][kind]
+                    for kind, content in old_payloads.items()), 'InvalidUpgradeJournal')
+    new_manifest = _candidate_manifest(manifest, candidates)
+    return raw, record, manifest, old_payloads, old_manifest, new_manifest
+
+
+def _upgrade_verify(name, record, manifest, old_manifest, new_manifest):
+    """Accept only known bundle bytes, including interrupted schema1 migration."""
+    work, paths = _locations(name)
+    _directory(UNIT_DIR)
+    _directory(work, private=True)
+    candidates = _candidate_hashes(record)
+    old_names = {'manifest.json', *(paths[kind].name for kind in _bundle_kinds(manifest))}
+    new_names = {'manifest.json', *(paths[kind].name for kind in candidates)}
+    present = {path.name for path in work.iterdir()}
+    require(present in (old_names, new_names),
+            'UnknownManagedDirectory')
+    expected = _units(name, manifest['config'], manifest['state_file'], manifest['interval_seconds'])
+    for kind in ('service', 'timer'):
+        raw = _read(paths[kind], private=False)
+        require(raw == expected[kind] and hashlib.sha256(raw).hexdigest() == manifest['hashes'][kind],
+                'ManagedUnitChanged')
+    for kind in candidates:
+        if paths[kind].name in present:
+            require(hashlib.sha256(_read(paths[kind])).hexdigest() in {
+                manifest['hashes'].get(kind), candidates[kind]}, 'ManagedFileChanged')
+    require(_read(paths['manifest']) in (old_manifest, new_manifest), 'ManagedFileChanged')
+    infos = _unit_ownership(name, manifest, paths)
+    require(infos['timer'].get('UnitFileState') == record['timer']['unit_file_state'], 'TimerStateChanged')
+    config, digest = _configuration(manifest['config'])
+    require(config['state_file'] == manifest['state_file'] and digest == manifest['config_sha256']
+            and _operator_hashes(manifest['config'], config) == record['operator_hashes'],
+            'ConfigurationChangedDuringUpgrade')
+    state = probe.sequence_state(config)
+    require(state is not None and state['binding'] == record['sequence_binding']
+            and state['sequence'] >= record['sequence_minimum'], 'SequenceChangedDuringUpgrade')
+    return paths, infos, config
+
+
+@contextmanager
+def _sequence_lock(config):
+    # Share the runner's actual flock; no counter is written or reconstructed.
+    path = _operator_path(config['state_file'] + '.lock')
+    _directory(path.parent, private=True)
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        metadata = os.fstat(descriptor)
+        require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.geteuid()
+                and not metadata.st_mode & 0o077, 'UnsafeSequenceLock')
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Rejected('ProbeAlreadyRunning') from None
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _replace_owned(path, previous, content, mode):
+    def unchanged():
+        if previous is None:
+            require(not path.exists() and not path.is_symlink(), 'ManagedFileChanged')
+        else:
+            require(_read(path) == previous, 'ManagedFileChanged')
+    unchanged()
+    # Stage outside the exact bundle directory. A power failure may
+    # leave a private code-only temporary file, but cannot obstruct recovery.
+    descriptor, temporary = tempfile.mkstemp(prefix='.pushok-probe-upgrade-', dir=WORK_ROOT)
+    try:
+        with os.fdopen(descriptor, 'wb') as output:
+            os.fchmod(output.fileno(), mode)
+            output.write(content)
+            output.flush()
+            os.fsync(output.fileno())
+        unchanged()
+        if previous is None:
+            # A schema1 installation has no transport helper. link publishes
+            # complete bytes without overwriting a concurrently created path.
+            os.link(temporary, path)
+        else:
+            os.replace(temporary, path)
+        _fsync_directory(path.parent)
+        _fsync_directory(WORK_ROOT)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _upgrade_stop(name, record, manifest, old_manifest, new_manifest):
+    paths, _, _ = _upgrade_verify(name, record, manifest, old_manifest, new_manifest)
+    _systemctl(['stop', paths['timer'].name])
+    _systemctl(['stop', paths['service'].name])
+    paths, infos, config = _upgrade_verify(name, record, manifest, old_manifest, new_manifest)
+    require(infos['timer'].get('ActiveState') == 'inactive'
+            and infos['service'].get('ActiveState') in ('inactive', 'failed')
+            and infos['service'].get('MainPID') == '0' and infos['service'].get('ControlPID') == '0',
+            'ProbeDidNotStop')
+    return paths, config
+
+
+def _upgrade_finish(name, journal_raw, record, manifest, old_manifest, new_manifest):
+    paths, _, _ = _upgrade_verify(name, record, manifest, old_manifest, new_manifest)
+    if record['timer']['active']:
+        _systemctl(['start', paths['timer'].name])
+    _, infos, _ = _upgrade_verify(name, record, manifest, old_manifest, new_manifest)
+    require(infos['timer'].get('ActiveState') == ('active' if record['timer']['active'] else 'inactive'),
+            'TimerStateNotRestored')
+    require(_read(_upgrade_path(name), maximum=4 * 1024 * 1024) == journal_raw, 'UpgradeJournalChanged')
+    _upgrade_path(name).unlink()
+    _fsync_directory(WORK_ROOT)
+
+
+def _recover_upgrade(name):
+    journal_raw, record, manifest, old_payloads, old_manifest, new_manifest = _read_upgrade(name)
+    paths, config = _upgrade_stop(name, record, manifest, old_manifest, new_manifest)
+    with _sequence_lock(config):
+        _upgrade_verify(name, record, manifest, old_manifest, new_manifest)
+        for kind, content in old_payloads.items():
+            current = _read(paths[kind])
+            if current != content:
+                _replace_owned(paths[kind], current, content, 0o700)
+        for kind in set(_candidate_hashes(record)) - set(old_payloads):
+            path = paths[kind]
+            if path.exists() or path.is_symlink():
+                require(hashlib.sha256(_read(path)).hexdigest() == _candidate_hashes(record)[kind], 'ManagedFileChanged')
+                path.unlink()
+                _fsync_directory(path.parent)
+        current = _read(paths['manifest'])
+        if current != old_manifest:
+            _replace_owned(paths['manifest'], current, old_manifest, 0o600)
+        _owned(name, allow_upgrade=True)
+    _upgrade_finish(name, journal_raw, record, manifest, old_manifest, new_manifest)
+    return {'state': 'recovered', 'name': name, 'installed_sha256': manifest['hashes']['runner'],
+            'installed_schema_version': manifest['schema_version'],
+            'installed_hashes': {kind: manifest['hashes'][kind] for kind in _bundle_kinds(manifest)},
+            'timer_enabled': record['timer']['unit_file_state'] != 'disabled',
+            'timer_active': record['timer']['active'], 'configuration_and_sequence': 'preserved',
+            'health': 'not_verified_by_installer'}
+
+
+def recover(name):
+    _root()
+    if not _upgrade_pending(name):
+        _owned(name)
+        return {'state': 'no_upgrade_pending', 'name': name}
+    with _lock():
+        try:
+            return _recover_upgrade(name)
+        except Exception:
+            if not _upgrade_pending(name):
+                raise Rejected('UpgradeCommitUnconfirmed') from None
+            raise Rejected('UpgradeRecoveryRequired') from None
+
+
+def upgrade(name):
+    _root()
+    _upgrade_prepare(name)  # Refuse unsafe/incompatible changes before writes.
+    with _lock():
+        result, record, payloads, new_manifest = _upgrade_prepare(name)
+        if result['state'] == 'up_to_date':
+            return result
+        journal_raw = (json.dumps(record, sort_keys=True) + '\n').encode()
+        _create(_upgrade_path(name), journal_raw, 0o600)
+        try:
+            _, saved, manifest, _, old_manifest, saved_new_manifest = _read_upgrade(name)
+            require(saved == record and saved_new_manifest == new_manifest, 'UpgradeJournalChanged')
+            paths, config = _upgrade_stop(name, record, manifest, old_manifest, new_manifest)
+            with _sequence_lock(config):
+                _upgrade_verify(name, record, manifest, old_manifest, new_manifest)
+                for kind in ('transport', 'runner'):
+                    previous = _read(paths[kind]) if kind in manifest['hashes'] else None
+                    if previous != payloads[kind]:
+                        _replace_owned(paths[kind], previous, payloads[kind], 0o700)
+                _replace_owned(paths['manifest'], old_manifest, new_manifest, 0o600)
+                _owned(name, allow_upgrade=True)
+            _upgrade_finish(name, journal_raw, record, manifest, old_manifest, new_manifest)
+        except Exception:
+            # The journal unlink is the commit boundary. If its directory fsync
+            # fails, the bundle is already consistent; do not invent a pending
+            # rollback whose journal no longer exists. Status can inspect it.
+            if not _upgrade_pending(name):
+                raise Rejected('UpgradeCommitUnconfirmed') from None
+            try:
+                _recover_upgrade(name)
+            except Exception:
+                raise Rejected('UpgradeRecoveryRequired') from None
+            raise Rejected('UpgradeFailedRolledBack') from None
+        return {**result, 'state': 'upgraded', 'installed_sha256': record['candidate_hashes']['runner'],
+                'installed_schema_version': 2, 'installed_hashes': record['candidate_hashes']}
+
+
 def status(name):
+    if _upgrade_pending(name):
+        _read_upgrade(name)
+        return {'state': 'upgrade_recovery_required', 'name': name,
+                'next_action': 'recover', 'health': 'not_verified_by_installer'}
     manifest, paths, infos = _owned(name)
     if manifest is None:
         return {'state': 'not_installed', 'name': name}
@@ -361,22 +689,25 @@ def remove(name):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('plan', 'install', 'status', 'remove'))
+    parser.add_argument('command', choices=('plan', 'install', 'status', 'remove',
+                                            'upgrade-plan', 'upgrade', 'recover'))
     parser.add_argument('--name', required=True)
     parser.add_argument('--config')
     parser.add_argument('--interval', type=int, default=60)
     args = parser.parse_args(argv)
     if args.command in ('plan', 'install') and not args.config:
         parser.error('--config is required for plan/install')
-    if args.command in ('status', 'remove') and (args.config or args.interval != 60):
-        parser.error('status/remove use the recorded installation, not new settings')
+    if args.command not in ('plan', 'install') and (args.config or args.interval != 60):
+        parser.error('This command uses the recorded installation, not new settings')
     try:
         if args.command == 'plan':
             result = plan(args.name, args.config, args.interval)[0]
         elif args.command == 'install':
             result = install(args.name, args.config, args.interval)
         else:
-            result = (status if args.command == 'status' else remove)(args.name)
+            operation = {'status': status, 'remove': remove, 'upgrade-plan': upgrade_plan,
+                         'upgrade': upgrade, 'recover': recover}[args.command]
+            result = operation(args.name)
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except (Rejected, probe.ProbeFailure) as error:

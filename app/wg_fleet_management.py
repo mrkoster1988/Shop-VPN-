@@ -16,6 +16,7 @@ from . import config as c, providers, servers, service, wg_fleet as fleet
 from . import wg_fleet_health as health
 from . import wg_fleet_endpoints as endpoints
 from . import wg_fleet_readiness as readiness
+from . import wg_fleet_topology as topology
 from .db import db
 from .security import admin
 
@@ -32,6 +33,13 @@ class Fields(BaseModel):
     location: str = Field(default='', max_length=80)
     capacity: int = Field(default=0, ge=0, le=1000000, strict=True)
     endpoint_ip: str | None = Field(default=None, max_length=45)
+    provider: str | None = Field(default=None, max_length=80)
+    failure_domain: str | None = Field(default=None, max_length=80)
+
+    @field_validator('provider', 'failure_domain')
+    @classmethod
+    def infrastructure_label(cls, value):
+        return None if value is None else topology.label(value)
 
     @field_validator('name', 'location')
     @classmethod
@@ -86,6 +94,11 @@ class ProbeRevoke(ProbeNode):
     generation: int = Field(ge=1,strict=True)
 
 
+class DrainPlan(ProbeNode):
+    deadline_hours: int = Field(default=24, ge=1, le=720, strict=True)
+    lost: bool = Field(default=False, strict=True)
+
+
 class EndpointUpdate(ProbeNode):
     endpoint_version: int = Field(ge=0,le=endpoints.MAX_VERSION,strict=True)
     address: str = Field(min_length=1,max_length=45)
@@ -97,6 +110,7 @@ def snapshot(conn, *, developer=False):
     from . import wg_fleet_endpoint_health
     now = int(time.time())
     nodes = []
+    resilience = topology.summaries(conn)
     for raw in conn.execute("""SELECT s.*,n.domain,n.endpoint_ip,n.dns_state,
             COALESCE(n.archived,0) AS archived FROM servers s
         LEFT JOIN wg_fleet_nodes n ON n.server_id=s.id WHERE s.protocol='wg'
@@ -127,6 +141,8 @@ def snapshot(conn, *, developer=False):
             'readiness': readiness.evaluate(conn,row,now=now),
             'observer': readiness.observer(conn,row['id'],row['version'],now=now),
             'endpoints': endpoints.inventory(conn,row['id']),
+            'topology': topology.metadata(conn,row['id']),
+            'resilience': resilience.get(row['id'], topology.empty_summary()),
         })
         for endpoint in item['endpoints']:
             if not endpoint['is_default']:
@@ -136,7 +152,8 @@ def snapshot(conn, *, developer=False):
             item['settings']['token_configured'] = bool(profile.get('token'))
         nodes.append(item)
     operations = [fleet.operation(conn, r[0]) for r in conn.execute('SELECT id FROM wg_fleet_operations ORDER BY created DESC,id LIMIT 100')]
-    return {'nodes': nodes, 'operations': operations, 'policy': fleet.policy(conn)}
+    return {'nodes': nodes, 'operations': operations, 'policy': fleet.policy(conn),
+            'capabilities': {'drain_plan': True, 'standby_separation': True, 'topology': True}}
 
 
 def _node(conn, sid, developer=True):
@@ -342,6 +359,7 @@ def _create(conn, payload):
     serial = conn.execute('INSERT INTO wg_fleet_nodes(server_id,endpoint_ip,dns_state,created) VALUES (?,?,?,?)',
                           (sid,data.endpoint_ip,'pending' if data.endpoint_ip else 'unconfigured',now)).lastrowid
     conn.execute('UPDATE wg_fleet_nodes SET domain=? WHERE server_id=?', (f'wg{serial}.{base}',sid))
+    topology.update(conn,sid,provider=data.provider,failure_domain=data.failure_domain,now=now)
     conn.execute("INSERT INTO server_changes(server_id,created,action,version) VALUES (?,?,'fleet_created',1)", (sid,now))
     return {'node': _node(conn,sid)}
 
@@ -392,6 +410,7 @@ def _update(conn, payload):
          None if changed_profile else row['error_code'],row['id']))
     if not changed_profile:
         fleet.carry_version(conn,row['id'],row['version'],row['version']+1)
+    topology.update(conn,row['id'],provider=data.provider,failure_domain=data.failure_domain)
     conn.execute("INSERT INTO server_changes(server_id,created,action,version) VALUES (?,?,'fleet_updated',?)", (row['id'],int(time.time()),row['version']+1))
     return {'node':_node(conn,row['id'])}
 
@@ -424,6 +443,12 @@ def _execute(conn, action, payload):
         return {'setup':_probe_setup(conn,row)}
     if action=='migration':
         return {'operation':fleet.operation(conn,_required_id(payload))}
+    if action=='drain_plan':
+        from . import wg_fleet_plan
+        data = DrainPlan.model_validate(payload)
+        row = _load_node(conn,data.model_dump())
+        return {'plan':wg_fleet_plan.build(conn,row['id'],data.version,
+                                          deadline_hours=data.deadline_hours,lost=data.lost)}
     if action=='retry':
         operation = fleet.operation(conn,_required_id(payload))
         conn.execute("UPDATE wg_fleet_placements SET next_attempt=0 WHERE server_id=? AND state!='revoked'", (operation['source_server_id'],))
@@ -432,8 +457,10 @@ def _execute(conn, action, payload):
     if action=='policy':
         old = fleet.policy(conn)
         _version(payload, old)
-        if type(payload.get('enabled')) is not bool or payload.get('standby_count') != 1:
+        if (type(payload.get('enabled')) is not bool or type(payload.get('standby_count')) is not int
+                or payload.get('standby_count') != 1):
             raise HTTPException(422, 'Резерв подписки должен быть равен одному.')
+        topology.set_policy(conn,payload.get('standby_separation',old['standby_separation']))
         conn.execute('UPDATE wg_fleet_policy SET enabled=?,version=version+1,updated=? WHERE id=1', (int(payload['enabled']),int(time.time())))
         return {'policy':fleet.policy(conn)}
     if action in ('state','drain'):
@@ -444,6 +471,9 @@ def _execute(conn, action, payload):
                 raise HTTPException(422, 'Проверьте режим переноса.')
             if not fleet.enabled(conn):
                 raise HTTPException(409, 'Сначала включите управление пулом WireGuard.')
+            if 'plan_token' in payload:
+                from . import wg_fleet_plan
+                wg_fleet_plan.verify(conn,payload)
             return {'operation':fleet.drain(conn,row['id'],row['version'],deadline_hours=payload.get('deadline_hours',24),lost=payload.get('lost',False))}
         state = payload.get('state')
         if state not in ('active','draining','disabled','maintenance'):
@@ -461,7 +491,7 @@ def _execute(conn, action, payload):
 async def command(data, actor, *, developer):
     if data.action in DEVELOPER_ACTIONS and not developer:
         raise HTTPException(403, 'Управление узлами доступно разработчику.')
-    if data.action not in MUTATIONS | {'snapshot','migration','probe_setup','endpoint_probe_setup'}:
+    if data.action not in MUTATIONS | {'snapshot','migration','drain_plan','probe_setup','endpoint_probe_setup'}:
         raise HTTPException(422, 'Неизвестное действие.')
     if data.action in MUTATIONS and data.request_id is None:
         raise HTTPException(422, 'Для действия требуется request_id UUID.')

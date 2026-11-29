@@ -90,3 +90,26 @@
 .wg-fleet-endpoint-status {font-size:12px;line-height:1.5;overflow-wrap:anywhere}
 .wg-fleet-endpoint-editor:not(:empty) {border-top:1px solid var(--line-soft,#294252);padding-top:12px}
 @media(max-width:430px){.wg-fleet-endpoint-health{grid-template-columns:minmax(0,1fr)}.wg-fleet-endpoints{padding:10px}}
+
+.wg-fleet-resilience,.wg-fleet-plan {display:grid;gap:10px;padding:12px;border:1px solid var(--line-soft,#294252);border-radius:11px}
+.wg-fleet-topology,.wg-fleet-resilience-facts,.wg-fleet-plan-counts,.wg-fleet-plan-target-facts {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+.wg-fleet-resilience-facts {grid-template-columns:repeat(3,minmax(0,1fr))}
+.wg-fleet-topology dd,.wg-fleet-resilience-facts dd,.wg-fleet-plan-counts dd,.wg-fleet-plan-target-facts dd {font-size:13px;line-height:1.5}
+.wg-fleet-plan:empty {display:none}
+.wg-fleet-plan[data-state=ready] {border-left:3px solid var(--mint,#65dec6)}
+.wg-fleet-plan[data-state=blocked] {border-left:3px solid #e5b36b}
+.wg-fleet-plan[data-state=stale] {opacity:.7}
+.wg-fleet-plan-actions,.wg-fleet-inspect-actions {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.wg-fleet-plan-actions button {flex:1 1 140px}
+.wg-fleet-plan-targets,.wg-fleet-plan-warnings {font-size:12px;line-height:1.5}
+.wg-fleet-plan-targets summary,.wg-fleet-plan-warnings summary {cursor:pointer;font-size:13px;font-weight:650;padding-block:5px}
+.wg-fleet-plan-target-list {display:grid;gap:9px;margin-top:7px}
+.wg-fleet-plan-target {border-top:1px solid var(--line-soft,#294252);padding-top:9px;display:grid;gap:7px}
+.wg-fleet-plan-target h4 {overflow-wrap:anywhere}
+.wg-fleet-plan ul {padding-left:18px;font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.wg-fleet-plan-blockers {color:#ffc17c}
+@media(max-width:430px){.wg-fleet-resilience-facts{grid-template-columns:repeat(2,minmax(0,1fr))}.wg-fleet-resilience,.wg-fleet-plan{padding:10px}}
+
+.shop-admin-ui .wg-fleet-resilience {background:#fafcfd}
+.shop-admin-ui .wg-fleet-plan {background:#f7fafb}
+.shop-admin-ui .wg-fleet-plan-blockers {color:#956016}

@@ -1,6 +1,7 @@
 """Periodic probe installation preserves credentials, counters and foreign units."""
 import base64
 from copy import deepcopy
+import hashlib
 import importlib.util
 import hashlib
 import json
@@ -62,7 +63,7 @@ def host(tmp_path, monkeypatch):
     monkeypatch.setattr(service, '_root', lambda: None)
     h = SimpleNamespace(root=tmp_path, settings=settings, state=state, units=units, config=config,
                         config_path=config_path, token=token, key=key, known=known, calls=[],
-                        enabled=False, active=False, fail_enable=False, overrides={}, last={})
+                        enabled=False, active=False, fail_enable=False, start_failures=0, overrides={}, last={})
 
     def systemctl(args):
         h.calls.append(list(args))
@@ -72,7 +73,8 @@ def host(tmp_path, monkeypatch):
             info = {'LoadState': 'loaded' if found else 'not-found', 'FragmentPath': str(path) if found else '',
                     'DropInPaths': '', 'UnitFileState': 'enabled' if h.enabled else 'disabled' if found else '',
                     'ActiveState': 'active' if args[1].endswith('.timer') and h.active else 'inactive',
-                    'Result': 'success', 'ExecMainStatus': '0', 'ExecMainStartTimestamp': ''}
+                    'Result': 'success', 'ExecMainStatus': '0', 'ExecMainStartTimestamp': '',
+                    'MainPID': '0', 'ControlPID': '0'}
             if args[1].endswith('.service'):
                 info.update(h.last)
             info.update(h.overrides)
@@ -83,8 +85,19 @@ def host(tmp_path, monkeypatch):
                 raise service.Rejected('SystemdCommandFailed')
         elif args[0] == 'disable':
             h.enabled = h.active = False
+        elif args[0] == 'start':
+            assert args[1].endswith('.timer')
+            if h.start_failures:
+                h.start_failures -= 1
+                raise service.Rejected('SystemdCommandFailed')
+            h.active = True
+        elif args[0] == 'stop':
+            if args[1].endswith('.timer'):
+                h.active = False
+            else:
+                h.last.update(ActiveState='inactive', MainPID='0', ControlPID='0')
         else:
-            assert args[0] in ('daemon-reload', 'stop')
+            assert args[0] == 'daemon-reload'
         return ''
 
     monkeypatch.setattr(service, '_systemctl', systemctl)
@@ -311,6 +324,443 @@ def test_busy_installer_lock_refuses_and_does_not_change_files(host):
         with pytest.raises(service.Rejected, match='InstallerAlreadyRunning'):
             service.install('wg1', host.config_path)
     assert supplied_files(host) == before and mutations(host) == []
+
+
+def upgrade_candidate(host):
+    service.install('wg1', host.config_path)
+    service.SOURCE.write_bytes(service.SOURCE.read_bytes() + b'\n# updated runner fixture\n')
+    service.HELPER_SOURCE.write_bytes(service.HELPER_SOURCE.read_bytes() + b'\n# updated transport fixture\n')
+    return service._locations('wg1')[1]
+
+
+def legacy_bundle(paths):
+    """An installed pre-helper bundle, including its actual standalone runner."""
+    manifest = json.loads(paths['manifest'].read_bytes())
+    manifest['schema_version'] = 1
+    manifest['hashes'].pop('transport')
+    paths['transport'].unlink()
+    paths['runner'].write_bytes(b'# trusted legacy standalone observer fixture\n')
+    manifest['hashes']['runner'] = hashlib.sha256(paths['runner'].read_bytes()).hexdigest()
+    private(paths['manifest'], (json.dumps(manifest, sort_keys=True) + '\n').encode())
+
+
+def managed_files(paths):
+    return {kind: path.read_bytes() if path.exists() else None for kind, path in paths.items()}
+
+
+def test_runner_upgrade_plan_is_readonly_and_repeats_preserve_operator_files(host, capsys):
+    paths = upgrade_candidate(host)
+    before = supplied_files(host)
+    original = {kind: path.read_bytes() for kind, path in paths.items()}
+    calls = list(mutations(host))
+    planned = service.upgrade_plan('wg1')
+    assert planned['state'] == 'upgrade_available'
+    assert planned['installed_sha256'] != planned['candidate_sha256']
+    assert mutations(host) == calls and not service._upgrade_pending('wg1')
+    assert {kind: path.read_bytes() for kind, path in paths.items()} == original
+    result = service.upgrade('wg1')
+    assert result['state'] == 'upgraded' and host.enabled and host.active
+    assert paths['runner'].read_bytes() == service.SOURCE.read_bytes()
+    assert paths['transport'].read_bytes() == service.HELPER_SOURCE.read_bytes()
+    assert result['installed_hashes'] == planned['candidate_hashes']
+    assert stat.S_IMODE(paths['runner'].stat().st_mode) == 0o700
+    assert supplied_files(host) == before
+    assert all(paths[kind].read_bytes() == original[kind] for kind in ('service', 'timer'))
+    assert not service._upgrade_pending('wg1')
+    assert not any(call[0] in ('enable', 'disable', 'daemon-reload') for call in mutations(host)[len(calls):])
+    after = list(mutations(host))
+    assert service.upgrade('wg1')['state'] == 'up_to_date'
+    assert mutations(host) == after
+    assert service.main(['upgrade-plan', '--name', 'wg1']) == 0
+    assert host.token.read_text() not in capsys.readouterr().out
+
+
+def test_helper_only_upgrade_is_detected_and_committed(host):
+    service.install('wg1', host.config_path)
+    _, paths = service._locations('wg1')
+    original_runner = paths['runner'].read_bytes()
+    original = supplied_files(host)
+    service.HELPER_SOURCE.write_bytes(service.HELPER_SOURCE.read_bytes() + b'\n# transport-only fix\n')
+    plan = service.upgrade_plan('wg1')
+    assert plan['state'] == 'upgrade_available'
+    assert plan['installed_sha256'] == plan['candidate_sha256']
+    assert plan['installed_hashes']['transport'] != plan['candidate_hashes']['transport']
+    assert service.upgrade('wg1')['state'] == 'upgraded'
+    assert paths['runner'].read_bytes() == original_runner
+    assert paths['transport'].read_bytes() == service.HELPER_SOURCE.read_bytes()
+    assert supplied_files(host) == original
+    assert service.upgrade('wg1')['state'] == 'up_to_date'
+
+
+@pytest.mark.parametrize('enabled, active', [(True, True), (True, False), (False, False), (False, True)])
+def test_schema1_upgrade_adds_helper_and_preserves_timer_and_registration(host, enabled, active):
+    service.install('wg1', host.config_path)
+    _, paths = service._locations('wg1')
+    legacy_bundle(paths)
+    host.enabled, host.active = enabled, active
+    original = supplied_files(host)
+    units = {kind: paths[kind].read_bytes() for kind in ('service', 'timer')}
+    assert service.status('wg1')['state'] == 'installed'
+    plan = service.upgrade_plan('wg1')
+    assert plan['installed_schema_version'] == 1 and plan['candidate_schema_version'] == 2
+    assert set(plan['installed_hashes']) == {'runner'}
+    assert not paths['transport'].exists()
+    result = service.upgrade('wg1')
+    assert result['state'] == 'upgraded' and result['installed_schema_version'] == 2
+    assert paths['transport'].read_bytes() == service.HELPER_SOURCE.read_bytes()
+    assert paths['transport'].stat().st_mode & 0o777 == 0o700
+    assert paths['runner'].read_bytes() == service.SOURCE.read_bytes()
+    assert json.loads(paths['manifest'].read_bytes())['schema_version'] == 2
+    assert supplied_files(host) == original
+    assert {kind: paths[kind].read_bytes() for kind in units} == units
+    assert (host.enabled, host.active) == (enabled, active)
+    assert service.upgrade('wg1')['state'] == 'up_to_date'
+    if enabled and active:
+        assert_copied_bundle_runs(service, paths, host.root)
+    assert service.remove('wg1')['state'] == 'removed'
+    assert not paths['transport'].exists()
+
+
+@pytest.mark.parametrize('foreign', ['file', 'symlink'])
+def test_schema1_upgrade_never_overwrites_unowned_helper(host, foreign):
+    service.install('wg1', host.config_path)
+    _, paths = service._locations('wg1')
+    legacy_bundle(paths)
+    if foreign == 'file':
+        private(paths['transport'], b'operator helper\n')
+    else:
+        paths['transport'].symlink_to(service.HELPER_SOURCE)
+    before = managed_files(paths)
+    calls = list(mutations(host))
+    with pytest.raises(service.Rejected, match='UnknownManagedDirectory'):
+        service.upgrade('wg1')
+    assert managed_files(paths) == before and mutations(host) == calls
+    assert not service._upgrade_pending('wg1')
+
+
+@pytest.mark.parametrize('enabled, active', [(False, False), (True, False), (False, True)])
+def test_upgrade_preserves_timer_enablement_and_activity_independently(host, enabled, active):
+    upgrade_candidate(host)
+    host.enabled, host.active = enabled, active
+    start = len(mutations(host))
+    result = service.upgrade('wg1')
+    assert (host.enabled, host.active) == (enabled, active)
+    assert (result['timer_enabled'], result['timer_active']) == (enabled, active)
+    calls = mutations(host)[start:]
+    assert not any(call[0] in ('enable', 'disable') for call in calls)
+    assert any(call[0] == 'start' for call in calls) is active
+
+
+@pytest.mark.parametrize('problem', ['missing-state', 'different-binding', 'config-changed',
+                                     'invalid-source', 'invalid-helper', 'foreign-dropin', 'modified-runner', 'modified-helper'])
+def test_upgrade_refuses_changed_identity_and_foreign_files_before_mutation(host, problem):
+    paths = upgrade_candidate(host)
+    if problem == 'missing-state':
+        Path(host.config['state_file']).unlink()
+    elif problem == 'different-binding':
+        data = json.loads(Path(host.config['state_file']).read_text())
+        data['binding'][1] += 1
+        private(Path(host.config['state_file']), json.dumps(data).encode())
+    elif problem == 'config-changed':
+        host.config['https_url'] = 'https://different.example.invalid/health'
+        private(host.config_path, json.dumps(host.config).encode())
+    elif problem == 'invalid-source':
+        service.SOURCE.write_text('def invalid source(\n')
+    elif problem == 'invalid-helper':
+        service.HELPER_SOURCE.write_text('def invalid source(\n')
+    elif problem == 'foreign-dropin':
+        Path(str(paths['service']) + '.d').mkdir()
+    elif problem == 'modified-runner':
+        paths['runner'].write_text('operator change\n')
+    else:
+        paths['transport'].write_text('operator change\n')
+    original = {kind: path.read_bytes() for kind, path in paths.items()}
+    calls = list(mutations(host))
+    with pytest.raises((service.Rejected, probe.ProbeFailure, OSError)):
+        service.upgrade('wg1')
+    assert mutations(host) == calls and not service._upgrade_pending('wg1')
+    assert {kind: path.read_bytes() for kind, path in paths.items()} == original
+
+
+@pytest.mark.parametrize('failed_kind', ['transport', 'runner', 'manifest'])
+def test_upgrade_write_failure_restores_original_runner_and_manifest(host, monkeypatch, failed_kind):
+    paths = upgrade_candidate(host)
+    original = {kind: path.read_bytes() for kind, path in paths.items()}
+    operator = supplied_files(host)
+    replace = service._replace_owned
+    failed = False
+    def fail_once(path, *args):
+        nonlocal failed
+        if path == paths[failed_kind] and not failed:
+            failed = True
+            raise OSError('synthetic write failure')
+        return replace(path, *args)
+    monkeypatch.setattr(service, '_replace_owned', fail_once)
+    with pytest.raises(service.Rejected, match='UpgradeFailedRolledBack'):
+        service.upgrade('wg1')
+    assert {kind: path.read_bytes() for kind, path in paths.items()} == original
+    assert supplied_files(host) == operator and host.enabled and host.active
+    assert not service._upgrade_pending('wg1')
+
+
+@pytest.mark.parametrize('failures', [1, 2])
+def test_upgrade_timer_failure_rolls_back_or_retains_recoverable_journal(host, failures):
+    paths = upgrade_candidate(host)
+    original = paths['runner'].read_bytes(), paths['manifest'].read_bytes()
+    host.start_failures = failures
+    with pytest.raises(service.Rejected, match='UpgradeFailedRolledBack' if failures == 1 else 'UpgradeRecoveryRequired'):
+        service.upgrade('wg1')
+    assert (paths['runner'].read_bytes(), paths['manifest'].read_bytes()) == original
+    if failures == 2:
+        assert service.status('wg1')['state'] == 'upgrade_recovery_required'
+        assert service.recover('wg1')['state'] == 'recovered'
+    assert host.enabled and host.active and not service._upgrade_pending('wg1')
+
+
+class PowerLoss(BaseException):
+    """Do not run the normal Exception rollback, as with an interrupted process."""
+
+
+def interrupt_upgrade(host, monkeypatch, point):
+    original_create, original_replace, original_systemctl = service._create, service._replace_owned, service._systemctl
+    paths = service._locations('wg1')[1]
+    def create(path, *args):
+        original_create(path, *args)
+        if point == 'journal' and path == service._upgrade_path('wg1'):
+            raise PowerLoss()
+    def replace(path, *args):
+        original_replace(path, *args)
+        if point in ('transport', 'runner', 'manifest') and path == paths[point]:
+            raise PowerLoss()
+    def systemctl(args):
+        result = original_systemctl(args)
+        if ((point == 'timer-stop' and args == ['stop', paths['timer'].name])
+                or (point == 'service-stop' and args == ['stop', paths['service'].name])
+                or (point == 'timer-start' and args == ['start', paths['timer'].name])):
+            raise PowerLoss()
+        return result
+    with monkeypatch.context() as patch:
+        patch.setattr(service, '_create', create)
+        patch.setattr(service, '_replace_owned', replace)
+        patch.setattr(service, '_systemctl', systemctl)
+        with pytest.raises(PowerLoss):
+            service.upgrade('wg1')
+
+
+@pytest.mark.parametrize('point', ['journal', 'timer-stop', 'service-stop', 'transport', 'runner', 'manifest', 'timer-start'])
+def test_interrupted_upgrade_recovers_old_runner_without_rewinding_sequence(host, monkeypatch, point):
+    paths = upgrade_candidate(host)
+    original = {kind: path.read_bytes() for kind, path in paths.items()}
+    interrupt_upgrade(host, monkeypatch, point)
+    assert service._upgrade_pending('wg1')
+    assert stat.S_IMODE(service._upgrade_path('wg1').stat().st_mode) == 0o600
+    assert service.status('wg1')['state'] == 'upgrade_recovery_required'
+    for operation in (lambda: service.install('wg1', host.config_path), lambda: service.remove('wg1'),
+                      lambda: service.upgrade_plan('wg1'), lambda: service.upgrade('wg1')):
+        with pytest.raises(service.Rejected, match='UpgradeRecoveryRequired'):
+            operation()
+    # A run may have committed a new counter immediately before power loss.
+    probe.next_sequence(host.config, require_existing=True)
+    operator = supplied_files(host)
+    assert service.recover('wg1')['state'] == 'recovered'
+    assert {kind: path.read_bytes() for kind, path in paths.items()} == original
+    assert supplied_files(host) == operator and host.enabled and host.active
+    assert not service._upgrade_pending('wg1')
+    assert service.recover('wg1')['state'] == 'no_upgrade_pending'
+
+
+@pytest.mark.parametrize('point', ['journal', 'service-stop', 'transport', 'runner', 'manifest', 'timer-start'])
+def test_interrupted_schema1_migration_recovers_original_bundle(host, monkeypatch, point):
+    paths = upgrade_candidate(host)
+    legacy_bundle(paths)
+    original = managed_files(paths)
+    interrupt_upgrade(host, monkeypatch, point)
+    assert service.status('wg1')['state'] == 'upgrade_recovery_required'
+    probe.next_sequence(host.config, require_existing=True)
+    operator = supplied_files(host)
+    result = service.recover('wg1')
+    assert result['installed_schema_version'] == 1
+    assert managed_files(paths) == original and not paths['transport'].exists()
+    assert supplied_files(host) == operator and host.active and host.enabled
+    assert service.status('wg1')['state'] == 'installed'
+    assert service.upgrade_plan('wg1')['state'] == 'upgrade_available'
+
+
+@pytest.mark.parametrize('old_schema', [1, 2])
+def test_foreign_helper_during_recovery_is_never_overwritten_or_deleted(host, monkeypatch, old_schema):
+    paths = upgrade_candidate(host)
+    if old_schema == 1:
+        legacy_bundle(paths)
+    interrupt_upgrade(host, monkeypatch, 'transport')
+    private(paths['transport'], b'operator replacement after interruption\n')
+    before = managed_files(paths)
+    calls = list(mutations(host))
+    with pytest.raises(service.Rejected, match='UpgradeRecoveryRequired'):
+        service.recover('wg1')
+    assert managed_files(paths) == before and mutations(host) == calls
+    assert service._upgrade_pending('wg1')
+
+
+@pytest.mark.parametrize('old_schema', [1, 2])
+def test_recovery_can_itself_resume_after_bundle_rollback_interruption(host, monkeypatch, old_schema):
+    paths = upgrade_candidate(host)
+    if old_schema == 1:
+        legacy_bundle(paths)
+    original = managed_files(paths)
+    interrupt_upgrade(host, monkeypatch, 'manifest')
+    original_replace, original_fsync = service._replace_owned, service._fsync_directory
+    def replace(path, *args):
+        original_replace(path, *args)
+        if old_schema == 2 and path == paths['runner']:
+            raise PowerLoss()
+    def sync(path):
+        original_fsync(path)
+        if old_schema == 1 and path == paths['manifest'].parent and not paths['transport'].exists():
+            raise PowerLoss()
+    with monkeypatch.context() as patch:
+        patch.setattr(service, '_replace_owned', replace)
+        patch.setattr(service, '_fsync_directory', sync)
+        with pytest.raises(PowerLoss):
+            service.recover('wg1')
+    assert service.status('wg1')['state'] == 'upgrade_recovery_required'
+    probe.next_sequence(host.config, require_existing=True)
+    operator = supplied_files(host)
+    assert service.recover('wg1')['state'] == 'recovered'
+    assert managed_files(paths) == original and supplied_files(host) == operator
+    assert host.enabled and host.active
+
+
+def test_pending_single_runner_journal_from_previous_installer_remains_recoverable(host):
+    service.install('wg1', host.config_path)
+    _, paths = service._locations('wg1')
+    legacy_bundle(paths)
+    original = managed_files(paths)
+    _, record, _, _ = service._upgrade_prepare('wg1')
+    legacy_candidate = b'# updated legacy standalone observer fixture\n'
+    record['schema_version'] = 1
+    record['old_runner'] = record.pop('old_payloads')['runner']
+    record.pop('candidate_hashes')
+    record['candidate_sha256'] = hashlib.sha256(legacy_candidate).hexdigest()
+    service._create(service._upgrade_path('wg1'), (json.dumps(record, sort_keys=True) + '\n').encode(), 0o600)
+    service._replace_owned(paths['runner'], paths['runner'].read_bytes(), legacy_candidate, 0o700)
+    host.active = False
+    operator = supplied_files(host)
+    assert service.status('wg1')['state'] == 'upgrade_recovery_required'
+    assert service.recover('wg1')['installed_schema_version'] == 1
+    assert managed_files(paths) == original and supplied_files(host) == operator
+    assert host.enabled and host.active and not service._upgrade_pending('wg1')
+
+
+@pytest.mark.parametrize('problem', ['runner', 'transport', 'unit', 'token', 'configuration', 'sequence-missing',
+                                     'sequence-rewound', 'timer-enablement', 'dropin', 'journal-symlink'])
+def test_recovery_refuses_unexpected_changes_without_overwriting_them(host, monkeypatch, problem):
+    probe.next_sequence(host.config)
+    paths = upgrade_candidate(host)
+    interrupt_upgrade(host, monkeypatch, 'runner')
+    if problem == 'runner':
+        paths['runner'].write_text('third party runner\n')
+    elif problem == 'transport':
+        paths['transport'].write_text('third party helper\n')
+    elif problem == 'unit':
+        paths['service'].write_text('third party service\n')
+    elif problem == 'token':
+        private(host.token, b'replacement-token-' + b'z' * 32)
+    elif problem == 'configuration':
+        host.config['https_url'] = 'https://changed.example.invalid/health'
+        private(host.config_path, json.dumps(host.config).encode())
+    elif problem == 'sequence-missing':
+        Path(host.config['state_file']).unlink()
+    elif problem == 'sequence-rewound':
+        data = json.loads(Path(host.config['state_file']).read_text())
+        data['sequence'] = 1
+        private(Path(host.config['state_file']), json.dumps(data).encode())
+    elif problem == 'timer-enablement':
+        host.enabled = False
+    elif problem == 'dropin':
+        Path(str(paths['timer']) + '.d').mkdir()
+    else:
+        target = host.root / 'foreign-journal'
+        service._upgrade_path('wg1').rename(target)
+        service._upgrade_path('wg1').symlink_to(target)
+    files = {path: path.read_bytes() for path in (*paths.values(), host.token, host.config_path)}
+    calls = list(mutations(host))
+    with pytest.raises(service.Rejected, match='UpgradeRecoveryRequired'):
+        service.recover('wg1')
+    assert mutations(host) == calls and service._upgrade_pending('wg1')
+    assert {path: path.read_bytes() for path in files} == files
+
+
+def test_running_manual_probe_blocks_upgrade_and_keeps_recovery_journal(host):
+    paths = upgrade_candidate(host)
+    old = paths['runner'].read_bytes()
+    with service._sequence_lock(host.config):
+        with pytest.raises(service.Rejected, match='UpgradeRecoveryRequired'):
+            service.upgrade('wg1')
+    assert paths['runner'].read_bytes() == old
+    assert service.recover('wg1')['state'] == 'recovered'
+
+
+def test_upgrade_uses_same_global_installer_lock(host):
+    upgrade_candidate(host)
+    calls = list(mutations(host))
+    with service._lock():
+        with pytest.raises(service.Rejected, match='InstallerAlreadyRunning'):
+            service.upgrade('wg1')
+    assert mutations(host) == calls and not service._upgrade_pending('wg1')
+
+
+def test_journal_creation_failure_never_stops_or_replaces_installed_probe(host, monkeypatch):
+    paths = upgrade_candidate(host)
+    original = {kind: path.read_bytes() for kind, path in paths.items()}
+    calls = list(mutations(host))
+    create = service._create
+    def unavailable(path, *args):
+        if path == service._upgrade_path('wg1'):
+            raise OSError('synthetic full filesystem')
+        return create(path, *args)
+    monkeypatch.setattr(service, '_create', unavailable)
+    with pytest.raises(OSError):
+        service.upgrade('wg1')
+    assert mutations(host) == calls and not service._upgrade_pending('wg1')
+    assert {kind: path.read_bytes() for kind, path in paths.items()} == original
+
+
+@pytest.mark.parametrize('interruption', [PowerLoss, OSError])
+def test_interruption_after_journal_unlink_leaves_a_consistent_committed_pair(host, monkeypatch, interruption):
+    paths = upgrade_candidate(host)
+    candidate = service.SOURCE.read_bytes()
+    fsync = service._fsync_directory
+    reached_journal = False
+    def lose_power_after_commit(path):
+        nonlocal reached_journal
+        fsync(path)
+        reached_journal = reached_journal or service._upgrade_pending('wg1')
+        if reached_journal and path == service.WORK_ROOT and not service._upgrade_pending('wg1'):
+            raise interruption()
+    with monkeypatch.context() as patch:
+        patch.setattr(service, '_fsync_directory', lose_power_after_commit)
+        if interruption is PowerLoss:
+            with pytest.raises(PowerLoss):
+                service.upgrade('wg1')
+        else:
+            with pytest.raises(service.Rejected, match='UpgradeCommitUnconfirmed'):
+                service.upgrade('wg1')
+    assert paths['runner'].read_bytes() == candidate
+    assert service.status('wg1')['state'] == 'installed'
+    assert service.recover('wg1')['state'] == 'no_upgrade_pending'
+    assert service.upgrade('wg1')['state'] == 'up_to_date'
+    assert host.active and host.enabled
+
+
+def test_nonzero_process_after_stop_prevents_runner_replacement(host):
+    paths = upgrade_candidate(host)
+    original = paths['runner'].read_bytes()
+    host.overrides['MainPID'] = '17'
+    with pytest.raises(service.Rejected, match='UpgradeRecoveryRequired'):
+        service.upgrade('wg1')
+    assert paths['runner'].read_bytes() == original and service._upgrade_pending('wg1')
+    host.overrides.clear()
+    assert service.recover('wg1')['state'] == 'recovered'
 
 
 @pytest.mark.parametrize('prefix', ['', '/shop', '/private/shop-vpn_2'])

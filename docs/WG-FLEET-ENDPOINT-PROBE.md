@@ -144,8 +144,30 @@ python3 scripts/wg_fleet_endpoint_probe_service.py status --name wg1-v6
 создаёт отдельные `pushok-wg-endpoint-probe-wg1-v6.service` и `.timer`, копию runner
 с общим transport и manifest в `/var/lib/pushok-wg-endpoint-probe-services/wg1-v6`. Файлы старого
 observer v1 не затрагиваются. Повторная установка с теми же параметрами не
-перезапускает службу и не сбрасывает sequence. При смене runner или конфигурации
-сначала удалите свою службу, затем установите заново:
+перезапускает службу и не сбрасывает sequence. Для новой совместимой версии комплекта
+выполните команды из доверенной копии нового релиза:
+
+```bash
+python3 scripts/wg_fleet_endpoint_probe_service.py upgrade-plan --name wg1-v6
+python3 scripts/wg_fleet_endpoint_probe_service.py upgrade --name wg1-v6
+```
+
+`upgrade-plan` только читает установку и выводит SHA-256 установленных runner/transport
+и кандидатов. `upgrade` заменяет весь комплект с долговечным журналом и откатом;
+при прежнем manifest версии 1 добавляет transport и переводит manifest на версию 2.
+Изменение только transport также обнаруживается. Сохраняются config, token, sequence, версии endpoint/узла, `probe_id`,
+`generation`, unit-файлы, интервал и независимые состояния enabled/active таймера.
+Остановленный таймер остаётся остановленным. Обновление обычного observer v1 и
+контейнера Shop не меняет этот отдельный runner.
+
+После прерывания `status` показывает `upgrade_recovery_required`; выполняется
+`python3 scripts/wg_fleet_endpoint_probe_service.py recover --name wg1-v6`.
+Журнал находится в `/var/lib/pushok-wg-endpoint-probe-services/.upgrade-wg1-v6.json`
+с правами `0600`. Восстановление возвращает прежний комплект, manifest и состояние таймера,
+не уменьшает sequence и не переписывает изменённую регистрацию. Полные условия
+обновления и отказа описаны в [общей инструкции](WG-FLEET-PROBE.md#обновление-runner-с-сохранением-регистрации).
+
+При смене конфигурации или интервала сначала удалите свою службу, затем установите заново:
 
 ```bash
 python3 scripts/wg_fleet_endpoint_probe_service.py remove --name wg1-v6
