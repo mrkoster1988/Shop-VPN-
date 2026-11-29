@@ -150,7 +150,7 @@ def admission_preview(conn,row):
     if not node['checked_at'] or not 0<=int(time.time())-node['checked_at']<=900:
         blockers.append('deploy_api_stale')
     return {'server_id':node['id'],'server_version':node['version'],
-            'routing_version':node['routing_version'],'ready':not blockers,'blockers':blockers}
+            'routing_version':node['routing_version'] or 0,'ready':not blockers,'blockers':sorted(set(blockers))}
 
 
 def snapshot(conn):
