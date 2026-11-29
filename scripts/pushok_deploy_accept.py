@@ -22,8 +22,7 @@ import pushok_deploy_controller as ctrl
 import wg_fleet_probe as probe
 
 DOMAIN=r'wg[1-9][0-9]{0,8}\.pushok\.shop'
-CONTROL_URLS=('https://pushok.shop/health','https://pushok.shop/shop/health',
-              'https://pushok.shop/api/flow/connectivity','https://pushok.shop/shop/api/flow/connectivity')
+CONTROL_URLS=('https://pushok.shop/health','https://pushok.shop/shop/health')
 DNS_SERVERS=('9.9.9.9','1.1.1.1','8.8.8.8')
 
 
@@ -134,12 +133,19 @@ def check(data,ip,domain,dns,control,status,confirm_ip):
             'https_url':control,'https_status':status})
     finally:
         # Delete only resources created by this invocation, not unrelated links.
-        if moved:
-            boot.command(['ip','-n',namespace,'link','del',iface])
-        elif link_created:
-            boot.command(['ip','link','del',iface])
+        cleanup_ok=True
+        if link_created:
+            try:
+                boot.command(['ip','-n',namespace,'link','del',iface] if moved
+                             else ['ip','link','del',iface])
+            except boot.DeployError:
+                cleanup_ok=False
         if ns_created:
-            boot.command(['ip','netns','del',namespace])
+            try:
+                boot.command(['ip','netns','del',namespace])
+            except boot.DeployError:
+                cleanup_ok=False
+        require(cleanup_ok,'TemporaryProbeCleanupNeedsReview')
     passed=bool(results and not results['failure_code'] and results['dns_ok']
                 and results['https_ok'] and results['handshake_at']>0
                 and results['rx_delta_bytes']>0 and results['tx_delta_bytes']>0)
