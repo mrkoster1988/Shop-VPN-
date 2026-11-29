@@ -204,8 +204,10 @@ def guard_registration(conn, actor, request_id, payload):
     if request_id!=job_id:
         raise HTTPException(409,'deploy_offer_changed')
     row=conn.execute('SELECT * FROM wg_deploy_jobs WHERE id=?',(job_id,)).fetchone()
-    reserved=conn.execute('SELECT id FROM wg_deploy_jobs WHERE ip=?',
-                          (payload.get('endpoint_ip'),)).fetchone()
+    ip=payload.get('endpoint_ip')
+    if not isinstance(ip,str):
+        raise HTTPException(422,'deploy_invalid_request')
+    reserved=conn.execute('SELECT id FROM wg_deploy_jobs WHERE ip=?',(ip,)).fetchone()
     if reserved is not None and reserved['id']!=job_id:
         raise HTTPException(409,'deploy_offer_conflict')
     if row is not None and (row['decision']!='approved'
