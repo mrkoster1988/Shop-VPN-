@@ -180,7 +180,7 @@ def verify(state):
             and ini.get('Account', 'username', fallback='') == 'pushokadmin'
             and ini.getboolean('Account', 'enable_totp', fallback=False)
             and ini.getboolean('Other', 'welcome_session', fallback=True) is False
-            and ini.get('Account', 'password', fallback='').startswith(('$2a$', '$2b$', '$2y$')),
+            and ini.get('Account', 'password', fallback='').startswith(tuple(chr(36) + prefix + chr(36) for prefix in ('2a', '2b', '2y'))),
             'DashboardAuthenticationNotConfirmed')
     require(ini.get('Peers', 'remote_endpoint', fallback='') == state['ip'],
             'DashboardEndpointMismatch')
