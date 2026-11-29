@@ -252,9 +252,11 @@ def test_fleet_migration_allows_only_reviewed_empty_tables_and_exact_disabled_po
         'wg_fleet_revocations','sqlite_sequence',
         'wg_fleet_endpoint_alternates','wg_fleet_endpoint_probes',
         'wg_fleet_endpoint_probe_tokens','wg_fleet_endpoint_health',
+        'wg_fleet_topology','wg_fleet_resilience_policy',
     }
     with sqlite3.connect(database) as conn:
         assert conn.execute('SELECT * FROM wg_fleet_policy').fetchall()==[(1,0,1,1,0)]
+        assert conn.execute('SELECT * FROM wg_fleet_resilience_policy').fetchall()==[(1,'any')]
         assert conn.execute('SELECT * FROM sqlite_sequence').fetchall()==[]
     compare_fleet_snapshot(stage,before,current,monkeypatch,restore)
 
@@ -297,6 +299,22 @@ def test_new_fleet_policy_requires_one_row_with_the_exact_schema(
 
 
 @pytest.mark.parametrize('restore',[False,True])
+@pytest.mark.parametrize('mutation',['strict_policy','missing_row','extra_row','wrong_columns'])
+def test_new_resilience_policy_must_preserve_legacy_selection_default(
+        fleet_migration_snapshot,monkeypatch,restore,mutation):
+    stage,before,database,data=fleet_migration_snapshot
+    if mutation=='strict_policy':
+        with sqlite3.connect(database) as conn:
+            conn.execute("UPDATE wg_fleet_resilience_policy SET standby_separation='different_provider'")
+    current=data.snapshot(str(database))
+    if mutation=='missing_row':current['counts']['wg_fleet_resilience_policy']=0
+    elif mutation=='extra_row':current['counts']['wg_fleet_resilience_policy']=2
+    elif mutation=='wrong_columns':current['table_columns']['wg_fleet_resilience_policy']=['id','mode']
+    with pytest.raises(s.StageError,match='Unexpected initial WG fleet resilience policy'):
+        compare_fleet_snapshot(stage,before,current,monkeypatch,restore)
+
+
+@pytest.mark.parametrize('restore',[False,True])
 @pytest.mark.parametrize('table',['wg_fleet_unreviewed','unreviewed_table'])
 def test_new_fleet_allowlist_never_accepts_unknown_tables(
         fleet_migration_snapshot,monkeypatch,restore,table):
@@ -309,19 +327,23 @@ def test_new_fleet_allowlist_never_accepts_unknown_tables(
 
 
 @pytest.mark.parametrize('restore',[False,True])
-@pytest.mark.parametrize('table',['wg_fleet_audit','wg_fleet_policy','sqlite_sequence'])
+@pytest.mark.parametrize('table',['wg_fleet_audit','wg_fleet_policy','wg_fleet_topology','wg_fleet_resilience_policy','sqlite_sequence'])
 def test_existing_fleet_rows_and_sequence_are_preserved_instead_of_reset(
         fleet_migration_snapshot,monkeypatch,restore,table):
     stage,_,database,data=fleet_migration_snapshot
     with sqlite3.connect(database) as conn:
         conn.execute("INSERT INTO wg_fleet_audit VALUES(1,'fixture','created','existing-node',1)")
         conn.execute('UPDATE wg_fleet_policy SET enabled=1,version=3,updated=123')
+        conn.execute("INSERT INTO wg_fleet_topology VALUES('existing-node','Provider','Region',123)")
+        conn.execute("UPDATE wg_fleet_resilience_policy SET standby_separation='different_failure_domain'")
         conn.execute("INSERT INTO wg_fleet_nodes(server_id,created) VALUES('existing-node',1)")
     before=data.snapshot(str(database))
     compare_fleet_snapshot(stage,before,before,monkeypatch,restore)
     with sqlite3.connect(database) as conn:
         if table=='wg_fleet_audit':conn.execute("UPDATE wg_fleet_audit SET action='changed'")
         elif table=='wg_fleet_policy':conn.execute('UPDATE wg_fleet_policy SET enabled=0')
+        elif table=='wg_fleet_topology':conn.execute("UPDATE wg_fleet_topology SET provider='Changed'")
+        elif table=='wg_fleet_resilience_policy':conn.execute("UPDATE wg_fleet_resilience_policy SET standby_separation='any'")
         else:conn.execute("UPDATE sqlite_sequence SET seq=2 WHERE name='wg_fleet_nodes'")
     current=data.snapshot(str(database))
     with pytest.raises(s.StageError,match='changed='+table):

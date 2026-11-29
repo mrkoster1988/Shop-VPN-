@@ -88,11 +88,15 @@ def create_schema(conn):
     from . import wg_fleet_endpoints, wg_fleet_endpoint_probes
     wg_fleet_endpoints.create_schema(conn)
     wg_fleet_endpoint_probes.create_schema(conn)
+    from . import wg_fleet_topology
+    wg_fleet_topology.create_schema(conn)
 
 
 def policy(conn):
+    from . import wg_fleet_topology
     row = dict(conn.execute('SELECT enabled,standby_count,version FROM wg_fleet_policy WHERE id=1').fetchone())
     row['enabled'] = bool(row['enabled'])
+    row['standby_separation'] = wg_fleet_topology.policy(conn)
     return row
 
 
@@ -281,6 +285,14 @@ def sync_primary(conn, sub):
         _remember(conn, sub, node, identity, 'device', device['secret'], device['expires'], device_id=device['id'])
 
 
+def standby_candidates(conn, sub, *, exclude=(), now=None):
+    """Apply explicit infrastructure constraints before choosing minimum load."""
+    from . import wg_fleet_topology
+    options = candidates(conn, exclude=tuple(exclude) + (sub['server_id'],), now=now,
+                         guest=bool(sub.get('wg_configuration')))
+    return [row for row in options if wg_fleet_topology.selection_allowed(conn, sub['server_id'], row['id'])]
+
+
 def reserve_standby(conn, sub, *, now=None):
     """Caller holds BEGIN IMMEDIATE: selection and reservation are indivisible."""
     if not conn.in_transaction:
@@ -292,7 +304,7 @@ def reserve_standby(conn, sub, *, now=None):
         return dict(existing) if existing['state'] in ('pending','active') else None
     exclude = [r[0] for r in conn.execute("SELECT DISTINCT server_id FROM wg_fleet_placements WHERE subscription_id=? AND state!='revoked'", (sub['id'],))]
     exclude.append(sub['server_id'])
-    options = candidates(conn, exclude=exclude, now=now, guest=bool(sub.get('wg_configuration')))
+    options = standby_candidates(conn, sub, exclude=exclude, now=now)
     if not options:
         return None
     node = options[0]
@@ -581,7 +593,7 @@ async def reconcile(max_jobs=20):
                     if standby:
                         node = conn.execute('SELECT * FROM servers WHERE id=?', (standby['server_id'],)).fetchone()
                         status = health.health_summary(conn, node['id'], node['version'], now=now)
-                        replacements = candidates(conn,exclude=(sub['server_id'],node['id']),now=now) if status['failover_evidence'] and confirmed_failure(conn,node['id'],now) else []
+                        replacements = standby_candidates(conn,sub,exclude=(node['id'],),now=now) if status['failover_evidence'] and confirmed_failure(conn,node['id'],now) else []
                         if node['state'] != 'active' or bool(replacements) or status['status']=='configuration_changed':
                             operation=conn.execute("SELECT deadline FROM wg_fleet_operations WHERE source_server_id=? AND state!='completed'",(node['id'],)).fetchone()
                             deadline=operation['deadline'] if operation else now+86400 if node['state']=='draining' else now
@@ -599,13 +611,21 @@ async def reconcile(max_jobs=20):
         if active_policy:
             for node in conn.execute("SELECT s.* FROM servers s JOIN wg_fleet_probes p ON p.server_id=s.id WHERE s.state='active'").fetchall():
                 state = health.health_summary(conn, node['id'], node['version'], now=now)
-                bound = conn.execute("SELECT 1 FROM subscriptions WHERE server_id=? AND state='active' AND expires>?", (node['id'], now)).fetchone()
-                alternate = bool(candidates(conn,exclude=(node['id'],),now=now)) if bound and state['failover_evidence'] else False
+                # Admission must use the same infrastructure and guest-scope
+                # constraints as a new reserve. At most two scope rows avoid
+                # repeating the fleet scan for every account on a failed node.
+                bound = conn.execute("""SELECT DISTINCT server_id,
+                    (COALESCE(wg_configuration,'')!='') AS wg_configuration
+                    FROM subscriptions WHERE server_id=? AND protocol='wg'
+                    AND state='active' AND expires>?""", (node['id'], now)).fetchall()
+                alternate = any(standby_candidates(conn,dict(sub),now=now)
+                                for sub in bound) if state['failover_evidence'] else False
                 if not alternate and bound and state['failover_evidence']:
                     for ready in conn.execute("""SELECT DISTINCT s.id,s.version FROM wg_fleet_placements p
                         JOIN servers s ON s.id=p.server_id JOIN subscriptions sub ON sub.id=p.subscription_id
-                        WHERE sub.server_id=? AND p.role='standby' AND p.state='active' AND s.state='active'
-                        AND p.target_expires=sub.expires AND p.server_version=s.version""",(node['id'],)):
+                        WHERE sub.server_id=? AND sub.protocol='wg' AND sub.state='active' AND sub.expires>?
+                        AND p.role='standby' AND p.state='active' AND s.state='active'
+                        AND p.target_expires=sub.expires AND p.server_version=s.version""",(node['id'],now)):
                         if health.health_summary(conn,ready['id'],ready['version'],now=now)['healthy']:
                             alternate=True
                             break

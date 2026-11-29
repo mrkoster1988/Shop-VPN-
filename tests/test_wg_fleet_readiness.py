@@ -44,10 +44,12 @@ def test_policy_off_allows_preparation_without_enabling_issuance(client):
     node('node-a')
     with db() as conn:
         row = published(conn)
+        assert management.snapshot(conn)['capabilities'] == {
+            'drain_plan':True,'standby_separation':True,'topology':True}
         assert row['readiness'] == {
             'can_activate':True,'eligible_for_new':False,'activation_blockers':[],
             'allocation_blockers':['policy_disabled'],'configuration_scope':'standard'}
-        assert fleet.policy(conn) == {'enabled':False,'standby_count':1,'version':1}
+        assert fleet.policy(conn) == {'enabled':False,'standby_count':1,'version':1,'standby_separation':'any'}
         # Internal candidates retain their technical meaning; callers own policy.
         assert [candidate['id'] for candidate in fleet.candidates(conn)] == ['node-a']
         conn.execute("UPDATE servers SET state='disabled' WHERE id='node-a'")
@@ -55,7 +57,7 @@ def test_policy_off_allows_preparation_without_enabling_issuance(client):
     assert result.status_code == 200, result.text
     assert result.json()['node']['readiness']['allocation_blockers'] == ['policy_disabled']
     with db() as conn:
-        assert fleet.policy(conn) == {'enabled':False,'standby_count':1,'version':1}
+        assert fleet.policy(conn) == {'enabled':False,'standby_count':1,'version':1,'standby_separation':'any'}
         assert conn.execute('SELECT count(*) FROM wg_fleet_placements').fetchone()[0] == 0
 
 
@@ -156,7 +158,7 @@ def test_enrollment_retry_is_encrypted_audited_and_expires_on_rotation(client,mo
         assert json.loads(c.decrypt(json.loads(receipt)['ciphertext']))['enrollment'] == credential
         assert conn.execute("SELECT count(*) FROM wg_fleet_audit WHERE action='probe_enroll'").fetchone()[0] == 1
         assert conn.execute('SELECT count(*) FROM wg_fleet_failures').fetchone()[0] == 0
-        assert fleet.policy(conn) == {'enabled':False,'standby_count':1,'version':1}
+        assert fleet.policy(conn) == {'enabled':False,'standby_count':1,'version':1,'standby_separation':'any'}
         assert credential['token'] not in json.dumps(management.snapshot(conn,developer=True))
     assert command(client,'probe_enroll',{'id':'node-a','version':2},rid).status_code == 409
     second = enroll(client)['enrollment']

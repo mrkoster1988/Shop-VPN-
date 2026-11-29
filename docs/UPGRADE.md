@@ -1,9 +1,9 @@
-# Управляемое обновление Shop — v2.034
+# Управляемое обновление Shop — v2.035
 
-## Актуальный переход с v2.033
+## Актуальный переход с v2.034
 
-Обновлятор v2.034 поддерживает **v2.033 → v2.034**, а также версии
-v0.021–v0.068 и v2.000–v2.032 из `scripts/upgrade.py:SUPPORTED`. Команды ниже
+Обновлятор v2.035 поддерживает **v2.034 → v2.035**, а также версии
+v0.021–v0.068 и v2.000–v2.033 из `scripts/upgrade.py:SUPPORTED`. Команды ниже
 предназначены для установки через наш установщик в `/opt/pushok-vpn` с
 `installer.json` и `compose.install.json`. Для установки рядом с MTProxy в
 `/opt/pushok-shop` действует [отдельный штатный обновлятор](AUTOMATIC-UPDATES-MTPROXY-EDGE.md).
@@ -11,13 +11,13 @@ v0.021–v0.068 и v2.000–v2.032 из `scripts/upgrade.py:SUPPORTED`. Кома
 план и подтверждение установки; команды ниже описывают ручной запуск той же
 процедуры для установки без такой службы.
 
-После публикации v2.034 начните с плана, привязанного к этому тегу:
+После публикации v2.035 начните с плана, привязанного к этому тегу:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.034/install.sh | bash -s -- --upgrade plan --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.035/install.sh | bash -s -- --upgrade plan --dir /opt/pushok-vpn
 ```
 
-Проверьте `previous`, `target: "v2.034"` и `plan_only: true`. Сохраните внешнюю
+Проверьте `previous`, `target: "v2.035"` и `plan_only: true`. Сохраните внешнюю
 резервную копию по [BACKUP.md](BACKUP.md). Подготовка собирает новый образ,
 останавливает Shop, проверяет зашифрованную копию и мигрирует её в отдельный
 том. До активации магазин остаётся в обслуживании. `prepare` запросит
@@ -25,41 +25,44 @@ curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.034/insta
 можно указать через `--password-file`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.034/install.sh | bash -s -- --upgrade prepare --dir /opt/pushok-vpn
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.034/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.035/install.sh | bash -s -- --upgrade prepare --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.035/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
 ```
 
 После успешного `ready` выполните отдельную активацию и подтвердите `committed`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.034/install.sh | bash -s -- --upgrade activate --dir /opt/pushok-vpn
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.034/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.035/install.sh | bash -s -- --upgrade activate --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.035/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
 ```
 
 При ошибке сначала проверьте `status`. До начала активации доступен откат
 этим же инструментом:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.034/install.sh | bash -s -- --upgrade rollback --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.035/install.sh | bash -s -- --upgrade rollback --dir /opt/pushok-vpn
 ```
 
 После начала `activate` откат базы заблокирован: сначала нужна сверка новых
 платежей и VPN-состояний. Сохраняйте журнал операции, прежний том, образ и копию.
-Обновление разделяет отказ передачи трафика, недоступность контрольного
-HTTPS-сервиса, ошибку наблюдателя и отсутствие метрик нагрузки.
-[Состав и проверка](RELEASE-v2.034.md). Схема базы в этом выпуске не меняется;
-уже выданные ключи, сроки доступа и форматы подписок v1/v2/v3 сохраняются.
-Использование IPv6 требует отдельной приёмки.
+Выпуск добавляет предварительный план вывода узла и правило независимости
+резервов. [Состав и проверка](RELEASE-v2.035.md). Создаются две таблицы:
+метки инфраструктуры и политика выбора резерва. По умолчанию сохранены прежнее
+правило `any`, выбранное состояние распределения и все данные аккаунтов.
+Уже выданные ключи, сроки доступа и форматы подписок v1/v2/v3 сохраняются.
 
-Служба внешнего наблюдателя устанавливается отдельно от Shop. Сначала
-обновите принимающий Shop, затем выполните штатное удаление и установку
-комплекта наблюдателя по [WG-FLEET-PROBE.md](WG-FLEET-PROBE.md).
-Новый комплект включает общий HTTPS-модуль; копирования одного старого
-скрипта недостаточно. Сохраните конфигурацию, технический peer, секрет и
-счётчик отчётов. Старый установленный комплект продолжает читаться командами
-состояния и удаления; старый коллектор не различает HTTP-ошибку контрольного
-сервиса и отказ пути, поэтому новая классификация требует обновления обоих
-компонентов.
+Служба внешнего наблюдателя обновляется отдельно от Shop. Сначала обновите
+принимающий Shop, затем выполните `upgrade-plan`, `upgrade` и `status` на
+хосте наблюдения из проверенного выпуска по
+[WG-FLEET-PROBE.md](WG-FLEET-PROBE.md). Эти команды сохраняют настройки,
+токен, регистрацию, sequence и состояние таймера; поддерживаются прежний
+одиночный runner и новый комплект с HTTPS-модулем. Для прерванного обновления
+предусмотрен `recover`, который сверяет журнал перед восстановлением.
+
+Mini App 2.54 проверяет объявленные возможности Shop до новых команд. Это
+предотвращает молчаливое игнорирование нового правила старым backend.
+После изменения параметров узла наблюдатели дополнительных IPv4/IPv6-адресов
+по-прежнему требуют новой регистрации и свежего отчёта.
 
 Публикация после полного CI подтверждает проверки кода и стендовые сценарии.
 Работу конкретной VPS, платежи, выдачу доступа и реальный трафик проверяют
@@ -69,7 +72,7 @@ HTTPS-сервиса, ошибку наблюдателя и отсутстви�
 ## Историческая инструкция v0.068
 
 Далее сохранено описание прежнего выпуска. Его ссылки и команды закреплены
-на **v0.068**; для текущего перехода используйте раздел v2.034 выше.
+на **v0.068**; для текущего перехода используйте раздел v2.035 выше.
 
 Админка умеет проверять стабильный релиз по расписанию и показывать описание изменений:
 [Настройка проверки](UPDATE_CHECKER.md). Без отдельной службы установка выполняется командами ниже. В Unreleased добавлена

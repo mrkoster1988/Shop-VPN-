@@ -1,4 +1,4 @@
-# Обновление Shop рядом с MTProxy без installer.json
+# Обновление Shop рядом с MTProxy — v2.035
 
 Действует для **существующей установки** `/opt/pushok-shop` с контейнером
 `pushok-shop`, Compose-проектом `pushok-shop`, образом
@@ -21,14 +21,44 @@
 Он *не* меняет Caddy, MTProxy, Pushok ID, WGDashboard, DNS или WireGuard-пиры.
 Не используется основной `compose.yaml` (host network, занятый порт 8000).
 
-## 1. Проверить VPS без изменений
+## Если автоматическое обновление уже включено
+
+Используйте существующий последовательный обновлятор по
+[AUTOMATIC-UPDATES-MTPROXY-EDGE.md](AUTOMATIC-UPDATES-MTPROXY-EDGE.md).
+После публикации v2.035 каждый запуск устанавливает только следующий
+опубликованный релиз. Если VPS отстаёт на несколько версий, промежуточные
+выпуски применяются по очереди. Повторная установка таймера для этого не нужна.
+
+Проверить установленную версию, ближайший выпуск и состояние таймера можно
+без изменения контейнера:
+
+```bash
+python3 -B /opt/pushok-shop/scripts/edge_auto_update.py plan
+python3 -B /opt/pushok-shop/scripts/edge_auto_update.py status
+systemctl list-timers --all 'pushok-shop-edge-autoupdate*'
+python3 -B /opt/pushok-shop/scripts/upgrade_mtproxy_edge.py status \
+  --dir /opt/pushok-shop
+```
+
+`plan` показывает фактическую `installed` и `next_release`. `status`
+автообновлятора показывает сохранённый результат последнего запуска, а не
+независимую проверку текущего контейнера. Если запусков ещё не было, файл
+результата может отсутствовать. При незавершённой операции сначала
+разбирают её журнал; удаление lock-файла или ручная замена фазы не завершает
+обновление. Обновление внешнего хоста наблюдения выполняется отдельно по
+[инструкции наблюдателя](WG-FLEET-PROBE.md).
+
+## 1. Подготовить исходники и проверить ручное обновление
+
+Команды ниже относятся к ручному обновлению после публикации **v2.035**.
+Проверка `plan` не начинает установку.
 
 ```bash
 cd /opt/pushok-shop
 git status --short
 git pull --ff-only origin main
 python3 scripts/upgrade_mtproxy_edge.py plan \
-  --dir /opt/pushok-shop --release v0.068
+  --dir /opt/pushok-shop --release v2.035
 ```
 
 `git pull --ff-only` меняет отслеживаемые исходники, но не перезапускает
@@ -38,6 +68,7 @@ python3 scripts/upgrade_mtproxy_edge.py plan \
 замену Compose. Работающий Shop продолжает использовать прежний образ.
 
 `plan` читает:
+
 - эффективный Compose-конфиг (ровно один сервис `shop`);
 - метки действующего контейнера и точный перечень Compose-файлов;
 - образ, именованный том `pushok_shop_data` и права `.env`;
@@ -61,7 +92,7 @@ python3 scripts/upgrade_mtproxy_edge.py plan \
 cd /opt/pushok-shop
 sudo python3 scripts/upgrade_mtproxy_edge.py apply \
   --dir /opt/pushok-shop \
-  --release v0.068 \
+  --release v2.035 \
   --confirm-edge-upgrade
 ```
 
@@ -103,7 +134,11 @@ curl --fail --silent --show-error https://pushok.shop/shop/health
 curl --fail --silent --show-error https://pushok.shop/shop/api/version
 ```
 
-После успешного обновления `/shop/api/version` должен вернуть `v0.068`.
+После успешного обновления `/shop/api/version` должен вернуть `v2.035`.
+Этот выпуск добавляет таблицы меток инфраструктуры и политики резерва;
+по умолчанию действует прежнее правило `any`. Текущее состояние распределения,
+аккаунты, оплаченные сроки и выданные подключения сохраняются.
+Подробности — в [составе выпуска](RELEASE-v2.035.md).
 Проверка health не заменяет тест выдачи нового пира в WGDashboard,
 работы WireGuard, входа через Telegram, продления, отзыва и платежей.
 
@@ -111,7 +146,7 @@ curl --fail --silent --show-error https://pushok.shop/shop/api/version
 
 - `failed_before_switch`: контейнер Shop не должен был переключаться;
   проверьте фактический `docker inspect` и журнал перед новой попыткой.
-- `recovery_required`: тег image или контейнер могли уже переключиться.
+- `switching` или `recovery_required`: тег image или контейнер могли уже переключиться.
   Повторный запуск **заблокирован** до ручной диагностики.
 - `complete`: сервис обновлён; не удаляйте старый образ, зашифрованную
   копию и журнал, пока не проверены реальные подписки.

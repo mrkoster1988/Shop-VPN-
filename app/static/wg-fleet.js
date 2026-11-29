@@ -7,6 +7,10 @@ window.pushokWgFleet = (() => {
   const messages = {
     wg_fleet_disabled:'Управление серверами пока выключено в Shop.',
     wg_fleet_management_disabled:'Управление серверами из Mini App пока выключено в Shop.',
+    wg_fleet_plan_changed:'Состояние парка изменилось. Рассчитайте перенос заново.',
+    wg_fleet_plan_expired:'Расчёт устарел. Рассчитайте перенос заново.',
+    wg_fleet_plan_invalid:'Shop не подтвердил расчёт. Рассчитайте перенос заново.',
+    wg_fleet_plan_not_ready:'Устраните препятствия и рассчитайте перенос заново.',
     wg_fleet_invalid_input:'Проверьте параметры узла. Адрес панели указывается без пароля и токена в ссылке.',
     wg_fleet_changed:'Параметры уже изменились. Обновите список и повторите действие.',
     wg_fleet_version_conflict:'Параметры уже изменились. Обновите список и повторите действие.',
@@ -52,8 +56,9 @@ window.pushokWgFleet = (() => {
   }
   function notice(message){const node=$('wg-fleet-status');if(node)node.textContent=message;}
 
+  const planCleanups=new Set();
   let activeHost=null,activeRoute='',pollTimer=null;
-  function reset(){clearTimeout(pollTimer);pollTimer=null;if(activeHost){activeHost.querySelectorAll('input[type=password]').forEach(node=>{node.value='';});activeHost.replaceChildren();}activeHost=null;}
+  function reset(){for(const clear of [...planCleanups])clear();clearTimeout(pollTimer);pollTimer=null;if(activeHost){activeHost.querySelectorAll('input[type=password]').forEach(node=>{node.value='';});activeHost.replaceChildren();}activeHost=null;}
   const staff = () => canGroup('servers_read');
   const numeric = value => typeof value === 'number' && Number.isFinite(value);
   const display = value => numeric(value) ? value.toLocaleString('ru-RU',{maximumFractionDigits:1}) : '—';
@@ -118,9 +123,11 @@ window.pushokWgFleet = (() => {
   function connectionForm(row,done,cancel,alive){
     const form=el('form',undefined,'wg-fleet-form'),grid=el('div',undefined,'wg-fleet-form-grid');
     const name=input(row?.name||''),place=input(row?.location||''),capacity=integer(row?.capacity??500,0,1000000);
+    const provider=input(row?.topology?.provider||''),failureDomain=input(row?.topology?.failure_domain||'');
+    provider.maxLength=failureDomain.maxLength=80;provider.placeholder='Название провайдера';failureDomain.placeholder='Например, дата-центр или общий хост';
     const endpoint=input(row?.endpoint_ip||'');endpoint.maxLength=45;endpoint.placeholder='Публичный IPv4 или IPv6';
     name.required=true;name.maxLength=80;place.maxLength=80;
-    grid.append(field('Название сервера',name),field('Расположение',place),field('Лимит подключений (0 — без лимита)',capacity),field('IP подключения WireGuard',endpoint));
+    grid.append(field('Название сервера',name),field('Расположение',place),field('Лимит подключений (0 — без лимита)',capacity),field('IP подключения WireGuard',endpoint),field('Провайдер',provider),field('Группа отказа',failureDomain));
     const settings=row?.settings,canEditSettings=!row||!!settings;
     const url=input(settings?.url||'','url'),tokenInput=input('','password'),configuration=input(settings?.configuration||'wg0'),timezone=input(settings?.panel_timezone||'Europe/Moscow');
     if(canEditSettings){
@@ -133,12 +140,16 @@ window.pushokWgFleet = (() => {
     }
     const note=el('p',row?'Сохранённый API-ключ не показывается. Пустые поля ключа и IP сохраняют прежние значения.':'Имя подключения wg1.pushok.shop, wg2.pushok.shop и далее назначается автоматически. Укажите IP туннеля отдельно от адреса панели. Новый узел добавляется выключенным.','wg-fleet-note');
     const status=feedback(),bar=el('div',undefined,'wg-fleet-actions'),submit=el('button',row?'Сохранить параметры':'Добавить сервер','ui-button');submit.type='submit';
-    const dismiss=action('Отмена',()=>{tokenInput.value='';cancel();});bar.append(submit,dismiss);form.append(grid,note,bar,status);
+    const dismiss=action('Отмена',()=>{tokenInput.value='';cancel();});bar.append(submit,dismiss);form.append(grid,note,el('p','Провайдер и группа отказа задаются вручную. Одинаковая группа означает общую причину возможного отказа. Эти сведения используются при выборе нового резерва.','wg-fleet-note'),bar,status);
+    if(row?.endpoints?.some(endpoint=>!endpoint.is_default))bar.before(el('p','После сохранения параметров сервера, включая провайдера и группу отказа, заново подключите наблюдателей дополнительных адресов.','wg-fleet-note wg-fleet-endpoint-version-note'));
     const send=mutation();let busy=false;
     form.onsubmit=async event=>{
       event.preventDefault();if(busy||!alive()||!form.reportValidity())return;
       const payload={name:name.value.trim(),location:place.value.trim(),capacity:Number(capacity.value)};
       if(endpoint.value.trim())payload.endpoint_ip=endpoint.value.trim();
+      for(const [key,value] of [['provider',provider.value.trim()],['failure_domain',failureDomain.value.trim()]]){
+        if(value!==(row?.topology?.[key]||''))payload[key]=value;
+      }
       if(row){payload.id=row.id;payload.version=row.version;}else payload.protocol='wg';
       const connectionChanged=!row||url.value.trim()!==(settings?.url||'')||configuration.value.trim()!==(settings?.configuration||'wg0')||timezone.value.trim()!==(settings?.panel_timezone||'Europe/Moscow')||!!tokenInput.value.trim();
       if(canEditSettings&&connectionChanged){
@@ -406,23 +417,144 @@ window.pushokWgFleet = (() => {
     paint(initial);return {box,paint,clear,markStale};
   }
 
+const separations={any:'Любой другой сервер',different_provider:'Другой провайдер',different_failure_domain:'Другая группа отказа'};
+  const planCounts=['primary_active','primary_pending','technical_devices','ready_standby','standby_preparing','busy_accounts','new_slots_needed','capacity_shortfall','standby_only_accounts','peers_to_revoke'];
+  const planBlockers={policy_disabled:'Распределение подключений выключено.',source_archived:'Исходный узел архивирован.',
+    operation_pending:'Уже выполняется операция для этого узла.',busy_accounts:'Дождитесь завершения изменений этих подписок.',
+    capacity_shortfall:'На подходящих узлах не хватает мест.',existing_reserve_unavailable:'Ранее выбранный резерв сейчас не готов к переносу.'};
+  const planWarnings={peer_preparation_required:'Потребуется подготовить подключения на принимающих узлах.',
+    client_receipt_unknown:'Получение новых настроек телефонами пока не подтверждено.',
+    remaining_reserve_unconfirmed:'После переноса нужно проверить наличие резерва.',
+    standby_separation_unconfirmed:'Независимость существующего резерва по выбранному правилу не подтверждена.',
+    standby_only_affected:'На исходном узле есть резервные подключения других аккаунтов. Для них потребуется новый резерв.',
+    remote_revocation_required:'Завершение требует подтверждённого отключения прежних ключей.'};
+  function paintResilience(host,row){
+    host.replaceChildren(el('h4','Резерв и инфраструктура'));
+    const topology=row.topology||{},labels=el('dl',undefined,'wg-fleet-topology');
+    labels.append(fact('Провайдер',topology.provider||'Не указан'),fact('Группа отказа',topology.failure_domain||'Не указана'));
+    host.append(labels);
+    const value=row.resilience;
+    if(!value){host.append(el('p','Сведения о резерве пока не получены.','wg-fleet-note'));return;}
+    const stats=el('dl',undefined,'wg-fleet-resilience-facts');
+    for(const [key,label] of [['subscriptions','Подписки'],['standby_ready','Резерв подготовлен'],['standby_pending','Резерв готовится'],['standby_missing','Без резерва'],['standby_non_independent','Не соответствует разделению']])stats.append(fact(label,display(value[key])));
+    host.append(stats,el('p','Подготовленный резерв имеет выданные настройки. Доступность из сети пользователя проверяется отдельно.','wg-fleet-note'));
+  }
+  function migrationForm(current,canManage,done,alive,close){
+    const form=el('form',undefined,'wg-fleet-form wg-fleet-plan-form'),hours=integer(24,1,720),lost=input('','checkbox');
+    const notice=feedback(),results=el('section',undefined,'wg-fleet-plan'),bar=el('div',undefined,'wg-fleet-plan-actions');
+    const refresh=action('Рассчитать перенос',()=>load()),submit=canManage?el('button','Начать перенос','ui-button'):null;
+    if(submit){submit.type='submit';submit.disabled=true;}
+    const lostLabel=field('Аварийный перенос без ожидания клиентов',lost);lostLabel.className='wg-fleet-checkbox';
+    form.append(el('h4','План переноса'),el('p','Предварительная оценка показывает затронутые подписки и доступные места. Места закрепляются при выполнении переноса.','wg-fleet-note'),
+      field('Время на переход, часов',hours),lostLabel,results,bar,notice);
+    bar.append(refresh);if(submit)bar.append(submit);bar.append(action('Закрыть',close));
+    let plan=null,planOptions=null,receivedAt=0,lifetime=0,generation=0,busy=false,pending=null,expiryTimer=null;
+    const send=mutation(),active=()=>alive()&&form.isConnected;
+    const valid=()=>plan&&plan.can_start===true&&!plan.blockers.length&&plan.source_server_id===current().id&&
+      plan.source_version===current().version&&performance.now()-receivedAt<lifetime;
+    function buttons(){
+      hours.disabled=lost.disabled=!!pending||busy;
+      refresh.disabled=!!pending||busy;
+      if(submit){submit.disabled=busy||(!pending&&!valid());submit.textContent=pending?'Повторить подтверждение':'Начать перенос';}
+    }
+    function invalidate(message){
+      clearTimeout(expiryTimer);expiryTimer=null;generation++;plan=null;planOptions=null;
+      if(!pending&&active()){notice.textContent=message||'Обновите расчёт перед началом переноса.';results.dataset.state='stale';buttons();}
+    }
+    function clear(){clearTimeout(expiryTimer);expiryTimer=null;generation++;plan=null;planOptions=null;pending=null;planCleanups.delete(clear);}
+    planCleanups.add(clear);
+    function accept(value,payload){
+      const v=value?.plan,integer=v=>Number.isSafeInteger(v)&&v>=0;
+      if(!v||v.schema_version!==1||v.read_only!==true||v.capacity_reserved!==false||
+        v.source_server_id!==payload.id||v.source_version!==payload.version||!integer(v.policy_version)||
+        !integer(v.generated_at)||!integer(v.expires_at)||v.expires_at<=v.generated_at||v.expires_at-v.generated_at>120||
+        v.mode!==(payload.lost?'lost':'planned')||!integer(v.deadline)||typeof v.can_start!=='boolean'||
+        !v.counts||!planCounts.every(key=>integer(v.counts[key]))||!Array.isArray(v.targets)||!Array.isArray(v.blockers)||
+        !Array.isArray(v.warnings)||typeof v.plan_token!=='string'||!/^[A-Za-z0-9_-]{32,4096}=*$/.test(v.plan_token)||v.plan_token.length>4096||
+        v.blockers.some(item=>!item||!Object.hasOwn(planBlockers,item.code)||!integer(item.count))||
+        v.warnings.some(code=>!Object.hasOwn(planWarnings,code))||v.can_start!==(v.blockers.length===0))return false;
+      const seen=new Set();
+      for(const target of v.targets){
+        if(!target||typeof target.id!=='string'||target.id===payload.id||seen.has(target.id)||typeof target.name!=='string'||
+          !['current_used','capacity','existing_reservations','new_reservations'].every(key=>integer(target[key]))||
+          (target.capacity===0?target.free_after!==null:!integer(target.free_after)))return false;
+        seen.add(target.id);
+      }
+      return true;
+    }
+    function paint(){
+      results.replaceChildren(el('h4',plan.can_start?'Можно начать перенос':'Сначала устраните препятствия'));
+      results.dataset.state=plan.can_start?'ready':'blocked';
+      const counts=el('dl',undefined,'wg-fleet-plan-counts');
+      for(const [key,label] of [['primary_active','Основные подписки'],['primary_pending','Ожидают выдачи'],['technical_devices','Технические профили'],['ready_standby','Резерв подготовлен'],
+        ['standby_preparing','Резерв готовится'],['busy_accounts','Есть другие изменения'],['new_slots_needed','Нужно новых мест'],['capacity_shortfall','Не хватает мест'],
+        ['standby_only_accounts','Резерв других аккаунтов'],['peers_to_revoke','Прежние ключи к отзыву']])counts.append(fact(label,display(plan.counts[key])));
+      results.append(counts);
+      if(plan.blockers.length){const list=el('ul',undefined,'wg-fleet-plan-blockers');for(const item of plan.blockers)list.append(el('li',planBlockers[item.code]+(item.count?' Количество: '+display(item.count)+'.':'')));results.append(list);}
+      if(plan.targets.length){
+        const targets=el('details',undefined,'wg-fleet-plan-targets');targets.open=true;targets.append(el('summary','Возможное размещение · '+plan.targets.length));
+        const list=el('div',undefined,'wg-fleet-plan-target-list');
+        for(const target of plan.targets){const item=el('article',undefined,'wg-fleet-plan-target'),facts=el('dl',undefined,'wg-fleet-plan-target-facts');
+          item.append(el('h4',target.name||'Сервер'));facts.append(fact('Сейчас занято',display(target.current_used)+(target.capacity?' из '+display(target.capacity):' · лимит не задан')),fact('Уже зарезервировано',display(target.existing_reservations)),
+            fact('Добавится',display(target.new_reservations)),fact('Свободно после',target.free_after===null?'Лимит не задан':display(target.free_after)));item.append(facts);list.append(item);}
+        targets.append(list);results.append(targets);
+      }
+      if(plan.warnings.length){const details=el('details',undefined,'wg-fleet-plan-warnings');details.append(el('summary','Что учесть при переносе'));const list=el('ul');
+        for(const code of plan.warnings)list.append(el('li',planWarnings[code]));details.append(list);results.append(details);}
+      results.append(el('p',(plan.mode==='lost'?'Аварийный перенос: без переходного периода.':'Переходный период до '+when(plan.deadline)+'.')+
+        ' Расчёт действует до '+when(plan.expires_at)+'.','wg-fleet-note'));
+    }
+    async function load(){
+      if(!active()||busy||pending||!form.reportValidity())return;
+      invalidate();const serial=generation,source=current(),payload={id:source.id,version:source.version,deadline_hours:Number(hours.value),lost:lost.checked};
+      busy=true;buttons();notice.textContent='Рассчитываем перенос…';const started=performance.now();
+      try{
+        const result=await fleetApi('/vpn/fleet/drain_plan',{method:'POST',body:{payload}});
+        if(!active()||serial!==generation)return;
+        if(!accept(result,payload)||current().version!==payload.version)throw new Error(messages.wg_fleet_plan_changed);
+        plan=result.plan;planOptions=payload;receivedAt=performance.now();lifetime=Math.max(0,(plan.expires_at-plan.generated_at)*1000-(receivedAt-started));
+        paint();notice.textContent=canManage?(plan.can_start?'Проверьте расчёт и подтвердите запуск.':'Запуск недоступен. Устраните препятствия и обновите расчёт.'):'Доступен просмотр. Запустить перенос может разработчик.';
+        expiryTimer=setTimeout(()=>{if(active())invalidate('Расчёт устарел. Рассчитайте перенос заново.');else clear();},lifetime);
+      }catch(error){if(active()&&serial===generation){plan=null;planOptions=null;results.replaceChildren();notice.textContent=error.message;}}
+      finally{busy=false;if(active())buttons();}
+    }
+    hours.oninput=lost.onchange=()=>{if(!pending)invalidate('Параметры изменились. Рассчитайте перенос заново.');};
+    form.onsubmit=async event=>{
+      event.preventDefault();if(!submit||!active()||busy)return;
+      if(!pending){if(!valid()){invalidate('Расчёт устарел. Рассчитайте перенос заново.');return;}pending={...planOptions,plan_token:plan.plan_token};}
+      busy=true;buttons();notice.textContent='Ставим перенос в очередь…';
+      try{
+        const result=await send('drain',pending,value=>typeof value?.operation?.id==='string'&&value.operation.source_server_id===pending.id);
+        if(active()){clear();await done(result,phases[result.operation.state]||'Перенос принят. Следите за состоянием операции.');}
+      }catch(error){
+        if(active()){
+          const code=Object.entries(messages).find(([,message])=>message===error.message)?.[0];
+          if(['wg_fleet_plan_changed','wg_fleet_plan_expired','wg_fleet_plan_invalid','wg_fleet_plan_not_ready','wg_fleet_changed','wg_fleet_version_conflict','wg_fleet_invalid_input','wg_fleet_pending_operation','wg_fleet_policy_disabled','wg_fleet_role_required','wg_fleet_archived'].includes(code)){
+            pending=null;invalidate(error.message);
+          }else notice.textContent=error.message+' Повтор подтверждения отправит тот же запрос.';
+        }
+      }finally{busy=false;if(active())buttons();}
+    };
+    return {form,load,clear,invalidate,check:()=>{if(plan&&!pending&&!valid())invalidate('Состояние узла или срок расчёта изменились. Рассчитайте перенос заново.');}};
+  }
+
   function nodeCard(initial,canManage,done,alive){
-    let row=initial,shownSecret=null,revokeGuard=null,probeActions=null,pendingEnrollment=null,endpointView=null;
+    let row=initial,shownSecret=null,revokeGuard=null,probeActions=null,migrationView=null,pendingEnrollment=null,endpointView=null;
     const tile=el('article',undefined,'wg-fleet-card');tile.dataset.nodeId=row.id;
     const head=el('div',undefined,'wg-fleet-card-heading'),identity=el('div'),name=el('h3'),domain=el('span',undefined,'wg-fleet-domain'),state=el('span',undefined,'wg-fleet-pill');
     identity.append(name,domain);head.append(identity,state);
     const health=el('p',undefined,'wg-fleet-health'),detail=el('p',undefined,'wg-fleet-health-detail');
     const facts=el('dl',undefined,'wg-fleet-facts'),capacityBox=el('div',undefined,'wg-fleet-capacity'),capacityLabel=el('span'),meter=el('meter');meter.min=0;meter.max=1;meter.setAttribute('aria-label','Заполнение сервера');capacityBox.append(capacityLabel,meter);
     const problem=el('p',undefined,'wg-fleet-error'),editor=el('div',undefined,'wg-fleet-editor'),status=feedback();
-    const readinessBox=el('section',undefined,'wg-fleet-readiness'),observerBox=el('section',undefined,'wg-fleet-observer');
-    function replaceEditor(...children){editor.querySelectorAll('input[type=password]').forEach(node=>{node.value='';});shownSecret=null;revokeGuard=null;editor.replaceChildren(...children);endpointView?.clear();}
+    const readinessBox=el('section',undefined,'wg-fleet-readiness'),observerBox=el('section',undefined,'wg-fleet-observer'),resilienceBox=el('section',undefined,'wg-fleet-resilience');
+    function replaceEditor(...children){migrationView?.clear();migrationView=null;editor.querySelectorAll('input[type=password]').forEach(node=>{node.value='';});shownSecret=null;revokeGuard=null;editor.replaceChildren(...children);endpointView?.clear();}
     endpointView=endpointSection(initial,canManage,done,alive,()=>replaceEditor());
-    tile.append(head,readinessBox,health,detail,observerBox,endpointView.box,facts,capacityBox,problem);
+    tile.append(head,readinessBox,health,detail,observerBox,endpointView.box,facts,capacityBox,resilienceBox,problem);
     function paint(next){
-      row=next;
+      row=next;migrationView?.check();
       if(shownSecret&&(!row.observer?.registered||row.observer.status==='configuration_changed'||row.observer.status==='revoked'||row.observer.probe_id!==shownSecret.probe_id||row.observer.generation!==shownSecret.generation))replaceEditor();
       if(revokeGuard&&!revokeGuard.matches(revokeGuard.target)){revokeGuard.confirm.disabled=true;revokeGuard.notice.textContent='Наблюдатель уже изменился. Откройте отзыв заново.';}
-      paintReadiness(readinessBox,row);paintObserver(observerBox,row);delete tile.dataset.snapshotStale;
+      paintReadiness(readinessBox,row);paintObserver(observerBox,row);paintResilience(resilienceBox,row);delete tile.dataset.snapshotStale;
       endpointView.paint(row);
       if(probeActions)probeActions.refresh();
       name.textContent=row.name||'Сервер';domain.textContent=[row.location,row.domain||'Домен ещё не назначен'].filter(Boolean).join(' · ');
@@ -440,6 +572,10 @@ window.pushokWgFleet = (() => {
       if(!meter.hidden)meter.value=Math.min(1,Math.max(0,row.occupied/row.capacity));
       problem.hidden=!row.error_code;problem.textContent=row.error_code?reason(row.error_code):'';
     }
+    function openPlan(){
+      const view=migrationForm(()=>row,canManage,done,alive,()=>replaceEditor());replaceEditor(view.form);migrationView=view;view.load();
+    }
+    if(!canManage){const inspect=el('div',undefined,'wg-fleet-inspect-actions');inspect.append(action('План переноса',openPlan));tile.append(inspect,status,editor);}
     if(canManage){
       const tools=el('div',undefined,'wg-fleet-actions'),send=mutation();
       const check=action('Проверить панель',async()=>{
@@ -459,16 +595,7 @@ window.pushokWgFleet = (() => {
           catch(error){if(alive())notice.textContent=error.message;}finally{submit.disabled=false;}};
         replaceEditor(form);
       });
-      const drain=action('Перенести пользователей',()=>{
-        const base={...row},form=el('form',undefined,'wg-fleet-form'),hours=integer(24,1,720),lost=input('', 'checkbox'),notice=feedback();
-        const lostLabel=field('Исходный сервер недоступен',lost);lostLabel.className='wg-fleet-checkbox';
-        const submit=el('button','Начать перенос','ui-button');submit.type='submit';const sendDrain=mutation();
-        form.append(el('p','Shop подготовит подключения на других узлах. Сроки подписок сохраняются. Завершение переноса отслеживается ниже.','wg-fleet-note'),field('Время на переход, часов',hours),lostLabel,submit,notice);
-        form.onsubmit=async event=>{event.preventDefault();if(submit.disabled||!alive()||!form.reportValidity())return;submit.disabled=true;notice.textContent='Ставим перенос в очередь…';
-          try{const result=await sendDrain('drain',{id:base.id,version:base.version,deadline_hours:Number(hours.value),lost:lost.checked});if(alive())await done(result,phases[result.operation.state]||'Перенос принят. Следите за состоянием операции.');}
-          catch(error){if(alive())notice.textContent=error.message;}finally{submit.disabled=false;}};
-        replaceEditor(form);
-      });
+      const drain=action('Перенести пользователей',()=>openPlan());
 
       let sendEnroll=mutation();const sendRevoke=mutation(),sendSetup=mutation();
       let observerBusy=false;
@@ -551,7 +678,7 @@ window.pushokWgFleet = (() => {
       probeActions={refresh:refreshProbeActions};
       tools.append(check,edit,mode,drain,enroll,setupButton,revoke,cancelRetry);tile.append(tools,status,editor);
     }
-    function markStale(){tile.dataset.snapshotStale='true';endpointView.markStale();readinessBox.dataset.ready='unknown';const title=readinessBox.querySelector('h4');if(title)title.textContent='Статус требует обновления';}
+    function markStale(){migrationView?.invalidate('Сведения о парке устарели. Обновите состояние и расчёт.');tile.dataset.snapshotStale='true';endpointView.markStale();readinessBox.dataset.ready='unknown';const title=readinessBox.querySelector('h4');if(title)title.textContent='Статус требует обновления';}
     paint(initial);return {tile,paint,markStale,clear:replaceEditor};
   }
 
@@ -581,13 +708,14 @@ window.pushokWgFleet = (() => {
 
   function policyForm(record,canManage,done,alive){
     const box=el('section',undefined,'wg-fleet-policy');box.append(el('h2','Распределение подключений'));
-    if(!canManage){box.append(el('p',record.enabled?'Включено · один резервный узел для каждого аккаунта':'Автоматическое распределение выключено','wg-fleet-note'));return box;}
+    if(!canManage){box.append(el('p',record.enabled?'Включено · один резервный узел для каждого аккаунта · '+(separations[record.standby_separation||'any']||'Правило не получено'):'Автоматическое распределение выключено','wg-fleet-note'));return box;}
     const form=el('form',undefined,'wg-fleet-form'),on=input('', 'checkbox');on.checked=record.enabled;
+    const separation=el('select');separation.setAttribute('aria-label','Разделение основного и резервного узла');for(const [key,label] of Object.entries(separations)){const option=el('option',label);option.value=key;separation.append(option);}separation.value=record.standby_separation||'any';
     const label=field('Распределять подключения и готовить резерв',on);label.className='wg-fleet-checkbox';
     const note=el('p','При включении одна подписка аккаунта действует на всех его устройствах; технические профили не требуют отдельных подписок. Резерв: один другой узел на аккаунт. При нехватке подходящих серверов состояние останется ожидающим.','wg-fleet-note'),submit=el('button','Сохранить распределение','ui-button'),status=feedback();submit.type='submit';
-    form.append(label,note,submit,status);box.append(form);const send=mutation();
+    form.append(label,field('Разделение основного и резервного узла',separation),note,el('p','Правило проверяется по введённым провайдерам и группам отказа. Из подходящих узлов выбирается минимальная нагрузка. Уже подготовленный рабочий резерв сохраняется.','wg-fleet-note'),submit,status);box.append(form);const send=mutation();
     form.onsubmit=async event=>{event.preventDefault();if(submit.disabled||!alive())return;submit.disabled=true;status.textContent='Сохраняем…';
-      try{const result=await send('policy',{version:record.version,enabled:on.checked,standby_count:1});if(alive())await done(result,result.policy.enabled?'Распределение включено.':'Распределение выключено.');}
+      try{const result=await send('policy',{version:record.version,enabled:on.checked,standby_count:1,standby_separation:separation.value});if(alive())await done(result,result.policy.enabled?'Распределение включено.':'Распределение выключено.');}
       catch(error){if(alive())status.textContent=error.message;}finally{submit.disabled=false;}};
     return box;
   }
