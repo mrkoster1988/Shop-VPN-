@@ -173,15 +173,20 @@ jobs:
           sudo apt-get install -y --no-install-recommends wireguard-tools iproute2 iputils-ping
           python3 -m venv .venv
           .venv/bin/python -m pip install -r requirements-dev.txt
-      - name: Resolve real WGDashboard release image for isolated test
+      - name: Pull exact WGDashboard v4.3.4 test image
         run: |
-          sudo docker pull ghcr.io/wgdashboard/wgdashboard:v4.3.4
-          image="$(sudo docker image inspect ghcr.io/wgdashboard/wgdashboard:v4.3.4 --format '{{index .RepoDigests 0}}')"
-          printf '%s\n' "$image" | grep -Eq '^ghcr\.io/wgdashboard/wgdashboard@sha256:[0-9a-f]{64}$'
+          image='ghcr.io/wgdashboard/wgdashboard@sha256:8c5b550db4fda04eff06e96af801499be485c73e0912fcf0c1031babca0f7e7b'
+          sudo docker pull "$image"
           printf 'WG_TEST_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
       - name: Real bootstrap, TOTP key, Shop adapter and WireGuard handshake
         run: |
           sudo .venv/bin/python tests/wgdashboard_deploy_staging.py --disposable --image "$WG_TEST_IMAGE" --report "$RUNNER_TEMP/wgdashboard-deploy.json"
+      - name: Make sanitized report readable by artifact uploader
+        if: always()
+        run: |
+          if test -f "$RUNNER_TEMP/wgdashboard-deploy.json"; then
+            sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/wgdashboard-deploy.json"
+          fi
       - name: Retain only sanitized test report
         if: always()
         uses: actions/upload-artifact@v4
