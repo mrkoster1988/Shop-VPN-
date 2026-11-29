@@ -83,6 +83,31 @@ def _node(conn, *, guest=False):
     return None if wg_fleet.enabled(conn) else shared
 
 
+def node_for_unissued_grant(conn, sub):
+    """Recover an unbound trial reservation for an independently paid order.
+
+    The free policy may have been disabled while no node was available. Its
+    saved reservation must not permanently block a purchase. Only our own
+    never-issued reservation qualifies; existing or ambiguous keys stay pinned
+    for manual repair. This lookup has no writes and grants no free access.
+    """
+    if (sub['protocol'] != 'wg' or sub['server_id'] is not None
+            or sub['state'] not in ('pending', 'expired', 'revoked')
+            or sub['secret'] is not None or sub['credential_id'] is not None):
+        return None
+    if not conn.execute("""SELECT 1 FROM flow_auto_grants
+            WHERE subscription_id=? AND user_id=?
+            AND state IN ('pending','expired','superseded')""",
+            (sub['id'], sub['user_id'])).fetchone():
+        return None
+    if (conn.execute('SELECT 1 FROM wgdashboard_keys WHERE credential_id=?',
+                     (sub['id'],)).fetchone()
+            or conn.execute('SELECT 1 FROM wg_fleet_placements WHERE subscription_id=?',
+                            (sub['id'],)).fetchone()):
+        return None
+    return _node(conn, guest=bool(sub['wg_configuration']))
+
+
 async def update_policy(data: PolicyUpdate):
     from . import service
     async with service.lock:

@@ -175,7 +175,15 @@ async def fulfill(order_id):
                 if conn.execute("SELECT 1 FROM flow_owner_extensions WHERE subscription_id=? AND status='pending'", (sub['id'],)).fetchone():
                     raise RuntimeError('SubscriptionChangePending')
                 if not sub['server_id']:
-                    raise RuntimeError('ServerBindingMissing')
+                    from . import flow_auto_provision
+                    server = flow_auto_provision.node_for_unissued_grant(conn, sub)
+                    if server is None:
+                        raise RuntimeError('ServerBindingMissing')
+                    # Persist the first binding before any panel call. A lost
+                    # reply then retries this same node, identity and term.
+                    conn.execute('UPDATE subscriptions SET server_id=? WHERE id=?',
+                                 (server['id'], sub['id']))
+                    sub['server_id'] = server['id']
                 if sub['primary_key_state']=='rotating' or conn.execute("SELECT 1 FROM primary_rotations WHERE subscription_id=? AND state NOT IN ('completed','canceled')",(sub['id'],)).fetchone():
                     raise RuntimeError('PrimaryRotationPending')
                 other=conn.execute("SELECT 1 FROM orders WHERE user_id=? AND protocol=? AND status='paid' AND id!=? AND target_expires IS NOT NULL AND method='hall_gift'",(order['user_id'],order['protocol'],order_id)).fetchone()
@@ -222,6 +230,8 @@ async def fulfill(order_id):
                 if order['protocol'] == 'wg':
                     from . import wg_fleet
                     wg_fleet.new_access(conn, sub['id'])
+                    conn.execute("UPDATE flow_auto_grants SET state='superseded',error=NULL "
+                                 "WHERE subscription_id=? AND state='pending'", (sub['id'],))
                 conn.execute("UPDATE orders SET status='active',error=NULL WHERE id=?", (order_id,))
         except Exception as exc:
             # Do not persist remote responses, URLs, private keys or credentials in logs.
