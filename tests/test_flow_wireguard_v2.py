@@ -81,7 +81,7 @@ def test_opt_in_is_explicit_and_revisions_do_not_oscillate(client):
         assert client.get(URL).json() == legacy
         assert feed(client) == first
     assert client.get(URL, headers={v2.HEADER: '1'}).json() == legacy
-    for value in ('0', '3', '2, 1', '02', ''):
+    for value in ('0', '4', '2, 1', '02', ''):
         assert client.get(URL, headers={v2.HEADER: value}).status_code == 406
     assert client.get(URL, headers=[(v2.HEADER, '2'), (v2.HEADER, '2')]).status_code == 406
     response = client.get(URL, headers=HEADERS)

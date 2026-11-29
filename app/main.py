@@ -1194,10 +1194,11 @@ async def flow_wireguard_link_change(sid: str, data: FlowWireGuardLinkAction,
 @app.get('/flow/wireguard/{token}')
 async def flow_wireguard_public_feed(request: Request, token: str):
     document = wg_client_platform.feed(request,flow_wireguard.feed_for_link(token,
-        version=flow_wireguard_v2.requested_version(request)))
+        version=flow_wireguard_v2.requested_version(request),
+        request_nonce=flow_wireguard_v2.requested_nonce(request)))
     return JSONResponse(document, headers={'Cache-Control':'no-store',
         'Pragma':'no-cache','X-Robots-Tag':'noindex, nofollow, noarchive',
-        'Referrer-Policy':'no-referrer','Vary':flow_wireguard_v2.HEADER})
+        'Referrer-Policy':'no-referrer','Vary':flow_wireguard_v2.response_vary(request)})
 
 
 # Device feeds reuse the existing per-device provisioning lifecycle.
@@ -1215,17 +1216,19 @@ async def flow_device_link_change(did: str,data: FlowWireGuardLinkAction,user=De
 @app.get('/api/flow/wireguard/devices/{did}')
 async def flow_device_feed(request: Request, did: str,user=Depends(current_user)):
     return JSONResponse(wg_client_platform.feed(request,flow_wireguard_devices.feed_for_user(user['id'],did,
-        version=flow_wireguard_v2.requested_version(request))),
+        version=flow_wireguard_v2.requested_version(request),
+        request_nonce=flow_wireguard_v2.requested_nonce(request))),
         headers={'Cache-Control':'no-store','Pragma':'no-cache','X-Robots-Tag':'noindex, nofollow, noarchive',
-                 'Vary':flow_wireguard_v2.HEADER})
+                 'Vary':flow_wireguard_v2.response_vary(request)})
 
 
 @app.get('/flow/wireguard/device/{token}')
 async def flow_device_public_feed(request: Request, token: str):
     return JSONResponse(wg_client_platform.feed(request,flow_wireguard_devices.feed_for_link(token,
-        version=flow_wireguard_v2.requested_version(request))),
+        version=flow_wireguard_v2.requested_version(request),
+        request_nonce=flow_wireguard_v2.requested_nonce(request))),
         headers={'Cache-Control':'no-store','Pragma':'no-cache','X-Robots-Tag':'noindex, nofollow, noarchive',
-                 'Referrer-Policy':'no-referrer','Vary':flow_wireguard_v2.HEADER})
+                 'Referrer-Policy':'no-referrer','Vary':flow_wireguard_v2.response_vary(request)})
 
 
 # Owner-enabled, bounded starter access for registered Shop users.
@@ -1272,10 +1275,11 @@ async def flow_wireguard_connections(user=Depends(current_user)):
 @app.get('/api/flow/wireguard/subscriptions/{sid}')
 async def flow_wireguard_feed(request: Request, sid: str, user=Depends(current_user)):
     document = wg_client_platform.feed(request,flow_wireguard.feed_for_owned_subscription(user['id'], sid,
-        version=flow_wireguard_v2.requested_version(request)))
+        version=flow_wireguard_v2.requested_version(request),
+        request_nonce=flow_wireguard_v2.requested_nonce(request)))
     return JSONResponse(document, headers={'Cache-Control': 'no-store',
         'Pragma': 'no-cache', 'X-Robots-Tag': 'noindex, nofollow, noarchive',
-        'Vary':flow_wireguard_v2.HEADER})
+        'Vary':flow_wireguard_v2.response_vary(request)})
 
 @app.get('/api/subscriptions/{sid}/config')
 async def config_file(sid: str, user=Depends(current_user)):

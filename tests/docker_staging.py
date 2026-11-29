@@ -194,7 +194,7 @@ class Staging:
                      'vpn_access_changes','vpn_renewal_choices','wg_client_platform','wg_observed_peers','wg_peer_owners','wg_daily_usage',
                      'flow_wireguard_versions','flow_wireguard_links',
                      'flow_wireguard_device_versions','flow_wireguard_device_links',
-                     'flow_wireguard_v2_versions','flow_wireguard_device_v2_versions',
+                     'flow_wireguard_v2_versions','flow_wireguard_device_v2_versions','flow_wireguard_v3_versions','flow_wireguard_device_v3_versions',
                      'flow_auto_policy','flow_auto_grants','flow_guest_trials','flow_owner_extensions','flow_bridge_identities','flow_bridge_devices','flow_bridge_nonces','staff_role_assignments','staff_role_policies','shop_runtime_settings','staff_permission_limits','shop_payment_policy','shop_finance_entries','shop_finance_actions','server_routing_policy','server_routing_nodes','server_probe_history','shop_id_policy','shop_id_links','shop_id_requests','shop_id_sessions','mtproxy_web_requests'}
         allowed_new|=WG_FLEET_NEW_TABLES
         added=sorted(set(new)-set(old))
@@ -205,9 +205,9 @@ class Staging:
         for table in ('flow_wireguard_device_links','flow_wireguard_device_versions'):
             check(table not in added or current['counts'].get(table)==0,
                   'Unexpected WireGuard device feed data during migration')
-        for table in ('flow_wireguard_v2_versions','flow_wireguard_device_v2_versions'):
+        for table in ('flow_wireguard_v2_versions','flow_wireguard_device_v2_versions','flow_wireguard_v3_versions','flow_wireguard_device_v3_versions'):
             check(table not in added or current['counts'].get(table)==0,
-                  'Unexpected WireGuard v2 feed revisions during migration')
+                  'Unexpected versioned WireGuard feed revisions during migration')
         for table in ('staff_role_assignments','staff_role_policies','shop_runtime_settings','staff_permission_limits','shop_payment_policy','shop_finance_entries','shop_finance_actions','server_routing_policy','server_routing_nodes','server_probe_history','shop_id_policy','shop_id_links','shop_id_requests','shop_id_sessions','mtproxy_web_requests','flow_owner_extensions'):
             check(table not in added or current['counts'].get(table)==0,'Unexpected delegated roles during migration')
         check('flow_wireguard_links' not in added or current['counts'].get('flow_wireguard_links') == 0,
@@ -254,11 +254,11 @@ class Staging:
         missing=sorted(set(old)-set(new));added=sorted(set(new)-set(old))
         allowed_new={'admin_audit','password_reset_tokens','staff_sessions','staff_users',
                      'store_settings','support_cases','support_messages','partner_events',
-                     'flow_wireguard_v2_versions','flow_wireguard_device_v2_versions'}|WG_FLEET_NEW_TABLES
+                     'flow_wireguard_v2_versions','flow_wireguard_device_v2_versions','flow_wireguard_v3_versions','flow_wireguard_device_v3_versions'}|WG_FLEET_NEW_TABLES
         check_new_wg_fleet_tables(restored,added)
-        for table in ('flow_wireguard_v2_versions','flow_wireguard_device_v2_versions'):
+        for table in ('flow_wireguard_v2_versions','flow_wireguard_device_v2_versions','flow_wireguard_v3_versions','flow_wireguard_device_v3_versions'):
             check(table not in added or restored['counts'].get(table)==0,
-                  'Unexpected WireGuard v2 feed revisions during migration')
+                  'Unexpected versioned WireGuard feed revisions during migration')
         check(not changed and not missing and set(added)<=allowed_new and restored['counts']['sessions']==0,
               'Backup restore mismatch: changed='+','.join(sorted(changed))+
               '; missing='+','.join(missing)+'; added='+','.join(added))

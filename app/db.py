@@ -315,6 +315,9 @@ def init_db():
         CREATE TABLE IF NOT EXISTS flow_wireguard_v2_versions (
           subscription_id TEXT PRIMARY KEY REFERENCES subscriptions(id) ON DELETE CASCADE,
           fingerprint TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>0));
+        CREATE TABLE IF NOT EXISTS flow_wireguard_v3_versions (
+          subscription_id TEXT PRIMARY KEY REFERENCES subscriptions(id) ON DELETE CASCADE,
+          fingerprint TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>0));
         CREATE TABLE IF NOT EXISTS subscription_links (
           subscription_id TEXT PRIMARY KEY REFERENCES subscriptions(id), token_hash TEXT UNIQUE,
           token_secret TEXT, enabled INTEGER NOT NULL DEFAULT 0,
@@ -344,6 +347,9 @@ def init_db():
           device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
           fingerprint TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>0));
         CREATE TABLE IF NOT EXISTS flow_wireguard_device_v2_versions (
+          device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+          fingerprint TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>0));
+        CREATE TABLE IF NOT EXISTS flow_wireguard_device_v3_versions (
           device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
           fingerprint TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>0));
         CREATE TABLE IF NOT EXISTS device_rotations (
