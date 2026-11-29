@@ -1,9 +1,9 @@
-# Управляемое обновление Shop — v2.033
+# Управляемое обновление Shop — v2.034
 
-## Актуальный переход с v2.032
+## Актуальный переход с v2.033
 
-Обновлятор v2.033 поддерживает **v2.032 → v2.033**, а также версии
-v0.021–v0.068 и v2.000–v2.031 из `scripts/upgrade.py:SUPPORTED`. Команды ниже
+Обновлятор v2.034 поддерживает **v2.033 → v2.034**, а также версии
+v0.021–v0.068 и v2.000–v2.032 из `scripts/upgrade.py:SUPPORTED`. Команды ниже
 предназначены для установки через наш установщик в `/opt/pushok-vpn` с
 `installer.json` и `compose.install.json`. Для установки рядом с MTProxy в
 `/opt/pushok-shop` действует [отдельный штатный обновлятор](AUTOMATIC-UPDATES-MTPROXY-EDGE.md).
@@ -11,13 +11,13 @@ v0.021–v0.068 и v2.000–v2.031 из `scripts/upgrade.py:SUPPORTED`. Кома
 план и подтверждение установки; команды ниже описывают ручной запуск той же
 процедуры для установки без такой службы.
 
-После публикации v2.033 начните с плана, привязанного к этому тегу:
+После публикации v2.034 начните с плана, привязанного к этому тегу:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.033/install.sh | bash -s -- --upgrade plan --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.034/install.sh | bash -s -- --upgrade plan --dir /opt/pushok-vpn
 ```
 
-Проверьте `previous`, `target: "v2.033"` и `plan_only: true`. Сохраните внешнюю
+Проверьте `previous`, `target: "v2.034"` и `plan_only: true`. Сохраните внешнюю
 резервную копию по [BACKUP.md](BACKUP.md). Подготовка собирает новый образ,
 останавливает Shop, проверяет зашифрованную копию и мигрирует её в отдельный
 том. До активации магазин остаётся в обслуживании. `prepare` запросит
@@ -25,31 +25,41 @@ curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.033/insta
 можно указать через `--password-file`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.033/install.sh | bash -s -- --upgrade prepare --dir /opt/pushok-vpn
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.033/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.034/install.sh | bash -s -- --upgrade prepare --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.034/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
 ```
 
 После успешного `ready` выполните отдельную активацию и подтвердите `committed`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.033/install.sh | bash -s -- --upgrade activate --dir /opt/pushok-vpn
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.033/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.034/install.sh | bash -s -- --upgrade activate --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.034/install.sh | bash -s -- --upgrade status --dir /opt/pushok-vpn
 ```
 
 При ошибке сначала проверьте `status`. До начала активации доступен откат
 этим же инструментом:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.033/install.sh | bash -s -- --upgrade rollback --dir /opt/pushok-vpn
+curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.034/install.sh | bash -s -- --upgrade rollback --dir /opt/pushok-vpn
 ```
 
 После начала `activate` откат базы заблокирован: сначала нужна сверка новых
 платежей и VPN-состояний. Сохраняйте журнал операции, прежний том, образ и копию.
-Обновление добавляет явно запрошенную подписку Flow v3 с ограниченным сроком
-подтверждения дополнительного адреса и привязкой ответа к текущему запросу.
-[Состав и проверка](RELEASE-v2.033.md). В существующей базе добавляются две
-таблицы ревизий v3; уже выданные ключи, сроки доступа и форматы v1/v2
-сохраняются. Использование IPv6 требует отдельной приёмки.
+Обновление разделяет отказ передачи трафика, недоступность контрольного
+HTTPS-сервиса, ошибку наблюдателя и отсутствие метрик нагрузки.
+[Состав и проверка](RELEASE-v2.034.md). Схема базы в этом выпуске не меняется;
+уже выданные ключи, сроки доступа и форматы подписок v1/v2/v3 сохраняются.
+Использование IPv6 требует отдельной приёмки.
+
+Служба внешнего наблюдателя устанавливается отдельно от Shop. Сначала
+обновите принимающий Shop, затем выполните штатное удаление и установку
+комплекта наблюдателя по [WG-FLEET-PROBE.md](WG-FLEET-PROBE.md).
+Новый комплект включает общий HTTPS-модуль; копирования одного старого
+скрипта недостаточно. Сохраните конфигурацию, технический peer, секрет и
+счётчик отчётов. Старый установленный комплект продолжает читаться командами
+состояния и удаления; старый коллектор не различает HTTP-ошибку контрольного
+сервиса и отказ пути, поэтому новая классификация требует обновления обоих
+компонентов.
 
 Публикация после полного CI подтверждает проверки кода и стендовые сценарии.
 Работу конкретной VPS, платежи, выдачу доступа и реальный трафик проверяют
@@ -59,7 +69,7 @@ curl -fsSL https://raw.githubusercontent.com/mrkoster1988/Shop-VPN-/v2.033/insta
 ## Историческая инструкция v0.068
 
 Далее сохранено описание прежнего выпуска. Его ссылки и команды закреплены
-на **v0.068**; для текущего перехода используйте раздел v2.033 выше.
+на **v0.068**; для текущего перехода используйте раздел v2.034 выше.
 
 Админка умеет проверять стабильный релиз по расписанию и показывать описание изменений:
 [Настройка проверки](UPDATE_CHECKER.md). Без отдельной службы установка выполняется командами ниже. В Unreleased добавлена

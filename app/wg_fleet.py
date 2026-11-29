@@ -17,7 +17,7 @@ import uuid
 
 from fastapi import HTTPException
 
-from . import config as c, servers, wg_fleet_health as health
+from . import config as c, servers, wg_fleet_health as health, wg_fleet_observation as observation
 from .db import db, one, all_rows
 
 log = logging.getLogger(__name__)
@@ -110,25 +110,33 @@ def new_access(conn, subscription_id):
 
 
 def record_failure(conn, report):
-    # A monitoring outage or missing metrics is not evidence that customer
-    # traffic has failed. Two fresh datapath failures are required for failover.
-    datapath = {'dns_failed','https_failed','handshake_missing',
-                'handshake_stale','traffic_missing'}
-    code = report.get('failure_code')
-    failed = code in datapath or (code is None and (
-        not report['dns_ok'] or not report['https_ok'] or not report['handshake_at']
-        or not report['rx_delta_bytes'] or not report['tx_delta_bytes']))
+    """Record an accepted report in the same transaction as health.ingest.
+
+    Every non-datapath observation breaks the streak, including an unavailable
+    HTTPS control service. Unknown monitoring cannot confirm customer failure.
+    """
+    failed = observation.assess(report, require_metrics=True,
+        handshake_max_age=health.HANDSHAKE_MAX_AGE_SECONDS).failover_evidence
     old = conn.execute('SELECT * FROM wg_fleet_failures WHERE server_id=?', (report['server_id'],)).fetchone()
     count = (old['consecutive'] if old and 0 <= report['finished_at']-old['reported_at'] <= health.HEALTH_TTL_SECONDS else 0)+1 if failed else 0
+    count = min(count, observation.FAILURE_CONFIRMATIONS)
     conn.execute('''INSERT INTO wg_fleet_failures VALUES (?,?,?) ON CONFLICT(server_id)
         DO UPDATE SET consecutive=excluded.consecutive,reported_at=excluded.reported_at''',
         (report['server_id'],count,report['finished_at']))
 
 
-def confirmed_failure(conn, sid, now=None):
+def recovery_decision(conn, sid, version, *, now=None):
+    """Explain recovery evidence with the same current-source gates as admission."""
     now = int(time.time()) if now is None else now
+    state = health.health_summary(conn, sid, version, now=now)
     row = conn.execute('SELECT * FROM wg_fleet_failures WHERE server_id=?', (sid,)).fetchone()
-    return bool(row and row['consecutive']>=2 and 0<=now-row['reported_at']<=health.HEALTH_TTL_SECONDS)
+    return observation.recovery_decision(state, consecutive=row['consecutive'] if row else 0,
+        reported_at=row['reported_at'] if row else None, now=now, ttl=health.HEALTH_TTL_SECONDS)
+
+
+def confirmed_failure(conn, sid, now=None):
+    node = conn.execute('SELECT version FROM servers WHERE id=?', (sid,)).fetchone()
+    return bool(node and recovery_decision(conn, sid, node['version'], now=now)['confirmed'])
 
 
 def render_config(server_id, config):
@@ -573,7 +581,7 @@ async def reconcile(max_jobs=20):
                     if standby:
                         node = conn.execute('SELECT * FROM servers WHERE id=?', (standby['server_id'],)).fetchone()
                         status = health.health_summary(conn, node['id'], node['version'], now=now)
-                        replacements = candidates(conn,exclude=(sub['server_id'],node['id']),now=now) if confirmed_failure(conn,node['id'],now) else []
+                        replacements = candidates(conn,exclude=(sub['server_id'],node['id']),now=now) if status['failover_evidence'] and confirmed_failure(conn,node['id'],now) else []
                         if node['state'] != 'active' or bool(replacements) or status['status']=='configuration_changed':
                             operation=conn.execute("SELECT deadline FROM wg_fleet_operations WHERE source_server_id=? AND state!='completed'",(node['id'],)).fetchone()
                             deadline=operation['deadline'] if operation else now+86400 if node['state']=='draining' else now
@@ -590,10 +598,10 @@ async def reconcile(max_jobs=20):
                     (SELECT expires FROM devices WHERE id=wg_fleet_placements.device_id))""", (sub['id'],sub['expires']))
         if active_policy:
             for node in conn.execute("SELECT s.* FROM servers s JOIN wg_fleet_probes p ON p.server_id=s.id WHERE s.state='active'").fetchall():
-                state = health.health_summary(conn, node['id'], node['version'], now=now)['status']
+                state = health.health_summary(conn, node['id'], node['version'], now=now)
                 bound = conn.execute("SELECT 1 FROM subscriptions WHERE server_id=? AND state='active' AND expires>?", (node['id'], now)).fetchone()
-                alternate = bool(candidates(conn,exclude=(node['id'],),now=now)) if bound and state=='unhealthy' else False
-                if not alternate and bound and state=='unhealthy':
+                alternate = bool(candidates(conn,exclude=(node['id'],),now=now)) if bound and state['failover_evidence'] else False
+                if not alternate and bound and state['failover_evidence']:
                     for ready in conn.execute("""SELECT DISTINCT s.id,s.version FROM wg_fleet_placements p
                         JOIN servers s ON s.id=p.server_id JOIN subscriptions sub ON sub.id=p.subscription_id
                         WHERE sub.server_id=? AND p.role='standby' AND p.state='active' AND s.state='active'
@@ -601,7 +609,7 @@ async def reconcile(max_jobs=20):
                         if health.health_summary(conn,ready['id'],ready['version'],now=now)['healthy']:
                             alternate=True
                             break
-                if bound and alternate and state=='unhealthy' and confirmed_failure(conn,node['id'],now):
+                if bound and alternate and state['failover_evidence'] and confirmed_failure(conn,node['id'],now):
                     drain(conn, node['id'], node['version'], lost=True)
             _prepare_moves(conn, now)
         conn.execute("UPDATE wg_fleet_placements SET state='revoking',next_attempt=0 WHERE role='retiring' AND state IN ('active','pending') AND retire_after<=?", (now,))

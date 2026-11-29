@@ -2,10 +2,12 @@
 import base64
 from copy import deepcopy
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -34,6 +36,7 @@ def host(tmp_path, monkeypatch):
     units = tmp_path / 'units'
     units.mkdir(mode=0o755)
     source = private(tmp_path / 'source.py', (SCRIPTS / 'wg_fleet_probe.py').read_bytes())
+    helper = private(tmp_path / 'transport.py', (SCRIPTS / 'wg_fleet_probe_transport.py').read_bytes())
     token = private(settings / 'token', b'synthetic-probe-token-' + b'a' * 32)
     key = private(settings / 'metrics.key', b'fixture private key, not real\n')
     known = private(settings / 'known_hosts', b'fixture pinned host key\n')
@@ -55,6 +58,7 @@ def host(tmp_path, monkeypatch):
     # own temporary directory, which is normally itself below /tmp.
     monkeypatch.setattr(service, 'PRIVATE_TMP_ROOTS', (tmp_path / 'hidden-tmp', tmp_path / 'hidden-var-tmp'))
     monkeypatch.setattr(service, 'SOURCE', source)
+    monkeypatch.setattr(service, 'HELPER_SOURCE', helper)
     monkeypatch.setattr(service, '_root', lambda: None)
     h = SimpleNamespace(root=tmp_path, settings=settings, state=state, units=units, config=config,
                         config_path=config_path, token=token, key=key, known=known, calls=[],
@@ -143,6 +147,7 @@ def test_plan_is_read_only_and_install_repeat_remove_preserve_operator_files(hos
     work, paths = service._locations('wg1')
     assert work.stat().st_mode & 0o777 == 0o700
     assert paths['runner'].stat().st_mode & 0o777 == 0o700
+    assert paths['transport'].stat().st_mode & 0o777 == 0o700
     assert paths['manifest'].stat().st_mode & 0o777 == 0o600
     assert '--require-state' in paths['service'].read_text()
     assert '--no-submit' not in paths['service'].read_text()
@@ -156,6 +161,58 @@ def test_plan_is_read_only_and_install_repeat_remove_preserve_operator_files(hos
     assert not work.exists() and not paths['service'].exists() and not paths['timer'].exists()
     assert supplied_files(host) == before
     assert service.remove('wg1')['state'] == 'not_installed'
+
+
+def assert_copied_bundle_runs(service, paths, cwd):
+    """Run with no checkout import path, exactly as an independent installation."""
+    result = subprocess.run([sys.executable, str(paths['runner']), '--help'], cwd=cwd,
+                            env={'PATH': '/usr/bin:/bin'}, capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0 and '--require-state' in result.stdout and result.stderr == ''
+    # Exercise the copied helper's real CLI; a private destination is rejected
+    # before any socket is created and the helper prints no raw target details.
+    result = subprocess.run([sys.executable, str(paths['transport']), '--https',
+        'control.example', '443', '/health', 'wgcheck', '4', '127.0.0.1', '0'],
+        cwd=cwd, env={'PATH': '/usr/bin:/bin'}, capture_output=True, text=True, timeout=5)
+    assert result.returncode == 2 and result.stdout == result.stderr == ''
+    assert not (paths['runner'].parent / '__pycache__').exists()
+    assert service._owned('wg1')[0]['schema_version'] == 2
+
+
+def test_installed_bundle_runs_without_checkout_and_detects_helper_tampering(host):
+    service.install('wg1', host.config_path)
+    _, paths = service._locations('wg1')
+    assert_copied_bundle_runs(service, paths, host.root)
+    before = supplied_files(host)
+    paths['transport'].write_bytes(b'changed helper\n')
+    with pytest.raises(service.Rejected, match='ManagedFileChanged'):
+        service.remove('wg1')
+    assert supplied_files(host) == before and paths['runner'].exists()
+
+
+def assert_legacy_manifest_can_be_removed(service, config_path):
+    """Model a previous single-file install, retaining its original manifest."""
+    service.install('wg1', config_path)
+    _, paths = service._locations('wg1')
+    paths['transport'].unlink()
+    legacy_runner = b'#!/usr/bin/env python3\n# Earlier self-contained observer.\n'
+    paths['runner'].write_bytes(legacy_runner)
+    manifest = json.loads(paths['manifest'].read_bytes())
+    manifest['schema_version'] = 1
+    manifest['hashes'].pop('transport')
+    manifest['hashes']['runner'] = hashlib.sha256(legacy_runner).hexdigest()
+    paths['manifest'].write_text(json.dumps(manifest))
+    assert service.status('wg1')['state'] == 'installed'
+    with pytest.raises(service.Rejected, match='ManagedInstallationChangedRemoveThenInstall'):
+        service.plan('wg1', config_path)
+    assert paths['runner'].read_bytes() == legacy_runner and not paths['transport'].exists()
+    assert service.remove('wg1')['configuration_and_sequence'] == 'preserved'
+    assert not paths['manifest'].parent.exists()
+
+
+def test_original_single_file_manifest_remains_manageable_without_silent_upgrade(host):
+    before = supplied_files(host)
+    assert_legacy_manifest_can_be_removed(service, host.config_path)
+    assert supplied_files(host) == before
 
 
 @pytest.mark.parametrize('last, expected', [({}, 'not_run'),

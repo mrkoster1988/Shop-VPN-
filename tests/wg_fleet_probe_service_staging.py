@@ -68,6 +68,7 @@ def main():
         code.mkdir(mode=0o700)
         state.mkdir(mode=0o700)
         shutil.copyfile(SCRIPTS / 'wg_fleet_probe.py', code / 'wg_fleet_probe.py')
+        shutil.copyfile(SCRIPTS / 'wg_fleet_probe_transport.py', code / 'wg_fleet_probe_transport.py')
         shutil.copyfile(__file__, code / 'check.py')
         for path in code.iterdir():
             path.chmod(0o600)

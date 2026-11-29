@@ -61,7 +61,9 @@ def test_ipv4_inside_outer_ipv6_does_not_certify_inner_ipv6(conn):
     assert state['outer_verified'] is True
     assert state['inner_ipv4']['healthy'] is True
     assert state['inner_ipv6'] == {'healthy': False, 'status': 'unknown', 'failure_code': None,
-                                    'checked_at': None, 'expires_at': None}
+        'checked_at': None, 'expires_at': None, 'failure_domain': None,
+        'traffic_verified': False, 'traffic_status': 'unknown',
+        'metrics_status': 'not_requested', 'failover_evidence': False}
     assert ready(conn, [4])
     assert not ready(conn, [6]) and not ready(conn, [4, 6])
     assert not ready(conn, [4], digest='b' * 64)
@@ -75,6 +77,32 @@ def test_each_inner_family_and_its_expiry_are_independent(conn):
     assert state['inner_ipv4']['failure_code'] == 'dns_failed'
     assert not ready(conn, [6], now=NOW + 6)
     assert health.summary(conn, ENDPOINT, now=NOW + 6)['status'] == 'stale'
+
+
+def test_control_service_error_replaces_good_endpoint_proof_without_extending_lease(conn):
+    ingest(conn, report(inner_ipv6=cell()))
+    assert ready(conn, [4, 6])
+    assert health.ready_until(conn, ENDPOINT, [4, 6], server_public_key_sha256=DIGEST, now=NOW)
+    later = NOW + 30
+    failed = cell(later, https_ok=False, failure_code='https_service_unavailable')
+    data = report(later, sequence=2, inner_ipv4=failed, inner_ipv6=failed)
+    state = health.ingest(conn, data, data['probe_id'], now=later)
+    assert not state['outer_verified'] and state['expires_at'] is None
+    for family in (4, 6):
+        evidence = state[f'inner_ipv{family}']
+        assert evidence['failure_domain'] == 'control_service'
+        assert not evidence['healthy'] and not evidence['traffic_verified']
+        assert not evidence['failover_evidence']
+    assert not ready(conn, [4], now=later) and not ready(conn, [6], now=later)
+    assert health.ready_until(conn, ENDPOINT, [4, 6], server_public_key_sha256=DIGEST, now=later) is None
+
+
+def test_one_inner_service_error_does_not_inherit_other_family_success(conn):
+    state = ingest(conn, report(inner_ipv4=cell(https_ok=False, failure_code='https_service_unavailable'),
+                               inner_ipv6=cell()))
+    assert state['outer_verified'] and ready(conn, [6])
+    assert not ready(conn, [4]) and not ready(conn, [4, 6])
+    assert state['inner_ipv4']['traffic_status'] == 'check_unavailable'
 
 
 @pytest.mark.parametrize('changes', [

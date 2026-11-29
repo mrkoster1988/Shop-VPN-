@@ -9,6 +9,8 @@ import re
 import secrets
 import time
 
+from . import wg_fleet_observation as observation
+
 
 HEALTH_TTL_SECONDS = 180
 HANDSHAKE_MAX_AGE_SECONDS = 180
@@ -21,6 +23,7 @@ FAILURE_CODES = frozenset({
     'client_identity_mismatch', 'endpoint_mismatch', 'endpoint_changed',
     'route_mismatch', 'dns_failed', 'https_failed', 'handshake_missing',
     'handshake_stale', 'traffic_missing', 'probe_failed', 'deadline_exceeded',
+    'https_service_unavailable',
 })
 REPORT_FIELDS = frozenset({
     'schema_version', 'server_id', 'server_version', 'endpoint_id',
@@ -218,29 +221,21 @@ def ingest(conn, report, authenticated_probe_id, *, now=None):
 
 def _cell_summary(cell, now):
     result = {'healthy': False, 'status': 'unknown', 'failure_code': None,
-              'checked_at': None, 'expires_at': None}
+              'checked_at': None, 'expires_at': None,
+              **observation.unknown(metrics='not_requested')}
     if cell is None:
         return result
-    failure = cell['failure_code']
-    if not failure:
-        if not cell['dns_ok']:
-            failure = 'dns_failed'
-        elif not cell['https_ok']:
-            failure = 'https_failed'
-        elif not cell['handshake_at']:
-            failure = 'handshake_missing'
-        elif cell['finished_at'] - cell['handshake_at'] > HANDSHAKE_MAX_AGE_SECONDS:
-            failure = 'handshake_stale'
-        elif not cell['rx_delta_bytes'] or not cell['tx_delta_bytes']:
-            failure = 'traffic_missing'
+    measured = observation.assess(cell, require_metrics=False,
+                                  handshake_max_age=HANDSHAKE_MAX_AGE_SECONDS)
     expiry = cell['finished_at'] + HEALTH_TTL_SECONDS
     if cell['handshake_at']:
         expiry = min(expiry, cell['handshake_at'] + HANDSHAKE_MAX_AGE_SECONDS)
-    result.update(checked_at=cell['finished_at'], expires_at=expiry, failure_code=failure)
+    result.update(checked_at=cell['finished_at'], expires_at=expiry,
+                  failure_code=measured.failure_code, failure_domain=measured.failure_domain)
     if now > expiry or now < cell['finished_at'] - CLOCK_SKEW_SECONDS:
-        result.update(status='stale')
+        result.update(status='stale', traffic_status='stale')
     else:
-        result.update(status='unhealthy' if failure else 'healthy', healthy=failure is None)
+        result.update(measured.public(), status='healthy' if measured.healthy else 'unhealthy')
     return result
 
 
@@ -255,6 +250,7 @@ def summary(conn, endpoint_id, *, now=None):
               'probe_id': registration['probe_id'] if registration else None,
               'generation': registration['generation'] if registration else None,
               'status': 'unregistered', 'outer_verified': False, 'failure_code': None,
+              'failure_domain': None,
               'checked_at': None, 'received_at': None, 'expires_at': None,
               'inner_ipv4': _cell_summary(None, now), 'inner_ipv6': _cell_summary(None, now)}
     if not current:
@@ -276,12 +272,14 @@ def summary(conn, endpoint_id, *, now=None):
     if any(data[key] != registration[key] for key in BINDING_FIELDS):
         return {**result, 'status': 'configuration_changed'}
     result.update(checked_at=data['finished_at'], received_at=saved['received_at'],
-                  failure_code=data['failure_code'])
+                  failure_code=data['failure_code'],
+                  failure_domain=observation.failure_domain(data['failure_code']))
     if not -CLOCK_SKEW_SECONDS <= now - data['finished_at'] <= HEALTH_TTL_SECONDS:
         return {**result, 'status': 'stale'}
     if not data['endpoint_ok'] or data['failure_code']:
+        code = data['failure_code'] or 'endpoint_mismatch'
         return {**result, 'status': 'unhealthy',
-                'failure_code': data['failure_code'] or 'endpoint_mismatch'}
+                'failure_code': code, 'failure_domain': observation.failure_domain(code)}
     for name in ('inner_ipv4', 'inner_ipv6'):
         result[name] = _cell_summary(data[name], now)
     healthy = [result[name] for name in ('inner_ipv4', 'inner_ipv6') if result[name]['healthy']]

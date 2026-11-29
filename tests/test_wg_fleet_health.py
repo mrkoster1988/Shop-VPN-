@@ -177,8 +177,9 @@ def test_unbounded_slots_still_require_available_network_and_cpu(conn):
 
 
 @pytest.fixture
-def probe():
+def probe(monkeypatch):
     path = Path(__file__).resolve().parents[1] / 'scripts' / 'wg_fleet_probe.py'
+    monkeypatch.syspath_prepend(str(path.parent))
     spec = importlib.util.spec_from_file_location('wg_fleet_probe_test', path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

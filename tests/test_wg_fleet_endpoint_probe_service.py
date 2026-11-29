@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from test_wg_fleet_endpoint_probe_runner import config, private
+from test_wg_fleet_probe_service import assert_copied_bundle_runs, assert_legacy_manifest_can_be_removed
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
@@ -27,12 +28,14 @@ def host(tmp_path, monkeypatch):
     data.update(token_file=str(token), state_file=str(state / 'sequence.json'))
     config_path = private(settings / 'config.json', json.dumps(data).encode())
     source = private(tmp_path / 'source.py', (SCRIPTS / 'wg_fleet_endpoint_probe.py').read_bytes())
+    helper = private(tmp_path / 'transport.py', (SCRIPTS / 'wg_fleet_probe_transport.py').read_bytes())
     service.probe.next_sequence(data)
     monkeypatch.setattr(service, 'UNIT_DIR', units)
     monkeypatch.setattr(service, 'SEARCH_DIRS', [units])
     monkeypatch.setattr(service, 'WORK_ROOT', tmp_path / 'endpoint-managed')
     monkeypatch.setattr(service, 'PRIVATE_TMP_ROOTS', (tmp_path / 'hidden',))
     monkeypatch.setattr(service, 'SOURCE', source)
+    monkeypatch.setattr(service, 'HELPER_SOURCE', helper)
     monkeypatch.setattr(service, '_root', lambda: None)
     h = SimpleNamespace(service=service, config=data, config_path=config_path, token=token,
                         units=units, calls=[], enabled=False, active=False)
@@ -82,6 +85,8 @@ def test_install_repeat_and_remove_keep_v1_units_and_operator_state(host):
     work, paths = service._locations('wg1')
     assert paths['service'].name == 'pushok-wg-endpoint-probe-wg1.service'
     assert paths['runner'].read_bytes() == service.SOURCE.read_bytes()
+    assert paths['transport'].read_bytes() == service.HELPER_SOURCE.read_bytes()
+    assert_copied_bundle_runs(service, paths, host.config_path.parent)
     text = paths['service'].read_text()
     assert '--require-state' in text and 'ProtectSystem=strict' in text
     assert 'PrivateNetwork' not in text and host.token.read_text() not in text
@@ -92,6 +97,12 @@ def test_install_repeat_and_remove_keep_v1_units_and_operator_state(host):
     assert not work.exists() and not paths['service'].exists()
     assert operator_files(host) == old
     assert legacy_unit.read_bytes() == b'operator-owned legacy observer\n'
+
+
+def test_endpoint_single_file_manifest_can_be_retired_without_changing_identity(host):
+    before = operator_files(host)
+    assert_legacy_manifest_can_be_removed(host.service, host.config_path)
+    assert operator_files(host) == before
 
 
 def test_changed_binding_or_missing_sequence_cannot_install_or_reset(host):

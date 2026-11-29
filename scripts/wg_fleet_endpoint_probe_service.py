@@ -2,8 +2,8 @@
 """Install a separate endpoint observer using the audited v1 service machinery.
 
 Only a private module instance is customized. Existing v1 units, manifests,
-strict configs and running services are not touched. The installed runner is
-self-contained; the service-management dependency is needed only at install.
+strict configs and running services are not touched. The installed bundle has
+only its runner and HTTPS helper; the service machinery is needed at install.
 """
 import hashlib
 import importlib.util
@@ -27,8 +27,9 @@ def implementation():
         name = service._name(name)
         stem = 'pushok-wg-endpoint-probe-' + name
         work = service.WORK_ROOT / name
-        # Keep the mature manifest format and its exact owned-file checks.
+        # Use the shared bundle manifest and its exact owned-file checks.
         return work, {'runner': work / 'wg_fleet_probe.py', 'manifest': work / 'manifest.json',
+                      'transport': work / 'wg_fleet_probe_transport.py',
                       'service': service.UNIT_DIR / (stem + '.service'),
                       'timer': service.UNIT_DIR / (stem + '.timer')}
 
