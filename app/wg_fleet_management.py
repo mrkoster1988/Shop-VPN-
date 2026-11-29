@@ -737,6 +737,7 @@ async def deploy_service(request: Request, response: Response):
     secret = os.getenv('WG_DEPLOY_SERVICE_TOKEN', '')
     if (os.getenv('WG_DEPLOY_SERVICE_ENABLED', 'false').lower() != 'true'
             or not re.fullmatch(r'[0-9a-f]{64}', secret)
+            or secret in (c.ADMIN_TOKEN, os.getenv('FLOW_SHOP_BRIDGE_SECRET',''))
             or not c.SECURE_COOKIE or urlsplit(c.PUBLIC_URL).scheme != 'https'):
         raise HTTPException(503, 'deploy_service_not_configured')
     supplied = request.headers.get('Authorization', '')
