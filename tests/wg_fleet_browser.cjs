@@ -116,6 +116,12 @@ async function run(browser,width){
    if(action==='drain_plan'){assert.equal('request_id' in body,false);plans.push(clone(body));const row=state.nodes.find(node=>node.id===payload.id);return route.fulfill({json:{plan:planFixture(row,payload,planBlocked)}});}
    writes.push(body);
    if(actorRole!=='owner')return route.fulfill({status:403,json:{detail:'Управление узлами доступно разработчику.'}});
+   if(action==='deploy_approve'||action==='deploy_reject'){
+    const job=state.deploy_jobs?.find(row=>row.id===payload.id);
+    if(!job||job.decision!=='pending'||job.version!==payload.version||job.ip!==payload.confirm_ip)return route.fulfill({status:409,json:{detail:'deploy_offer_changed'}});
+    job.decision=action==='deploy_approve'?'approved':'rejected';job.version++;
+    return route.fulfill({json:{job:clone(job)}});
+   }
    if(action==='endpoint_update'){
     if(endpointWrites.has(body.request_id)){
      const saved=endpointWrites.get(body.request_id);assert.deepEqual(saved.payload,payload);return route.fulfill({json:saved.result});
@@ -570,7 +576,35 @@ async function run(browser,width){
   assert.equal(await secret.evaluate(input=>input.value),'');await secret.dispose();
   await count(page,'.wg-fleet-card',0);
 
+  // A prepared Deploy offer contains metadata only; owner types exact target.
+  const deployId='00000000-0000-4000-8000-000000000001';
+  state.deploy_jobs=[{id:deployId,ip:'8.8.4.4',name:'Новый VPS',location:'Финляндия',capacity:100,
+    image:'ghcr.io/wgdashboard/wgdashboard@sha256:'+'a'.repeat(64),
+    caddy_image:'docker.io/library/caddy@sha256:'+'b'.repeat(64),fingerprint:'c'.repeat(64),
+    decision:'pending',stage:null,version:1,created:1800000000,updated:1800000000}];
+  await role('owner');await open();
+  const deployCard=page.locator('[data-deploy-job-id="'+deployId+'"]');
+  const approve=deployCard.getByRole('button',{name:'Развернуть сервер',exact:true});
+  const ipConfirm=deployCard.getByLabel('Подтвердите IP нового VPS',{exact:true});
+  assert.equal(await approve.isDisabled(),true);
+  await ipConfirm.fill('1.1.1.1');assert.equal(await approve.isDisabled(),true);
+  await ipConfirm.fill('8.8.4.4');assert.equal(await approve.isEnabled(),true);
+  await deployCard.locator('details summary').click();await layout(page);
+  await page.screenshot({path:path.join(output,'wg-fleet-'+width+'-deploy-approval.png'),fullPage:true});
+  const beforeDeploy=writes.length;await approve.click();
+  await page.waitForFunction(()=>document.querySelector('[data-deploy-job-id]')?.textContent.includes('Подтверждено'));
+  assert.equal(writes.length,beforeDeploy+1);assert.equal(writes.at(-1).action,'deploy_approve');
+  assert.deepEqual(writes.at(-1).payload,{id:deployId,version:1,confirm_ip:'8.8.4.4'});
+  state.deploy_jobs[0].stage='tls_pending';state.deploy_jobs[0].version++;
+  await page.clock.runFor(12050);await contains(page,'[data-deploy-job-id="'+deployId+'"]','Ожидается SSL-сертификат');
+  assert.equal(await approve.count(),0);
+  await home();
+  state.deploy_jobs.push({...clone(state.deploy_jobs[0]),id:'00000000-0000-4000-8000-000000000002',ip:'9.9.9.9',decision:'pending',stage:null,version:1});
+
   await role('administrator',['servers_read']);await open();await layout(page);
+  assert.equal(await page.locator('.wg-deploy-job').count(),2);
+  assert.equal(await page.locator('.wg-deploy-job input').count(),0);
+  assert.equal(await page.locator('.wg-deploy-job button').count(),0);
   const writesBefore=writes.length;
   assert.equal(await page.locator('.wg-fleet-add').count(),0);
   assert.equal(await page.locator('#wg-fleet-section .wg-fleet-actions button').count(),0);
@@ -595,7 +629,7 @@ async function run(browser,width){
   return {width,checks:['read-only migration preview','capacity blockers','source and option invalidation','preview expiry','same drain UUID and payload after lost ACK','opaque plan never rendered or persisted','admin read-only planning','role-scoped navigation','API versus traffic','separate endpoint IP','metadata preserves credentials',
    'same UUID after timed-out create and enrollment with intervening poll and mixed template identity','readiness versus policy and stale snapshot','observer CAS revoke and safe replay after replacement',
    'alternate occupied-node preservation and stale endpoint CAS','alternate enrollment UUID replay and exact endpoint identity','independent outer/inner family evidence',
-   'alternate revoke leaves legacy observer unchanged','nested v2 setup whitelist and endpoint credential cleanup','revoking and preparing are pending','one-time secret close/navigation/logout cleanup','no horizontal overflow']};
+   'alternate revoke leaves legacy observer unchanged','nested v2 setup whitelist and endpoint credential cleanup','revoking and preparing are pending','one-time secret close/navigation/logout cleanup','Deploy exact-IP owner approval and read-only administrator','no horizontal overflow']};
  }finally{await context.close();}
 }
 

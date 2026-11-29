@@ -1,6 +1,7 @@
 """One management executor shared by Shop and the authenticated Mini App bridge."""
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -8,6 +9,7 @@ import secrets
 import time
 import uuid
 from urllib.parse import urlsplit
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, ValidationError, field_validator
@@ -18,13 +20,15 @@ from . import wg_fleet_endpoints as endpoints
 from . import wg_fleet_readiness as readiness
 from . import wg_fleet_topology as topology
 from . import wg_observer_hosts as observer_hosts
+from . import wg_deploy_jobs as deploy_jobs
 from .db import db
 from .security import admin
 
 router = APIRouter(prefix='/api/admin/wg-fleet')
 HOST_MUTATIONS = frozenset(('observer_host_enroll', 'observer_host_revoke',
                            'observer_host_jobs', 'observer_host_cancel'))
-MUTATIONS = frozenset(('create','update','check','state','drain','retry','policy','probe_enroll','probe_revoke',
+DEPLOY_MUTATIONS = frozenset(('deploy_approve','deploy_reject','deploy_admit'))
+MUTATIONS = DEPLOY_MUTATIONS | frozenset(('create','deploy_register','update','check','state','drain','retry','policy','probe_enroll','probe_revoke',
                        'endpoint_update','endpoint_probe_enroll','endpoint_probe_revoke')) | HOST_MUTATIONS
 DEVELOPER_ACTIONS = MUTATIONS | {'probe_setup','endpoint_probe_setup'}
 ENROLLMENT_RECEIPT = 'encrypted-probe-enrollment-v1'
@@ -63,6 +67,20 @@ class Fields(BaseModel):
 class Create(Fields):
     protocol: str = 'wg'
     settings: dict
+
+
+class DeployRegister(Fields):
+    """Registration of a dedicated, prepared VPS; no caller-chosen URL or domain."""
+    endpoint_ip: str = Field(min_length=7, max_length=15)
+    confirm_ip: str = Field(min_length=7, max_length=15)
+    api_token: str = Field(min_length=32, max_length=2048, repr=False)
+
+    @field_validator('endpoint_ip')
+    @classmethod
+    def ipv4_only(cls, value):
+        if ipaddress.ip_address(value).version != 4:
+            raise ValueError('PublicIPv4Required')
+        return value
 
 
 class Update(Fields):
@@ -155,8 +173,12 @@ def snapshot(conn, *, developer=False):
             item['settings']['token_configured'] = bool(profile.get('token'))
         nodes.append(item)
     operations = [fleet.operation(conn, r[0]) for r in conn.execute('SELECT id FROM wg_fleet_operations ORDER BY created DESC,id LIMIT 100')]
-    return {'nodes': nodes, 'operations': operations, 'policy': fleet.policy(conn),
+    from . import wg_deploy_capacity
+    policy = fleet.policy(conn)
+    jobs = deploy_jobs.snapshot(conn)
+    return {'nodes': nodes, 'operations': operations, 'policy': policy,
             'observer_hosts': observer_hosts.snapshot(conn),
+            'deploy_jobs': jobs, 'deploy_capacity': wg_deploy_capacity.plan(nodes,jobs,policy),
             'capabilities': {'drain_plan': True, 'standby_separation': True, 'topology': True,
                              'observer_hosts': True}}
 
@@ -303,6 +325,28 @@ def _stored_response(action, result):
 def _cached_response(conn, data, fingerprint, cached):
     if not hmac.compare_digest(cached['fingerprint'],fingerprint):
         raise HTTPException(409,'Этот request_id уже использован для другого действия.')
+    if data.action == 'deploy_register':
+        _probe_tls()
+        data_fields = DeployRegister.model_validate(data.payload)
+        try:
+            saved = json.loads(cached['response'])['node']
+            row = _load_node(conn, {'id': saved['id']})
+            current = _node(conn, row['id'])
+            profile = servers.decode(row)
+            if (current['archived'] or current['state'] != 'disabled'
+                    or current['endpoint_ip'] != data_fields.endpoint_ip
+                    or current['domain'] != saved['domain']
+                    or profile['url'] != 'https://' + current['domain']
+                    or profile['configuration'] != 'wg0'
+                    or profile.get('panel_timezone') != 'Europe/Moscow'
+                    or profile.get('schedule_expiry') is not True
+                    or not hmac.compare_digest(profile['token'], data_fields.api_token)):
+                raise ValueError('RegistrationChanged')
+        except Exception:
+            raise HTTPException(409, 'deploy_registration_changed') from None
+        return {'node': current}
+    if data.action in DEPLOY_MUTATIONS:
+        return {'job':deploy_jobs.public(deploy_jobs.get(conn,data.payload['id']))}
     if data.action in HOST_MUTATIONS:
         if data.action == 'observer_host_enroll':
             _probe_tls()
@@ -368,22 +412,67 @@ def _cached_response(conn, data, fingerprint, cached):
     return json.loads(cached['response'])
 
 
+def _insert_node(conn, data, profile, *, deployment=False):
+    sid, now = str(uuid.uuid4()), int(time.time())
+    from . import wg_fleet_dns
+    base = wg_fleet_dns.domain_suffix()
+    # Both the initial encrypted profile and final assigned URL are written in
+    # the caller's transaction; the temporary IP URL is never committed.
+    conn.execute("INSERT INTO servers(id,name,location,protocol,capacity,settings,created,state) VALUES (?,?,?,?,?,?,?,'disabled')",
+                 (sid,data.name,data.location,'wg',data.capacity,c.encrypt(json.dumps(profile)),now))
+    serial = conn.execute('INSERT INTO wg_fleet_nodes(server_id,endpoint_ip,dns_state,created) VALUES (?,?,?,?)',
+                          (sid,data.endpoint_ip,'pending' if data.endpoint_ip else 'unconfigured',now)).lastrowid
+    domain = f'wg{serial}.{base}'
+    conn.execute('UPDATE wg_fleet_nodes SET domain=? WHERE server_id=?', (domain,sid))
+    if deployment:
+        if not re.fullmatch(r'wg[1-9][0-9]{0,8}\.pushok\.shop', domain):
+            raise HTTPException(409, 'deploy_domain_not_supported')
+        final_profile = _profile({**profile, 'url': 'https://' + domain})
+        conn.execute('UPDATE servers SET settings=? WHERE id=?',
+                     (c.encrypt(json.dumps(final_profile)), sid))
+        # Independent owner-controlled routing gate, even if the global
+        # fleet policy is disabled. Activation itself still uses readiness.
+        conn.execute('''INSERT INTO server_routing_nodes
+            (server_id,priority,reserve,accept_new,version,updated)
+            VALUES (?,100,0,0,1,?)''', (sid, now))
+    topology.update(conn,sid,provider=data.provider,failure_domain=data.failure_domain,now=now)
+    conn.execute("INSERT INTO server_changes(server_id,created,action,version) VALUES (?,?,?,1)",
+                 (sid,now,'deploy_registered' if deployment else 'fleet_created'))
+    return {'node': _node(conn,sid)}
+
+
 def _create(conn, payload):
     data = Create.model_validate(payload)
     if data.protocol != 'wg' or not data.name:
         raise HTTPException(422, 'Укажите имя сервера WireGuard.')
-    profile = _profile(data.settings)
-    sid, now = str(uuid.uuid4()), int(time.time())
+    return _insert_node(conn, data, _profile(data.settings))
+
+
+def _deploy_register(conn, payload):
     from . import wg_fleet_dns
-    base = wg_fleet_dns.domain_suffix()
-    conn.execute('INSERT INTO servers(id,name,location,protocol,capacity,settings,created) VALUES (?,?,?,?,?,?,?)',
-                 (sid,data.name,data.location,'wg',data.capacity,c.encrypt(json.dumps(profile)),now))
-    serial = conn.execute('INSERT INTO wg_fleet_nodes(server_id,endpoint_ip,dns_state,created) VALUES (?,?,?,?)',
-                          (sid,data.endpoint_ip,'pending' if data.endpoint_ip else 'unconfigured',now)).lastrowid
-    conn.execute('UPDATE wg_fleet_nodes SET domain=? WHERE server_id=?', (f'wg{serial}.{base}',sid))
-    topology.update(conn,sid,provider=data.provider,failure_domain=data.failure_domain,now=now)
-    conn.execute("INSERT INTO server_changes(server_id,created,action,version) VALUES (?,?,'fleet_created',1)", (sid,now))
-    return {'node': _node(conn,sid)}
+    _probe_tls()
+    data = DeployRegister.model_validate(payload)
+    if not data.name or not data.endpoint_ip or data.confirm_ip != data.endpoint_ip:
+        raise HTTPException(422, 'deploy_target_confirmation_required')
+    if wg_fleet_dns.domain_suffix() != 'pushok.shop':
+        raise HTTPException(409, 'deploy_domain_not_supported')
+    # This is a dedicated fresh VPS, not an adoption/replacement operation.
+    if (conn.execute('SELECT 1 FROM wg_fleet_nodes WHERE endpoint_ip=?',
+                     (data.endpoint_ip,)).fetchone()
+            or conn.execute('SELECT 1 FROM wg_fleet_endpoint_alternates WHERE address=?',
+                            (data.endpoint_ip,)).fetchone()):
+        raise HTTPException(409, 'deploy_endpoint_already_registered')
+    for row in conn.execute('SELECT protocol,settings FROM servers'):
+        try:
+            host = urlsplit(servers.decode(dict(row))['url']).hostname
+        except Exception:
+            raise HTTPException(409, 'deploy_existing_profile_unreadable') from None
+        if host == data.endpoint_ip:
+            raise HTTPException(409, 'deploy_endpoint_already_registered')
+    profile = _profile({'api':'wgdashboard','url':'https://' + data.endpoint_ip,
+                        'token':data.api_token,'configuration':'wg0',
+                        'panel_timezone':'Europe/Moscow','schedule_expiry':True})
+    return _insert_node(conn, data, profile, deployment=True)
 
 
 def _update(conn, payload):
@@ -440,12 +529,18 @@ def _update(conn, payload):
 def _execute(conn, action, payload):
     if action=='snapshot':
         return snapshot(conn,developer=True)
+    if action == 'deploy_admit':
+        return deploy_jobs.admit(conn,payload)
+    if action in DEPLOY_MUTATIONS:
+        return deploy_jobs.decide(conn, action, payload)
     if action in HOST_MUTATIONS:
         if action == 'observer_host_enroll':
             _probe_tls()
         return observer_hosts.execute(conn, action, payload)
     if action=='create':
         return _create(conn,payload)
+    if action=='deploy_register':
+        return _deploy_register(conn,payload)
     if action=='update':
         return _update(conn,payload)
     if action=='endpoint_update':
@@ -528,6 +623,8 @@ async def command(data, actor, *, developer):
             # A receipt must be checked against one consistent registration;
             # concurrent enrollment in another worker cannot race its replay.
             conn.execute('BEGIN IMMEDIATE')
+            if data.action == 'deploy_register':
+                deploy_jobs.guard_registration(conn,actor,rid,data.payload)
             cached = conn.execute('SELECT fingerprint,response FROM wg_fleet_requests WHERE actor=? AND request_id=?', (actor,rid)).fetchone() if rid else None
             if cached:
                 return _cached_response(conn,data,fingerprint,cached)
@@ -535,6 +632,8 @@ async def command(data, actor, *, developer):
         if data.action=='check':
             with db() as conn:
                 check = _load_node(conn,data.payload)
+                if 'version' in data.payload:
+                    _version(data.payload, check)
             try:
                 import asyncio
                 await asyncio.wait_for(providers.probe_server(check),timeout=30)
@@ -545,6 +644,8 @@ async def command(data, actor, *, developer):
             with db() as conn:
                 conn.execute('BEGIN IMMEDIATE')
                 # Protect also against a second process using the same bridge.
+                if data.action == 'deploy_register':
+                    deploy_jobs.guard_registration(conn,actor,rid,data.payload)
                 cached = conn.execute('SELECT fingerprint,response FROM wg_fleet_requests WHERE actor=? AND request_id=?', (actor,rid)).fetchone() if rid else None
                 if cached:
                     return _cached_response(conn,data,fingerprint,cached)
@@ -603,6 +704,100 @@ async def bridge(request: Request, response: Response):
     except (ValueError,ValidationError):
         raise HTTPException(401,'Недействительный запрос управления.') from None
     return await command(data,'miniapp:'+str(data.actor),developer=data.actor_role=='developer')
+
+
+
+class DeployServiceCommand(BaseModel):
+    model_config = {'extra': 'forbid'}
+    action: Literal['register','status','check','offer','poll','report']
+    job_id: uuid.UUID
+    payload: dict = Field(default_factory=dict)
+    request_id: uuid.UUID | None = None
+
+
+def _deploy_service_actor(job_id):
+    return 'deploy:service:' + str(job_id)
+
+
+def _deploy_service_node(conn, job_id):
+    # The registration actor is unique per Deploy job and only the restricted
+    # register action can write under it. No caller-supplied server ID.
+    rid = str(job_id)
+    cached = conn.execute('SELECT response FROM wg_fleet_requests WHERE actor=? AND request_id=?',
+                          (_deploy_service_actor(job_id), rid)).fetchone()
+    if cached is None:
+        raise HTTPException(404, 'deploy_job_not_registered')
+    try:
+        saved = json.loads(cached['response'])['node']
+        row = _load_node(conn, {'id':saved['id']})
+        current = _node(conn, row['id'])
+        profile = servers.decode(row)
+        if (current['archived'] or current['state'] != 'disabled'
+                or current['version'] != saved['version']
+                or current['endpoint_ip'] != saved['endpoint_ip']
+                or current['domain'] != saved['domain']
+                or profile.get('url') != 'https://' + saved['domain']
+                or profile.get('configuration') != 'wg0'
+                or profile.get('panel_timezone') != 'Europe/Moscow'
+                or profile.get('schedule_expiry') is not True):
+            raise ValueError('RegistrationChanged')
+    except Exception:
+        raise HTTPException(409, 'deploy_registration_changed') from None
+    return current
+
+
+@router.post('/deploy')
+async def deploy_service(request: Request, response: Response):
+    """Separate deployment credential, no general owner or Mini App rights."""
+    response.headers['Cache-Control'] = 'private, no-store'
+    secret = os.getenv('WG_DEPLOY_SERVICE_TOKEN', '')
+    if (os.getenv('WG_DEPLOY_SERVICE_ENABLED', 'false').lower() != 'true'
+            or not re.fullmatch(r'[0-9a-f]{64}', secret)
+            or secret in (c.ADMIN_TOKEN, os.getenv('FLOW_SHOP_BRIDGE_SECRET',''))
+            or not c.SECURE_COOKIE or urlsplit(c.PUBLIC_URL).scheme != 'https'):
+        raise HTTPException(503, 'deploy_service_not_configured')
+    supplied = request.headers.get('Authorization', '')
+    if (len(supplied) != 71 or not supplied.startswith('Bearer ')
+            or not hmac.compare_digest(supplied[7:], secret)):
+        raise HTTPException(401, 'deploy_service_unauthorized')
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 16384:
+            raise HTTPException(413, 'deploy_request_too_large')
+        raw.extend(chunk)
+    try:
+        data = DeployServiceCommand.model_validate_json(bytes(raw))
+    except (ValueError, ValidationError):
+        raise HTTPException(422, 'deploy_invalid_request') from None
+    if data.action in ('offer','poll','report'):
+        if data.request_id is not None:
+            raise HTTPException(422,'deploy_invalid_request')
+        try:
+            with db() as conn:
+                conn.execute('BEGIN' if data.action=='poll' else 'BEGIN IMMEDIATE')
+                operation={'offer':deploy_jobs.offer,'poll':deploy_jobs.poll,'report':deploy_jobs.report}[data.action]
+                return operation(conn,data.job_id,data.payload)
+        except (ValueError,ValidationError):
+            raise HTTPException(422,'deploy_invalid_request') from None
+    if data.action == 'register':
+        if data.request_id is not None and data.request_id != data.job_id:
+            raise HTTPException(422, 'deploy_invalid_request')
+        return await command(Command(action='deploy_register',payload=data.payload,request_id=data.job_id),
+                             _deploy_service_actor(data.job_id), developer=True)
+    if data.payload or (data.action == 'status' and data.request_id is not None):
+        raise HTTPException(422, 'deploy_invalid_request')
+    with db() as conn:
+        conn.execute('BEGIN')
+        node = _deploy_service_node(conn,data.job_id)
+    if data.action == 'status':
+        return {'node':node}
+    if data.request_id is None:
+        raise HTTPException(422, 'deploy_invalid_request')
+    # Only check the unchanged disabled node belonging to this job. The
+    # existing command also checks the version before/after network I/O.
+    return await command(Command(action='check',payload={'id':node['id'],'version':node['version']},
+                                 request_id=data.request_id),
+                         'deploy:check:'+str(data.job_id), developer=True)
 
 
 class Enrollment(ProbeNode):

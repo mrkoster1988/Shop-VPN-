@@ -1,0 +1,27 @@
+[Unit]
+Description=Pushok Deploy controller job %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/pushok-deploy/source/scripts
+ExecStart=/usr/bin/python3 -E -s -B /opt/pushok-deploy/source/scripts/pushok_deploy_agent.py step --config /etc/pushok/deploy/jobs/%i.json
+TimeoutStartSec=75min
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/pushok-deploy-controller
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+StandardOutput=journal
+StandardError=journal

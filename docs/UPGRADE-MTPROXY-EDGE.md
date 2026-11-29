@@ -1,4 +1,4 @@
-# Обновление Shop рядом с MTProxy — v2.036
+# Обновление Shop рядом с MTProxy — v2.037
 
 Действует для **существующей установки** `/opt/pushok-shop` с контейнером
 `pushok-shop`, Compose-проектом `pushok-shop`, образом
@@ -25,7 +25,7 @@
 
 Используйте существующий последовательный обновлятор по
 [AUTOMATIC-UPDATES-MTPROXY-EDGE.md](AUTOMATIC-UPDATES-MTPROXY-EDGE.md).
-После публикации v2.036 каждый запуск устанавливает только следующий
+После публикации v2.037 каждый запуск устанавливает только следующий
 опубликованный релиз. Если VPS отстаёт на несколько версий, промежуточные
 выпуски применяются по очереди. Повторная установка таймера для этого не нужна.
 
@@ -50,7 +50,7 @@ python3 -B /opt/pushok-shop/scripts/upgrade_mtproxy_edge.py status \
 
 ## 1. Подготовить исходники и проверить ручное обновление
 
-Команды ниже относятся к ручному обновлению после публикации **v2.036**.
+Команды ниже относятся к ручному обновлению после публикации **v2.037**.
 Проверка `plan` не начинает установку.
 
 ```bash
@@ -58,7 +58,7 @@ cd /opt/pushok-shop
 git status --short
 git pull --ff-only origin main
 python3 scripts/upgrade_mtproxy_edge.py plan \
-  --dir /opt/pushok-shop --release v2.036
+  --dir /opt/pushok-shop --release v2.037
 ```
 
 `git pull --ff-only` меняет отслеживаемые исходники, но не перезапускает
@@ -92,7 +92,7 @@ python3 scripts/upgrade_mtproxy_edge.py plan \
 cd /opt/pushok-shop
 sudo python3 scripts/upgrade_mtproxy_edge.py apply \
   --dir /opt/pushok-shop \
-  --release v2.036 \
+  --release v2.037 \
   --confirm-edge-upgrade
 ```
 
@@ -134,12 +134,12 @@ curl --fail --silent --show-error https://pushok.shop/shop/health
 curl --fail --silent --show-error https://pushok.shop/shop/api/version
 ```
 
-После успешного обновления `/shop/api/version` должен вернуть `v2.036`.
-Этот выпуск добавляет три пустые таблицы хостов наблюдения, установок и
-заданий. Текущее состояние распределения, правило резерва, аккаунты,
-оплаченные сроки и выданные подключения сохраняются. Внешний агент
-подключается отдельно по [WG-OBSERVER-HOSTS.md](WG-OBSERVER-HOSTS.md).
-Подробности — в [составе выпуска](RELEASE-v2.036.md).
+После успешного обновления `/shop/api/version` должен вернуть `v2.037`.
+Этот выпуск добавляет таблицу заявок `wg_deploy_jobs`. Текущее состояние
+распределения, правило резерва, аккаунты, оплаченные сроки, наблюдатели и
+выданные подключения сохраняются. Новый агент и служебный доступ Deploy
+настраиваются отдельно по [PUSHOK-DEPLOY.md](PUSHOK-DEPLOY.md).
+Подробности — в [составе выпуска](RELEASE-v2.037.md).
 Проверка health не заменяет тест выдачи нового пира в WGDashboard,
 работы WireGuard, входа через Telegram, продления, отзыва и платежей.
 

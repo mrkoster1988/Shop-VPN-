@@ -253,12 +253,13 @@ def test_fleet_migration_allows_only_reviewed_empty_tables_and_exact_disabled_po
         'wg_fleet_endpoint_alternates','wg_fleet_endpoint_probes',
         'wg_fleet_endpoint_probe_tokens','wg_fleet_endpoint_health',
         'wg_fleet_topology','wg_fleet_resilience_policy',
-        'wg_observer_hosts','wg_observer_installations','wg_observer_jobs',
+        'wg_observer_hosts','wg_observer_installations','wg_observer_jobs', 'wg_deploy_jobs',
     }
     with sqlite3.connect(database) as conn:
         assert conn.execute('SELECT * FROM wg_fleet_policy').fetchall()==[(1,0,1,1,0)]
         assert conn.execute('SELECT * FROM wg_fleet_resilience_policy').fetchall()==[(1,'any')]
         assert conn.execute('SELECT * FROM sqlite_sequence').fetchall()==[]
+        assert conn.execute('SELECT * FROM wg_deploy_jobs').fetchall()==[]
     compare_fleet_snapshot(stage,before,current,monkeypatch,restore)
 
 
@@ -462,3 +463,24 @@ def test_real_encrypted_backup_restore_preserves_host_fence_inventory_and_delive
         after = {table: conn.execute('SELECT * FROM ' + table).fetchall() for table in OBSERVER_TABLES}
         assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
     assert after == before
+
+
+@pytest.mark.parametrize('restore',[False,True])
+def test_approved_deploy_offer_survives_repeated_migration_and_reset_is_detected(
+        fleet_migration_snapshot,monkeypatch,restore):
+    from app import wg_fleet
+    stage,_,database,data=fleet_migration_snapshot
+    with sqlite3.connect(database) as conn:
+        conn.execute("""INSERT INTO wg_deploy_jobs
+            (id,ip,name,location,capacity,image,caddy_image,fingerprint,decision,stage,version,created,updated)
+            VALUES ('fixture-deploy','8.8.4.4','Fixture','Test',100,?,?,?,'approved','tls_pending',4,10,20)""",
+            ('ghcr.io/wgdashboard/wgdashboard@sha256:'+'a'*64,
+             'docker.io/library/caddy@sha256:'+'b'*64,'c'*64))
+    before=data.snapshot(str(database))
+    with sqlite3.connect(database) as conn:
+        wg_fleet.create_schema(conn)
+    compare_fleet_snapshot(stage,before,data.snapshot(str(database)),monkeypatch,restore)
+    with sqlite3.connect(database) as conn:
+        conn.execute("UPDATE wg_deploy_jobs SET decision='pending',stage=NULL,version=1")
+    with pytest.raises(s.StageError,match='changed=wg_deploy_jobs'):
+        compare_fleet_snapshot(stage,before,data.snapshot(str(database)),monkeypatch,restore)
