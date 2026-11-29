@@ -16,11 +16,41 @@ import tempfile
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
+SAFE_REJECTION_CODES = frozenset('''
+DedicatedNamespaceRequired RootRequired UnsafePath UnsafeDirectory PrivateDirectoryRequired
+UnsafeFile UnsafeLocalFile LocalFileUnavailable PrivateTmpPathUnsupported InvalidConfigFields
+InvalidSequenceState InitializeSequenceWithNoSubmitFirst SeparateSequenceDirectoryRequired
+OperatorFilesMustStayOutsideManagedDirectory DistinctLocalFilesRequired InvalidProbeToken
+SystemdUnavailable SystemdCommandFailed InvalidSystemdResponse ForeignUnit ForeignUnitDropIns
+UnknownManagedDirectory InvalidManifest ManagedFileChanged ManagedUnitChanged
+ConfigurationChangedDuringInstall InstallationFailedRolledBack InstallationRecoveryRequired
+TimerStateUnsupported TimerStateChanged TimerStateNotRestored ProbeDidNotStop ProbeAlreadyRunning
+UpgradeRecoveryRequired UpgradeFailedRolledBack UpgradeCommitUnconfirmed InvalidUpgradeJournal
+InvalidRunnerSource InvalidTransportSource ConfigurationChangedDuringUpgrade SequenceChangedDuringUpgrade
+'''.split())
+
+
+class StagingFailure(RuntimeError):
+    """A fixed assertion message authored in this synthetic, no-secret gate."""
+
+
+def failure_report(error, service=None):
+    result = {'state': 'failed', 'error': 'ProbeUpgradeStagingFailed',
+              'error_type': type(error).__name__}
+    service = service or sys.modules.get('wg_fleet_probe_service')
+    if isinstance(error, StagingFailure):
+        result['error'] = str(error)
+    elif (service is not None and isinstance(error, (service.Rejected, service.probe.ProbeFailure))
+          and str(error) in SAFE_REJECTION_CODES):
+        result['error'] = str(error)
+    if isinstance(error, OSError) and isinstance(error.errno, int):
+        result['errno'] = error.errno  # Never include filenames or raw systemctl output.
+    return result
 
 
 def require(value, message):
     if not value:
-        raise RuntimeError(message)
+        raise StagingFailure(message)
 
 
 def private(path, content):
@@ -82,7 +112,7 @@ def exercise(service, root, name):
     counter = sequence / 'counter.json'
     data = {'schema_version': 1, 'server_id': 'upgrade-sandbox', 'server_version': 1,
             'probe_id': 'upgrade-sandbox', 'generation': 1,
-            'namespace': 'unused-sandbox', 'interface': 'unused',
+            'namespace': 'pushok-probe-upgrade-unused', 'interface': 'unused',
             'server_public_key': base64.b64encode(b'x' * 32).decode(),
             'dns_server': '9.9.9.9', 'https_url': 'https://control.example.invalid/health',
             'https_status': 204, 'bandwidth_capacity_bps': 1000000000,
@@ -164,7 +194,7 @@ def exercise(service, root, name):
                 except Interrupted:
                     pass
                 else:
-                    raise RuntimeError('Interrupted replacement was not exercised')
+                    raise StagingFailure('Interrupted replacement was not exercised')
             finally:
                 service._replace_owned = replace
             require(service.status(name)['state'] == 'upgrade_recovery_required', 'Missing durable recovery state')
@@ -214,6 +244,5 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as error:
-        print(json.dumps({'state': 'failed', 'error': str(error) if isinstance(error, RuntimeError)
-                          else 'ProbeUpgradeStagingFailed'}), file=sys.stderr)
+        print(json.dumps(failure_report(error)), file=sys.stderr)
         raise SystemExit(1)

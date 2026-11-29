@@ -763,6 +763,50 @@ def test_nonzero_process_after_stop_prevents_runner_replacement(host):
     assert service.recover('wg1')['state'] == 'recovered'
 
 
+def upgrade_staging():
+    spec = importlib.util.spec_from_file_location('upgrade_staging_test', Path(__file__).with_name('wg_fleet_probe_upgrade_staging.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_upgrade_staging_fixture_passes_real_install_preflight_without_systemd_mutation(host, monkeypatch):
+    staging = upgrade_staging()
+    root = host.root / 'upgrade-stage'
+    root.mkdir(mode=0o700)
+    class PreflightComplete(Exception):
+        pass
+    def preflight(name, config):
+        result, _, _ = service.plan(name, config)
+        assert result['state'] == 'planned'
+        raise PreflightComplete()
+    with monkeypatch.context() as patch:
+        # exercise changes these production-source locations for its disposable
+        # fixture. Keep those assignments isolated from other tests.
+        for attribute in ('SOURCE', 'HELPER_SOURCE', 'WORK_ROOT'):
+            patch.setattr(service, attribute, getattr(service, attribute))
+        patch.setattr(service, 'install', preflight)
+        with pytest.raises(PreflightComplete):
+            staging.exercise(service, root, 'upgrade-fixture')
+        assert not service.WORK_ROOT.exists()
+    assert mutations(host) == []
+    assert json.loads((root / 'sequence' / 'counter.json').read_bytes())['sequence'] == 10
+
+
+def test_upgrade_staging_errors_reveal_only_known_codes_and_exception_type():
+    staging = upgrade_staging()
+    failure = staging.failure_report(probe.ProbeFailure('DedicatedNamespaceRequired'), service)
+    assert failure == {'state': 'failed', 'error': 'DedicatedNamespaceRequired', 'error_type': 'ProbeFailure'}
+    assert staging.failure_report(service.Rejected('SystemdCommandFailed'), service)['error'] == 'SystemdCommandFailed'
+    secret = 'synthetic-secret-that-must-not-appear'
+    for error in (RuntimeError(secret), ValueError(secret), service.Rejected(secret), probe.ProbeFailure(secret),
+                  OSError(13, secret, '/' + secret)):
+        reported = staging.failure_report(error, service)
+        assert secret not in json.dumps(reported)
+        assert reported['error_type'] == type(error).__name__
+    assert staging.failure_report(OSError(13, secret), service)['errno'] == 13
+
+
 @pytest.mark.parametrize('prefix', ['', '/shop', '/private/shop-vpn_2'])
 def test_report_and_assignment_keep_canonical_deployment_prefix(host, monkeypatch, prefix):
     config = deepcopy(host.config)
