@@ -44,7 +44,10 @@ window.pushokWgFleet = (() => {
     wg_fleet_endpoint_invalid:'Нужен публичный числовой IP другого семейства и UDP-порт от 1 до 65535.',
     wg_fleet_endpoint_observer_changed:'Адрес или его наблюдатель уже изменился. Обновите состояние и откройте действие заново.',
     wg_fleet_endpoint_observer_inactive:'Включите дополнительный адрес и подключите его отдельного наблюдателя.',
-    wg_fleet_endpoint_observer_receipt_unavailable:'Доступ проверки этого адреса уже заменён, отозван или устарел. Обновите состояние.'
+    wg_fleet_endpoint_observer_receipt_unavailable:'Доступ проверки этого адреса уже заменён, отозван или устарел. Обновите состояние.',
+    deploy_offer_changed:'Заявка или решение уже изменились. Обновите список.',
+    deploy_offer_missing:'Заявка больше не найдена. Обновите список.',
+    deploy_offer_not_approved:'Владелец ещё не разрешил установку.'
   };
   Object.assign(messages,window.pushokObserverHosts?.messages||{});
   function el(tag,text,cls){const node=document.createElement(tag);if(text!==undefined)node.textContent=text;if(cls)node.className=cls;return node;}
@@ -721,6 +724,71 @@ const separations={any:'Любой другой сервер',different_provider
     return box;
   }
 
+  function deployJobsPanel(canManage,done,alive){
+    const box=el('details',undefined,'wg-fleet-add wg-deploy-panel'),heading=el('summary','Pushok Deploy · развёртывание VPS');
+    const list=el('div'),notice=feedback();box.append(heading,el('p','Заявки приходят от доверенного управляющего сервера. Здесь нет SSH-ключей или произвольных команд. Подтверждение запускает подготовленный VPS при следующем опросе агента; после подтверждения удалённой отмены нет.','wg-fleet-note'),list,notice);
+    const stageLabels={
+      running:'Контроллер выполняет установку',
+      bootstrap_needs_review:'Нужна проверка установки',
+      api_key_needs_review:'Нужна проверка API-ключа',
+      dns_pending:'Ожидается DNS Cloudflare',
+      dns_needs_review:'Нужна проверка DNS',
+      public_dns_pending:'Ожидается публичный DNS',
+      https_preflight_needs_review:'Нужна проверка портов HTTPS',
+      https_needs_review:'Нужна проверка Caddy',
+      tls_pending:'Ожидается SSL-сертификат',
+      shop_api_needs_review:'Нужна проверка API из Shop',
+      awaiting_independent_traffic_acceptance:'Установка и API подтверждены контроллером · нужна независимая проверка трафика',
+      controller_needs_review:'Нужна диагностика управляющего сервера'
+    };
+    let previous=null,stale=false,busy=false;
+    const uuid=value=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
+    const valid=row=>row&&uuid(row.id)&&typeof row.ip==='string'&&/^[0-9.]{7,15}$/.test(row.ip)&&
+      Number.isSafeInteger(row.version)&&row.version>0&&['pending','approved','rejected'].includes(row.decision)&&
+      typeof row.name==='string'&&typeof row.image==='string'&&typeof row.caddy_image==='string'&&
+      (row.stage===null||Object.hasOwn(stageLabels,row.stage));
+    function update(rows){
+      if(!Array.isArray(rows)){box.hidden=true;previous=null;list.replaceChildren();return;}
+      box.hidden=false;
+      const next=JSON.stringify(rows);if(previous===next&&!stale)return;previous=next;stale=false;list.replaceChildren();notice.textContent='';
+      const prepared=rows.filter(valid);
+      heading.textContent='Pushok Deploy · заявки ('+prepared.filter(row=>row.decision==='pending').length+')';
+      if(prepared.some(row=>row.decision==='pending'))box.open=true;
+      if(!prepared.length){list.append(el('p','Подготовленных заявок пока нет. Создайте предложение на доверенном управляющем сервере.','wg-fleet-note'));return;}
+      for(const row of prepared){
+        const card=el('article',undefined,'wg-fleet-operation wg-deploy-job');card.dataset.deployJobId=row.id;
+        const label=row.decision==='pending'?'Ожидает подтверждения владельца':row.decision==='rejected'?'Отклонено':stageLabels[row.stage]||'Подтверждено · ожидается агент';
+        card.append(el('h3',row.name+' · '+row.ip),el('p',label,'wg-fleet-note'),
+          el('p',[row.location,'Ёмкость: '+display(row.capacity),'Обновлено: '+when(row.updated)].filter(Boolean).join(' · '),'wg-fleet-note'));
+        const images=el('details'),version=el('div',undefined,'wg-deploy-images');images.append(el('summary','Закреплённые образы'),version);
+        version.append(el('p','WGDashboard: '+row.image),el('p','Caddy: '+row.caddy_image),el('p','ID: '+row.id));
+        card.append(images);
+        if(canManage&&row.decision==='pending'){
+          const confirmation=input('');confirmation.placeholder=row.ip;confirmation.autocomplete='off';confirmation.maxLength=15;
+          const actions=el('div',undefined,'wg-fleet-actions'),send=mutation(),status=feedback();
+          const approve=action('Развернуть сервер',()=>decide('deploy_approve','Установка разрешена. Агент продолжит при следующем опросе.'));
+          const reject=action('Отклонить заявку',()=>decide('deploy_reject','Заявка отклонена до начала установки.'));
+          function buttons(){const disabled=stale||busy||!alive()||confirmation.value!==row.ip;approve.disabled=reject.disabled=disabled;}
+          async function decide(kind,message){
+            if(!alive()||stale||busy||confirmation.value!==row.ip)return;
+            busy=true;buttons();status.textContent='Сохраняем решение…';
+            try{
+              const result=await send(kind,{id:row.id,version:row.version,confirm_ip:confirmation.value},
+                value=>value?.job?.id===row.id&&value.job.decision===(kind==='deploy_approve'?'approved':'rejected'));
+              if(alive())await done(result,message);
+            }catch(error){if(alive())status.textContent=error.message+' Обновите состояние перед повтором.';}
+            finally{busy=false;if(alive())buttons();}
+          }
+          confirmation.oninput=buttons;buttons();
+          card.append(field('Подтвердите IP нового VPS',confirmation),actions,status);actions.append(approve,reject);
+        }
+        list.append(card);
+      }
+    }
+    function markStale(){stale=true;list.querySelectorAll('button').forEach(button=>{button.disabled=true;});notice.textContent='Состояние заявок устарело. Обновите список.';}
+    return {box,update,markStale};
+  }
+
   async function show(target){
     reset();
     target.replaceChildren();
@@ -746,10 +814,12 @@ const separations={any:'Любой другой сервер',different_provider
       }
       observerHosts=window.pushokObserverHosts?.mount({api:(action,body)=>fleetApi('/vpn/fleet/'+action,{method:'POST',body}),canManage,alive,pollUrl:new URL(basePath+'/api/admin/wg-fleet/observer-hosts/poll',location.origin).href,theme:'shop'});
       if(observerHosts)content.append(observerHosts.box);
+      const deployJobs=deployJobsPanel(canManage,done,alive);content.append(deployJobs.box);
       content.append(nodes,operations,live);
       const cards=new Map();
       function updateSnapshot(next){
         observerHosts?.update(next.observer_hosts,next.capabilities?.observer_hosts);
+        deployJobs.update(next.deploy_jobs);
         summary.replaceChildren(fact('Всего узлов',String(next.nodes.length)),fact('Панель отвечает',String(next.nodes.filter(node=>node.health==='ok').length)),fact('Готовы к выдаче',String(next.nodes.filter(node=>node.readiness?.eligible_for_new===true).length)));
         for(const row of next.nodes){
           if(cards.has(row.id))cards.get(row.id).paint(row);
@@ -767,7 +837,7 @@ const separations={any:'Любой другой сервер',different_provider
         if(document.hidden||polling){pollTimer=setTimeout(poll,12000);return;}
         polling=true;
         try{const next=await fleetApi('/vpn/fleet');if(alive()){if(next.can_manage!==data.can_manage){await show(target);return;}updateSnapshot(next);live.textContent='';live.classList.remove('wg-fleet-warning');}}
-        catch(error){if(alive()){observerHosts?.markStale();for(const card of cards.values())card.markStale();live.textContent='Автообновление приостановлено: '+error.message;live.classList.add('wg-fleet-warning');}}
+        catch(error){if(alive()){observerHosts?.markStale();deployJobs.markStale();for(const card of cards.values())card.markStale();live.textContent='Автообновление приостановлено: '+error.message;live.classList.add('wg-fleet-warning');}}
         finally{polling=false;if(alive())pollTimer=setTimeout(poll,12000);}
       };
       pollTimer=setTimeout(poll,12000);
