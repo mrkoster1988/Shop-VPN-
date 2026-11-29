@@ -22,6 +22,7 @@ STAGES = frozenset((
     'controller_needs_review',
 ))
 TERMINAL = 'awaiting_independent_traffic_acceptance'
+ADMITTED = 'admitted'
 
 
 class Offer(BaseModel):
@@ -55,6 +56,11 @@ class Decision(BaseModel):
     id: uuid.UUID
     version: int = Field(ge=1, le=9007199254740990, strict=True)
     confirm_ip: str = Field(min_length=7, max_length=15)
+
+
+class Admission(Decision):
+    server_version: int = Field(ge=1,le=9007199254740990,strict=True)
+    routing_version: int = Field(ge=1,le=9007199254740990,strict=True)
 
 
 class Poll(BaseModel):
@@ -103,9 +109,78 @@ def public(row):
             'caddy_image','fingerprint','decision','stage','version','created','updated')}
 
 
+def registered_node(conn, row):
+    cached=conn.execute('SELECT response FROM wg_fleet_requests WHERE actor=? AND request_id=?',
+                        ('deploy:service:'+row['id'],row['id'])).fetchone()
+    if cached is None:
+        return None
+    try:
+        saved=json.loads(cached['response'])['node']
+        node=conn.execute("""SELECT s.*,n.domain,n.endpoint_ip,n.archived,n.dns_state,
+               r.version AS routing_version,r.accept_new
+            FROM servers s JOIN wg_fleet_nodes n ON n.server_id=s.id
+            LEFT JOIN server_routing_nodes r ON r.server_id=s.id WHERE s.id=?""",
+            (saved['id'],)).fetchone()
+        if (node is None or node['endpoint_ip']!=row['ip']
+                or node['domain']!=saved['domain'] or node['archived']):
+            return None
+        return dict(node)
+    except (TypeError,ValueError,KeyError):
+        return None
+
+
+def admission_preview(conn,row):
+    from . import wg_fleet_readiness as readiness
+    node=registered_node(conn,row)
+    if node is None or row['decision']!='approved' or row['stage']!=TERMINAL:
+        return None
+    allowed={'node_inactive','assignments_disabled'}
+    blockers=[code for code in readiness.evaluate(conn,node)['allocation_blockers'] if code not in allowed]
+    if node['state']!='disabled' or node['accept_new']!=0 or not node['routing_version']:
+        blockers.append('deploy_node_changed')
+    return {'server_id':node['id'],'server_version':node['version'],
+            'routing_version':node['routing_version'],'ready':not blockers,'blockers':blockers}
+
+
 def snapshot(conn):
-    return [public(dict(row)) for row in conn.execute(
+    rows=[dict(row) for row in conn.execute(
         'SELECT * FROM wg_deploy_jobs ORDER BY created DESC,id LIMIT ?', (MAX_JOBS,))]
+    return [public(row) | ({'admission':preview} if (preview:=admission_preview(conn,row)) is not None else {})
+            for row in rows]
+
+
+def admit(conn,payload):
+    """Explicit owner decision; no observer proof can be supplied in the request."""
+    from . import wg_fleet as fleet
+    from . import wg_fleet_readiness as readiness
+    _transaction(conn)
+    data=Admission.model_validate(payload)
+    row=get(conn,data.id)
+    if row['version']!=data.version or row['ip']!=data.confirm_ip:
+        raise HTTPException(409,'deploy_offer_changed')
+    node=registered_node(conn,row)
+    preview=admission_preview(conn,row)
+    if (node is None or preview is None or not preview['ready']
+            or preview['server_version']!=data.server_version
+            or preview['routing_version']!=data.routing_version):
+        raise HTTPException(409,'deploy_admission_blocked')
+    now=int(time.time())
+    changed=conn.execute("""UPDATE servers SET state='active',version=version+1
+        WHERE id=? AND state='disabled' AND version=?""",(node['id'],data.server_version)).rowcount
+    routing=conn.execute("""UPDATE server_routing_nodes SET accept_new=1,version=version+1,updated=?
+        WHERE server_id=? AND version=? AND accept_new=0""",
+        (now,node['id'],data.routing_version)).rowcount
+    if changed!=1 or routing!=1:
+        raise HTTPException(409,'deploy_admission_blocked')
+    fleet.carry_version(conn,node['id'],data.server_version,data.server_version+1)
+    current=dict(conn.execute('SELECT * FROM servers WHERE id=?',(node['id'],)).fetchone())
+    if not readiness.evaluate(conn,current,now=now)['eligible_for_new']:
+        raise HTTPException(409,'deploy_admission_blocked')
+    conn.execute("UPDATE wg_deploy_jobs SET stage=?,version=version+1,updated=? WHERE id=? AND version=?",
+                 (ADMITTED,now,row['id'],row['version']))
+    conn.execute("INSERT INTO server_changes(server_id,created,action,version) VALUES (?,?,'deploy_admitted',?)",
+                 (node['id'],now,current['version']))
+    return {'job':public(get(conn,row['id']))}
 
 
 def offer(conn, job_id, payload):
@@ -164,6 +239,8 @@ def report(conn, job_id, payload):
     if (row['fingerprint']!=data.fingerprint or row['decision']!='approved'
             or row['version']!=data.version):
         raise HTTPException(409,'deploy_offer_changed')
+    if row['stage']==ADMITTED:
+        raise HTTPException(409,'deploy_offer_completed')
     if row['stage']==TERMINAL:
         if data.stage!=TERMINAL:
             raise HTTPException(409,'deploy_offer_completed')
