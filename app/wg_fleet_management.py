@@ -20,13 +20,15 @@ from . import wg_fleet_endpoints as endpoints
 from . import wg_fleet_readiness as readiness
 from . import wg_fleet_topology as topology
 from . import wg_observer_hosts as observer_hosts
+from . import wg_deploy_jobs as deploy_jobs
 from .db import db
 from .security import admin
 
 router = APIRouter(prefix='/api/admin/wg-fleet')
 HOST_MUTATIONS = frozenset(('observer_host_enroll', 'observer_host_revoke',
                            'observer_host_jobs', 'observer_host_cancel'))
-MUTATIONS = frozenset(('create','deploy_register','update','check','state','drain','retry','policy','probe_enroll','probe_revoke',
+DEPLOY_MUTATIONS = frozenset(('deploy_approve','deploy_reject'))
+MUTATIONS = DEPLOY_MUTATIONS | frozenset(('create','deploy_register','update','check','state','drain','retry','policy','probe_enroll','probe_revoke',
                        'endpoint_update','endpoint_probe_enroll','endpoint_probe_revoke')) | HOST_MUTATIONS
 DEVELOPER_ACTIONS = MUTATIONS | {'probe_setup','endpoint_probe_setup'}
 ENROLLMENT_RECEIPT = 'encrypted-probe-enrollment-v1'
@@ -173,6 +175,7 @@ def snapshot(conn, *, developer=False):
     operations = [fleet.operation(conn, r[0]) for r in conn.execute('SELECT id FROM wg_fleet_operations ORDER BY created DESC,id LIMIT 100')]
     return {'nodes': nodes, 'operations': operations, 'policy': fleet.policy(conn),
             'observer_hosts': observer_hosts.snapshot(conn),
+            'deploy_jobs': deploy_jobs.snapshot(conn),
             'capabilities': {'drain_plan': True, 'standby_separation': True, 'topology': True,
                              'observer_hosts': True}}
 
@@ -339,6 +342,8 @@ def _cached_response(conn, data, fingerprint, cached):
         except Exception:
             raise HTTPException(409, 'deploy_registration_changed') from None
         return {'node': current}
+    if data.action in DEPLOY_MUTATIONS:
+        return {'job':deploy_jobs.public(deploy_jobs.get(conn,data.payload['id']))}
     if data.action in HOST_MUTATIONS:
         if data.action == 'observer_host_enroll':
             _probe_tls()
@@ -521,6 +526,8 @@ def _update(conn, payload):
 def _execute(conn, action, payload):
     if action=='snapshot':
         return snapshot(conn,developer=True)
+    if action in DEPLOY_MUTATIONS:
+        return deploy_jobs.decide(conn, action, payload)
     if action in HOST_MUTATIONS:
         if action == 'observer_host_enroll':
             _probe_tls()
@@ -611,6 +618,8 @@ async def command(data, actor, *, developer):
             # A receipt must be checked against one consistent registration;
             # concurrent enrollment in another worker cannot race its replay.
             conn.execute('BEGIN IMMEDIATE')
+            if data.action == 'deploy_register':
+                deploy_jobs.guard_registration(conn,actor,rid,data.payload)
             cached = conn.execute('SELECT fingerprint,response FROM wg_fleet_requests WHERE actor=? AND request_id=?', (actor,rid)).fetchone() if rid else None
             if cached:
                 return _cached_response(conn,data,fingerprint,cached)
@@ -630,6 +639,8 @@ async def command(data, actor, *, developer):
             with db() as conn:
                 conn.execute('BEGIN IMMEDIATE')
                 # Protect also against a second process using the same bridge.
+                if data.action == 'deploy_register':
+                    deploy_jobs.guard_registration(conn,actor,rid,data.payload)
                 cached = conn.execute('SELECT fingerprint,response FROM wg_fleet_requests WHERE actor=? AND request_id=?', (actor,rid)).fetchone() if rid else None
                 if cached:
                     return _cached_response(conn,data,fingerprint,cached)
@@ -693,7 +704,7 @@ async def bridge(request: Request, response: Response):
 
 class DeployServiceCommand(BaseModel):
     model_config = {'extra': 'forbid'}
-    action: Literal['register','status','check']
+    action: Literal['register','status','check','offer','poll','report']
     job_id: uuid.UUID
     payload: dict = Field(default_factory=dict)
     request_id: uuid.UUID | None = None
@@ -753,6 +764,16 @@ async def deploy_service(request: Request, response: Response):
         data = DeployServiceCommand.model_validate_json(bytes(raw))
     except (ValueError, ValidationError):
         raise HTTPException(422, 'deploy_invalid_request') from None
+    if data.action in ('offer','poll','report'):
+        if data.request_id is not None:
+            raise HTTPException(422,'deploy_invalid_request')
+        try:
+            with db() as conn:
+                conn.execute('BEGIN' if data.action=='poll' else 'BEGIN IMMEDIATE')
+                operation={'offer':deploy_jobs.offer,'poll':deploy_jobs.poll,'report':deploy_jobs.report}[data.action]
+                return operation(conn,data.job_id,data.payload)
+        except (ValueError,ValidationError):
+            raise HTTPException(422,'deploy_invalid_request') from None
     if data.action == 'register':
         if data.request_id is not None and data.request_id != data.job_id:
             raise HTTPException(422, 'deploy_invalid_request')
