@@ -27,6 +27,8 @@ def system(tmp_path,monkeypatch):
     work=tmp_path/'maintenance'
     monkeypatch.setattr(maintenance.boot,'ROOT',root)
     monkeypatch.setattr(maintenance,'WORK',work)
+    monkeypatch.setattr(maintenance,'HISTORY',tmp_path/'history')
+    monkeypatch.setattr(maintenance.backup,'protected_dir',lambda path:Path(path))
     monkeypatch.setattr(maintenance.boot,'private_file',lambda _:None)
     def populate(path,state):
         path.mkdir(mode=0o700)
@@ -78,6 +80,10 @@ def system(tmp_path,monkeypatch):
             return ''
         elif argv[1]=='stop':
             boxes[argv[2]]['State']['Running']=False
+        elif argv[1]=='rm':
+            matches=[name for name,item in boxes.items() if item['Id']==argv[2]]
+            assert len(matches)==1 and not boxes[matches[0]]['State']['Running']
+            del boxes[matches[0]]
         else:pytest.fail('unexpected Docker operation '+str(argv[:2]))
     monkeypatch.setattr(maintenance.boot,'command',command)
     monkeypatch.setattr(maintenance,'check_candidate',lambda _:None)
@@ -158,3 +164,31 @@ def test_explicit_target_and_drained_confirmation():
     for ip,image,drained in [('1.1.1.1',NEW,True),(IP,OLD,True),(IP,NEW,False)]:
         with pytest.raises(maintenance.MaintenanceFailure):
             maintenance.confirmed(IP,NEW,ip,image,drained)
+
+
+def test_archive_retires_only_old_stopped_container_and_keeps_all_data(system):
+    root,work,record,boxes,actions,digest=system
+    assert maintenance.apply(record)['status']=='candidate_ready'
+    assert maintenance.finalize(maintenance.read_json(work/'operation.json'))['status']=='committed'
+    result=maintenance.archive(maintenance.read_json(work/'operation.json'))
+    assert result['status']=='archived' and result['data_deleted'] is False
+    assert not work.exists()
+    history=Path(result['history'])
+    assert digest(history/'original')==record['original_digest']
+    assert json.loads((root/'state.json').read_text())['image']==NEW
+    assert boxes[maintenance.boot.NAME]['State']['Running'] is True
+    assert maintenance.old_name(record) not in boxes
+    assert [x for x in actions if x[1]=='rm']==[['docker','rm',OLD_ID]]
+
+
+def test_archival_of_rolled_back_candidate_does_not_remove_original(system,monkeypatch):
+    root,work,record,boxes,actions,digest=system
+    def fail(_):raise maintenance.MaintenanceFailure('CandidateAPIKeyNotConfirmed')
+    monkeypatch.setattr(maintenance,'check_candidate',fail)
+    assert maintenance.apply(record)['status']=='rolled_back'
+    result=maintenance.archive(maintenance.read_json(work/'operation.json'))
+    assert result['status']=='archived'
+    assert digest(root)==record['original_digest']
+    assert boxes[maintenance.boot.NAME]['Id']==OLD_ID
+    assert (Path(result['history'])/'failed'/'state.json').exists()
+    assert [x for x in actions if x[1]=='rm']==[['docker','rm',NEW_ID]]
