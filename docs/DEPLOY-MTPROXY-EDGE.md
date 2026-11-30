@@ -16,7 +16,7 @@ python3 scripts/prepare_mtproxy_edge.py
 docker compose -f compose.mtproxy-edge.yaml -p pushok-shop config --quiet
 docker compose -f compose.mtproxy-edge.yaml -p pushok-shop up -d --build
 docker compose -f compose.mtproxy-edge.yaml -p pushok-shop ps
-docker exec pushok-shop python -c "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:8000/shop/health',timeout=8).read().decode())"
+docker exec pushok-shop python -c "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=8).read().decode())"
 ```
 
 Первый запуск создаёт `.env` с режимом 0600 и случайными секретами. Повторный
@@ -33,27 +33,26 @@ docker exec pushok-shop python -c "import urllib.request;print(urllib.request.ur
 
 ## Этап Б — подключение существующего Caddy (отдельно, после успешного этапа А)
 
-Добавить в ТОЛЬКО `pushok.shop` обработчик `/shop` и `/shop/*` перед
-общим маршрутом MTProxy, с сохранением исходного URL без `strip_prefix`:
+Для новой установки основной адрес — `https://shop.pushok.shop`, без `/shop`.
+Добавьте самостоятельный виртуальный хост к существующему Caddy:
 
 ```caddyfile
-pushok.shop {
-    @shop path /shop /shop/*
-    handle @shop {
-        reverse_proxy pushok-shop:8000
-    }
-    handle {
-        reverse_proxy mtproxy-pushok-api-1:8000
-    }
+shop.pushok.shop {
+    reverse_proxy pushok-shop:8000
 }
 ```
 
-Блоки `ads.pushok.shop` и `auth.pushok.shop` НЕ МЕНЯТЬ. Перед правкой
+Не заменяйте существующий блок `pushok.shop`: там остаются MTProxy и
+временно старые адреса подписок. **Для уже работающей установки** переход с
+`https://pushok.shop/shop` требует отдельной процедуры из
+[SHOP-SUBDOMAIN-MIGRATION.md](SHOP-SUBDOMAIN-MIGRATION.md), а не запуска
+`prepare_mtproxy_edge.py` заново. Блоки `ads.pushok.shop` и
+`auth.pushok.shop` НЕ МЕНЯТЬ. Перед правкой
 создать резервную копию Caddyfile. После правки выполнить:
 `docker exec mtproxy-pushok-caddy-1 caddy validate --config /etc/caddy/Caddyfile`;
 при ошибке немедленно восстановить исходный файл, **не перезапуская Caddy**.
 Только после успешной проверки — `caddy reload` и HTTP-тесты
-`/api/v1/flow/capabilities`, `/shop/health`, `auth.pushok.shop`.
+`/api/v1/flow/capabilities`, `shop.pushok.shop/health`, `auth.pushok.shop`.
 
 Не публиковать access logs на пути `/shop/flow/wireguard/*`: там
 bearer-token личного профиля. Не включать массовую выдачу до теста реального

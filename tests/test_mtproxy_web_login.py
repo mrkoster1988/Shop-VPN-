@@ -33,3 +33,20 @@ def test_mtproxy_web_signin_binds_origin_browser_and_existing_telegram(client, m
     assert client.post(route+'/finish', json={'ticket':web_ticket}, headers=headers).status_code == 409
     assert one('SELECT count(*) AS n FROM users')['n'] == 1
     assert one('SELECT count(*) AS n FROM orders')['n'] == 0
+
+
+def test_mtproxy_web_login_supports_dedicated_root_domain(client, monkeypatch):
+    from app.mtproxy_web_login import enabled
+    monkeypatch.setenv('FLOW_SHOP_BRIDGE_SECRET', KEY)
+    monkeypatch.setenv('FLOW_TRIAL_MTPROXY_ONLY', 'true')
+    monkeypatch.setattr(c, 'PUBLIC_URL', 'https://shop.pushok.shop')
+    monkeypatch.setattr(c, 'BASE_PATH', '')
+    monkeypatch.setattr(c, 'COOKIE_PATH', '/')
+    monkeypatch.setattr(c, 'SECURE_COOKIE', True)
+    assert enabled()
+    response = client.post('/api/auth/mtproxy/start',
+                           headers={'Origin': 'https://shop.pushok.shop'})
+    assert response.status_code == 200
+    assert 'Path=/' in response.headers['set-cookie']
+    assert client.post('/api/auth/mtproxy/start',
+                       headers={'Origin': 'https://pushok.shop'}).status_code == 403

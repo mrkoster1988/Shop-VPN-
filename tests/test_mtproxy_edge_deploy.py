@@ -14,7 +14,7 @@ def test_edge_config_is_private_once_and_does_not_replace_it(tmp_path):
     path = tmp_path / ".env"
     first = path.read_bytes()
     assert path.stat().st_mode & 0o777 == 0o600
-    assert b"PUBLIC_URL=https://pushok.shop/shop\n" in first
+    assert b"PUBLIC_URL=https://shop.pushok.shop\n" in first
     assert b"BACKGROUND_TASKS=true\n" in first
     assert b"BOT_TOKEN=\n" in first
     assert b"FLOW_SHOP_BRIDGE_SECRET=\n" in first

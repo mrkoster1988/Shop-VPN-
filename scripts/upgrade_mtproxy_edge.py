@@ -146,11 +146,21 @@ def probe(root):
     state = container.get("State", {})
     if state.get("Status") != "running" or (state.get("Health") or {}).get("Status") != "healthy":
         raise Rejected("Shop должен быть запущен и healthy")
-    health = internal("/shop/health")
-    if not isinstance(health, dict) or health.get("status") != "ok":
-        raise Rejected("Внутренний /shop/health недоступен")
-    public_version = internal("/shop/api/version")
+    # A dedicated Shop host serves the application at /, whereas legacy
+    # deployments use /shop. Probe the actual running container instead of
+    # assuming the host's old PUBLIC_URL or inspecting secret env values.
+    active_prefix = None
+    for prefix in ("/shop", ""):
+        health = internal(prefix + "/health")
+        if isinstance(health, dict) and health.get("status") == "ok":
+            active_prefix = prefix
+            break
+    if active_prefix is None:
+        raise Rejected("Внутренний Shop /health недоступен ни на /shop, ни на /")
+    public_version = internal(active_prefix + "/api/version")
     version = public_version.get("version") if isinstance(public_version, dict) else None
+    if not isinstance(version, str):
+        raise Rejected("Не удалось определить версию Shop по рабочему пути")
     return {
         "container_id": container["Id"], "image_id": image, "volume": VOLUME,
         "runtime_version": version if isinstance(version, str) else None,
