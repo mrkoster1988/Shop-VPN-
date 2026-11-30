@@ -24,9 +24,13 @@ def discover(user_id: int) -> dict:
              WHERE user_id=? AND protocol='wg'
              ORDER BY id
         """, (user_id,)).fetchall()
+        # The DB context closes at this indentation boundary. Resolve all
+        # detached flags while the transaction/connection is still open.
+        removed_by_id = {row['id']: servers.detached_server(row['server_id'], conn)
+                         for row in rows}
     items = []
     for row in rows:
-        removed = servers.detached_server(row['server_id'], conn)
+        removed = removed_by_id[row['id']]
         active = (not removed and row['state'] == 'active' and row['primary_key_state'] == 'active'
                   and row['expires'] > now and bool(row['secret']))
         items.append({
