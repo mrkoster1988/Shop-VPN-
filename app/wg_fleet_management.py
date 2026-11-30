@@ -464,7 +464,13 @@ def _deploy_register(conn, payload):
         raise HTTPException(409, 'deploy_endpoint_already_registered')
     for row in conn.execute('SELECT protocol,settings FROM servers'):
         try:
-            host = urlsplit(servers.decode(dict(row))['url']).hostname
+            existing = servers.decode(dict(row))
+            # The owner may disconnect a WGDashboard control-plane record
+            # while retaining subscription/payment history. That tombstone
+            # has deliberately lost its URL and cannot reserve a new VPS IP.
+            if servers.connection_removed(existing):
+                continue
+            host = urlsplit(existing['url']).hostname
         except Exception:
             raise HTTPException(409, 'deploy_existing_profile_unreadable') from None
         if host == data.endpoint_ip:
