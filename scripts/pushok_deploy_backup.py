@@ -450,6 +450,7 @@ def stage(archive,identity,destination,expected_ip,expected_sha256):
                 raise
         require(ciphertext_digest(archive)==expected_sha256,'TrustedBackupDigestMismatch')
         databases=verify_extracted(root,value)
+        require(inventory(root)==value['entries'],'VerifiedSnapshotChanged')
         require(not os.path.lexists(destination),'DestinationAlreadyExists')
         os.rename(root,destination)
         # A crash before this receipt is written leaves an unaccepted staged
