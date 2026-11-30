@@ -57,9 +57,10 @@ def _feed_locked(conn, user_id, device_id, *, version=1, request_nonce=None):
     request_nonce = v2.require_nonce(version, request_nonce)
     row = _owned_locked(conn,user_id,device_id)
     now = int(time.time())
-    state = _state(row,now)
-    if servers.detached_server(row['parent_server_id'], conn):
-        state = 'revoked'  # The connection is withdrawn; entitlement is retained.
+    # Detachment supersedes pending/rotating states: no stale client
+    # profiles may escape after the owner has erased the panel connection.
+    state = ('revoked' if servers.detached_server(row['parent_server_id'], conn)
+             else _state(row, now))
     expiry = max(1,min(int(row['expires']),int(row['parent_expires'])))
     profiles = []
     if state=='active':
