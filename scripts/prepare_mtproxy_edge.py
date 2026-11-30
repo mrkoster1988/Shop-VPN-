@@ -10,7 +10,7 @@ from pathlib import Path
 import secrets
 
 ROOT = Path(__file__).resolve().parents[1]
-PUBLIC_URL = "https://pushok.shop/shop"
+PUBLIC_URL = "https://shop.pushok.shop"
 
 
 def ensure_env(root: Path = ROOT) -> bool:
