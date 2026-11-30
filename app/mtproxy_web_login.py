@@ -26,7 +26,7 @@ class Finish(BaseModel):
 
 def enabled():
     return (os.getenv('FLOW_TRIAL_MTPROXY_ONLY', '').lower() == 'true'
-            and c.SECURE_COOKIE and urlsplit(c.PUBLIC_URL).path == '/shop'
+            and c.SECURE_COOKIE and urlsplit(c.PUBLIC_URL).path in ('', '/shop')
             and bool(re.fullmatch(r'[a-f0-9]{64}', os.getenv('FLOW_SHOP_BRIDGE_SECRET', ''))))
 
 
