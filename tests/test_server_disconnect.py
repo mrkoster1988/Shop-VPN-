@@ -132,6 +132,19 @@ def test_flow_withdraws_old_wireguard_connection_without_changing_entitlement(cl
     assert one("SELECT state FROM subscriptions WHERE id=?", (SID,))["state"] == "active"
 
 
+def test_discovery_works_before_disconnection_and_pending_feeds_are_withdrawn(client):
+    version = prepare(client)
+    normal = flow_wireguard.discover(1)["subscriptions"][0]
+    assert normal["state"] == "active" and normal["ready"] is True
+    execute("UPDATE devices SET state='pending' WHERE id=?", (DID,))
+    execute("UPDATE subscriptions SET state='pending' WHERE id=?", (SID,))
+    assert disconnect(client, version).status_code == 200
+    assert flow_wireguard.discover(1)["subscriptions"][0]["ready"] is False
+    assert flow_wireguard.feed_for_owned_subscription(1, SID)["profiles"] == []
+    device = flow_wireguard_devices.feed_for_user(1, DID)
+    assert device["state"] == "revoked" and device["profiles"] == []
+
+
 def test_disconnect_rejects_untrusted_request_and_non_wgdashboard_server(client):
     for bad in (
         {"version": True, "confirmation": CONFIRM},
