@@ -26,6 +26,8 @@ import pushok_deploy as boot
 import pushok_deploy_api_key as api
 import pushok_deploy_backup as backup
 import pushok_deploy_online_backup as online_backup
+import pushok_deploy_offsite as offsite
+import pushok_deploy_maintenance as maintenance
 
 
 class StageFailure(Exception):
@@ -132,8 +134,21 @@ def online_backup_roundtrip(report,spec):
         created=online_backup.create(archive,to,spec['ip'],64)
         check(created['status']=='encrypted_online_snapshot' and
               created['cross_database_atomic'] is False,'OnlineBackupNotConfirmed')
+        # The real encrypted bytes exercise the offsite receiver, without
+        # pretending this disposable loopback test is a real external SSH host.
+        import io,struct
+        payload=archive.read_bytes()
+        raw=json.dumps({**created,'recipient':to}).encode()
+        frame=io.BytesIO(struct.pack('!IQ',len(raw),len(payload))+raw+payload)
+        remote_copy=root/'offsite'
+        remote_copy.mkdir(mode=0o700)
+        # Production public-address validation remains unchanged; only the
+        # already pinned disposable loopback fixture target is accepted here.
+        receipt=offsite.receive(frame.read,remote_copy,spec['ip'],'2026-11-30')
+        check(receipt['ciphertext_sha256']==created['ciphertext_sha256'],
+              'OffsiteCiphertextMismatch')
         restored=root/'restored'
-        staged=backup.stage(archive,identity,restored,spec['ip'],created['ciphertext_sha256'])
+        staged=backup.stage(remote_copy/'snapshot.age',identity,restored,spec['ip'],created['ciphertext_sha256'])
         check(staged['status']=='online_recovery_staged' and
               staged['database_checks']>0 and staged['cross_database_atomic'] is False,
               'OnlineRecoveryNotConfirmed')
@@ -144,6 +159,15 @@ def online_backup_roundtrip(report,spec):
               'OnlineBackupInterruptedDashboard')
         boot.verify(boot.read_state())
         event(report,'real_running_dashboard_online_age_sqlite_restore')
+        event(report,'real_ciphertext_offsite_receiver_and_restore')
+        proof=backup.verified_receipt(restored,backup.inventory(restored),spec['ip'])
+        check(proof['capture_mode']=='online_sqlite','OnlineRecoveryReceiptMismatch')
+        try:
+            backup.verified_receipt(restored,backup.inventory(restored),spec['ip'],offline_only=True)
+        except backup.BackupFailure as error:
+            check(str(error)=='OfflineRecoveryRequiredForUpgrade','WrongOnlineRecoveryFence')
+        else:
+            raise StageFailure('OnlineSnapshotAcceptedForUpgrade')
 
 
 def backup_roundtrip(report,spec):
@@ -167,6 +191,43 @@ def backup_roundtrip(report,spec):
               'BackupRestoreNotConfirmed')
         check(backup.inventory(target)==backup.inventory(boot.ROOT),'BackupContentsChanged')
         event(report,'real_age_encrypted_snapshot_and_sqlite_restore')
+        proof=backup.verified_receipt(target,backup.inventory(target),spec['ip'],offline_only=True)
+        check(proof['ciphertext_sha256']==created['ciphertext_sha256'],'OfflineRecoveryReceiptMismatch')
+
+
+def rollback_roundtrip(report,spec,parent):
+    # The real original container is stopped after the offline snapshot. A
+    # nonexistent immutable image exercises failure of docker run --pull=never.
+    # This fixture proves Docker rename/data recovery, not a version upgrade.
+    state=boot.read_state()
+    original=boot.container_info(state)
+    check(not original['State']['Running'],'RollbackFixtureMustBeStopped')
+    maintenance.WORK=parent/'maintenance'
+    maintenance.WORK.mkdir(mode=0o700)
+    import shutil
+    clone=maintenance.WORK/'candidate'
+    shutil.copytree(boot.ROOT,clone,symlinks=False)
+    bad='ghcr.io/wgdashboard/wgdashboard@sha256:'+'0'*64
+    check(bad!=state['image'],'InvalidRollbackFixture')
+    maintenance.replace_json(clone/'state.json',{**state,'image':bad})
+    record={'id':secrets.token_hex(12),'old':maintenance.identity(state),'image':bad,
+            'old_id':original['Id'],'caddy_id':None,
+            'original_digest':maintenance.inventory_hash(boot.ROOT),
+            'candidate_digest':maintenance.inventory_hash(clone)}
+    record=maintenance.save(record,'prepared')
+    outcome=maintenance.apply(record)
+    check(outcome['status']=='rolled_back','RealDockerRollbackNotConfirmed')
+    check(maintenance.inventory_hash(boot.ROOT)==record['original_digest'],
+          'RollbackChangedOriginalFiles')
+    restored=boot.container_info(state)
+    check(restored['Id']==original['Id'] and not restored['State']['Running'],
+          'RollbackChangedOriginalContainer')
+    # Explicit fixture-only restart verifies preserved kernel/panel identity.
+    boot.command(['docker','start',boot.NAME],timeout=90)
+    boot.wait_ready(state)
+    check(maintenance.panel_empty((boot.ROOT/'shop-api-token').read_text().strip()),
+          'RestoredPanelPeerInventoryNotEmpty')
+    event(report,'real_docker_failed_candidate_rollback_and_original_restart')
 
 
 def run(args, report):
@@ -198,6 +259,7 @@ def run(args, report):
             asyncio.run(peer_roundtrip(report,key,parent))
             online_backup_roundtrip(report,spec)
             backup_roundtrip(report,spec)
+            rollback_roundtrip(report,spec,parent)
         finally:
             # Inspect the ownership marker before removing any container. No
             # Docker prune, no volume deletion, no cleanup of unrelated objects.
