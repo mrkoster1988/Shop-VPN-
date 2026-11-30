@@ -111,12 +111,13 @@ def stage(plan, destination):
     try:
         # Keep directory descriptors from the filesystem root to the parent;
         # no symlink ancestor can redirect a later path operation.
-        for component in destination.parent.parts[1:]:
+        components = destination.parent.parts[1:]
+        for index, component in enumerate(components):
             next_fd = os.open(component, flags, dir_fd=descriptor)
             os.close(descriptor)
             descriptor = next_fd
             info = os.fstat(descriptor)
-            if (info.st_mode & 0o022 and
+            if (index < len(components) - 1 and info.st_mode & 0o022 and
                     not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX)):
                 raise PlanError("UnsafeStagingAncestor")
         parent = os.fstat(descriptor)
