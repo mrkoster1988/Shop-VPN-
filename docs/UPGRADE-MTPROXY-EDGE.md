@@ -1,4 +1,26 @@
-# Обновление Shop рядом с MTProxy — v2.037
+# Обновление Shop рядом с MTProxy — v2.038
+
+## Выпуск 2.038
+
+Кнопка «Отключить и очистить подключение» появляется **после** обновления реально работающего контейнера Shop до v2.038. Используйте уже существующий автообновлятор, если он установлен; ему требуется опубликованный GitHub Release.
+
+Для ручного плана после публикации v2.038 проверьте фактический контейнер, сохранённый `.env` и существующий Compose, не меняйте домены и тома:
+
+```bash
+cd /opt/pushok-shop
+python3 scripts/upgrade_mtproxy_edge.py status --dir /opt/pushok-shop
+git status --short
+git pull --ff-only origin main
+python3 scripts/upgrade_mtproxy_edge.py plan --dir /opt/pushok-shop --release v2.038
+```
+
+Дальше используйте безопасное `apply` только после проверки плана и резервной копии в порядке, описанном ниже. **Не используйте** `docker compose down -v`, `git reset --hard`, не трогайте WGDashboard, MTProxy, Caddy или SSH.
+
+[Описание изменений v2.038](RELEASE-v2.038.md).
+
+---
+
+## Архивная инструкция Shop v2.037
 
 Действует для **существующей установки** `/opt/pushok-shop` с контейнером
 `pushok-shop`, Compose-проектом `pushok-shop`, образом
