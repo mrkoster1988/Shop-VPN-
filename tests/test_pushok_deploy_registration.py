@@ -129,6 +129,43 @@ def test_receipt_refuses_changed_profile_or_payload(secure):
     assert one('SELECT count(*) n FROM wg_fleet_nodes')['n'] == 1
 
 
+def test_disconnected_legacy_panel_does_not_block_new_deploy_ip(secure):
+    """Owner's cleared historical settings cannot poison Deploy IP checks."""
+    profile = {
+        'api': 'wgdashboard', 'url': 'https://' + IP,
+        'token': 'z'*40, 'configuration': 'wg-guest',
+        'schedule_expiry': False,
+    }
+    with db() as conn:
+        conn.execute(
+            "UPDATE servers SET settings=?,state='active' WHERE id='test-wg'",
+            (c.encrypt(json.dumps(profile)),),
+        )
+        version = conn.execute("SELECT version FROM servers WHERE id='test-wg'").fetchone()[0]
+    detached = secure.post('/api/admin/servers/test-wg/disconnect', headers=admin_headers(),
+                           json={'version': version, 'confirmation': 'DISCONNECT_WGDASHBOARD'})
+    assert detached.status_code == 200, detached.text
+    result = register(secure)
+    assert result.status_code == 200, result.text
+    assert result.json()['node']['endpoint_ip'] == IP
+    with db() as conn:
+        old = dict(conn.execute("SELECT * FROM servers WHERE id='test-wg'").fetchone())
+        assert servers.connection_removed(servers.decode(old))
+        assert old['state'] == 'disabled'
+
+
+def test_deploy_still_refuses_corrupt_non_detached_profile(secure):
+    with db() as conn:
+        conn.execute(
+            "UPDATE servers SET settings=? WHERE id='test-wg'",
+            (c.encrypt('{"broken": true}'),),
+        )
+    denied = register(secure)
+    assert denied.status_code == 409
+    assert denied.json()['detail'] == 'deploy_existing_profile_unreadable'
+    assert one("SELECT count(*) n FROM wg_fleet_nodes")['n'] == 0
+
+
 def test_registration_refuses_known_numeric_panel_address(secure):
     node('legacy')
     with db() as conn:
