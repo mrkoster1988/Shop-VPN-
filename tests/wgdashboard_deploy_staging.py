@@ -25,6 +25,7 @@ sys.path.insert(0, str(SOURCE / 'scripts'))
 import pushok_deploy as boot
 import pushok_deploy_api_key as api
 import pushok_deploy_backup as backup
+import pushok_deploy_online_backup as online_backup
 
 
 class StageFailure(Exception):
@@ -118,6 +119,33 @@ async def peer_roundtrip(report, token, directory):
                 boot.command(['ip','link','del',iface])
 
 
+def online_backup_roundtrip(report,spec):
+    before=boot.container_info(boot.read_state())
+    check(before['State']['Running'],'OnlineFixtureNotRunning')
+    with tempfile.TemporaryDirectory(prefix='pushok-online-backup-ci-',dir='/var/lib') as folder:
+        root=Path(folder)
+        identity=root/'identity'
+        boot.command(['age-keygen','-o',str(identity)],timeout=20)
+        identity.chmod(0o600)
+        to=boot.command(['age-keygen','-y',str(identity)],capture=True)
+        archive=root/'online.age'
+        created=online_backup.create(archive,to,spec['ip'],64)
+        check(created['status']=='encrypted_online_snapshot' and
+              created['cross_database_atomic'] is False,'OnlineBackupNotConfirmed')
+        restored=root/'restored'
+        staged=backup.stage(archive,identity,restored,spec['ip'],created['ciphertext_sha256'])
+        check(staged['status']=='online_recovery_staged' and
+              staged['database_checks']>0 and staged['cross_database_atomic'] is False,
+              'OnlineRecoveryNotConfirmed')
+        after=boot.container_info(boot.read_state())
+        check(after['State']['Running'] and before['Id']==after['Id']
+              and before['RestartCount']==after['RestartCount']
+              and before['State']['StartedAt']==after['State']['StartedAt'],
+              'OnlineBackupInterruptedDashboard')
+        boot.verify(boot.read_state())
+        event(report,'real_running_dashboard_online_age_sqlite_restore')
+
+
 def backup_roundtrip(report,spec):
     # This is a disposable stopped test node. Neither production backup
     # nor verification ever stops or starts a service itself.
@@ -168,6 +196,7 @@ def run(args, report):
             check(api.ensure(spec)==key,'APIKeyRepeatChanged')
             event(report,'real_totp_login_key_create_and_reuse')
             asyncio.run(peer_roundtrip(report,key,parent))
+            online_backup_roundtrip(report,spec)
             backup_roundtrip(report,spec)
         finally:
             # Inspect the ownership marker before removing any container. No
