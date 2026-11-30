@@ -28,7 +28,7 @@ import pushok_deploy as boot
 import pushok_deploy_backup as backup
 import pushok_deploy_controller as ctrl
 
-MAX_ARCHIVE=272*1024**2
+MAX_ARCHIVE=320*1024**2
 MAX_RECEIPT=16384
 DEADLINE=600
 SOURCE='/var/lib/pushok-deploy-backups'
@@ -64,7 +64,7 @@ try:
         and re.fullmatch(r'[0-9a-f]{64}',receipt.get('ciphertext_sha256','')))
     with file(root/name)[0] as a:
         size=os.fstat(a.fileno()).st_size
-        need(0<size<=272*1024**2 and size==receipt.get('ciphertext_bytes'))
+        need(0<size<=320*1024**2 and size==receipt.get('ciphertext_bytes'))
         out=sys.stdout.buffer
         out.write(struct.pack('!IQ',len(raw),size));out.write(raw)
         digest=hashlib.sha256()
@@ -138,6 +138,8 @@ def receive(reader,root,ip,day):
     with os.fdopen(fd,'wb') as out:
         while remaining:
             chunk=read_exact(reader,min(remaining,1024**2))
+            if remaining==size:
+                require(chunk.startswith(b'age-encryption.org/v1\n'),'UnexpectedEncryptedArchiveFormat')
             out.write(chunk)
             digest.update(chunk)
             remaining-=len(chunk)
