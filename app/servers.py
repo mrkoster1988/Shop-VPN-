@@ -220,6 +220,34 @@ def validated(protocol, settings):
 GUEST_CONFIGURATION = 'wg-guest'
 
 
+def connection_removed(profile):
+    """Tombstone contains no panel URL, API token or interface credentials."""
+    return type(profile) is dict and profile.get('_connection_removed') is True
+
+
+def detached_server(sid, conn=None):
+    """True only for an explicitly disconnected WGDashboard server.
+
+    Do not infer this from state=disabled: ordinary maintenance must not
+    revoke existing client feeds.
+    """
+    if not sid:
+        return False
+
+    def _checked(dbconn):
+        row = dbconn.execute(
+            'SELECT protocol,state,settings FROM servers WHERE id=?', (sid,)
+        ).fetchone()
+        if not row or row['protocol'] != 'wg' or row['state'] != 'disabled':
+            return False
+        return connection_removed(json.loads(c.decrypt(row['settings'])))
+
+    if conn is not None:
+        return _checked(conn)
+    with db() as dbconn:
+        return _checked(dbconn)
+
+
 def decode(row):
     profile = json.loads(c.decrypt(row['settings']))
     if row['protocol']=='xui':
@@ -230,7 +258,12 @@ def decode(row):
 def public(row):
     fields = ('id','name','location','protocol','state','capacity','version','created','health','checked_at','error_code')
     result = {key: row[key] for key in fields}
-    if row['protocol'] == 'xui':
+    if row['protocol'] == 'wg' and connection_removed(decode(row)):
+        result['profile'] = 'disconnected'
+        result['connection_detached'] = True
+        result['schedule_expiry'] = False
+        result['panel_timezone'] = None
+    elif row['protocol'] == 'xui':
         result['profile'] = {'legacy':'legacy_vless','clients':'clients_vless','remnawave':'remnawave_vless'}.get(decode(row).get('api','legacy'),'legacy_vless')
     elif row['protocol'] == 'vmess':
         result['profile'] = 'clients_vmess'
@@ -243,6 +276,7 @@ def public(row):
         result['profile'] = 'wgdashboard' if profile.get('api') == 'wgdashboard' else 'wireguard_agent'
         result['schedule_expiry'] = bool(profile.get('schedule_expiry', False))
         result['panel_timezone'] = profile.get('panel_timezone')
+    result.setdefault('connection_detached', False)
     result['bound_subscriptions'] = row.get('bound_subscriptions', 0)
     result['occupied'] = row.get('occupied', 0)
     return result
@@ -281,6 +315,8 @@ def available(protocol, user_id=None):
 
 def subscription_profile(row, sub):
     profile = decode(row)
+    if connection_removed(profile):
+        raise RuntimeError('ServerConnectionRemoved')
     configuration = sub.get('wg_configuration')
     if configuration is not None:
         if configuration != GUEST_CONFIGURATION or profile.get('api') != 'wgdashboard':
@@ -321,6 +357,8 @@ def update(sid, data):
         if before['version'] != data.version:
             raise HTTPException(409,'Сервер уже изменён. Обновите список.')
         profile = decode(before)
+        if connection_removed(profile):
+            raise HTTPException(409, 'Подключение удалено. Добавьте новый сервер вместо повторного включения.')
         if ((data.schedule_expiry is not None or data.panel_timezone is not None)
                 and not (before['protocol'] == 'wg' and profile.get('api') == 'wgdashboard')):
             raise HTTPException(422, 'Настройки задания срока доступны только для WGDashboard.')
@@ -373,6 +411,45 @@ def update(sid, data):
     return public(row)
 
 
+def disconnect_wgdashboard(sid, version):
+    """Remove only Shop's control-plane credentials, preserving every ledger.
+
+    No remote API call is possible or implied. Existing peers on the VPS
+    must be stopped separately; a saved config on a device can still connect.
+    """
+    with db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        existing = conn.execute('SELECT * FROM servers WHERE id=?', (sid,)).fetchone()
+        if existing is None:
+            raise HTTPException(404, 'Сервер не найден')
+        server = dict(existing)
+        if server['version'] != version:
+            raise HTTPException(409, 'Версия сервера изменилась. Обновите список.')
+        profile = decode(server)
+        if server['protocol'] != 'wg' or profile.get('api') != 'wgdashboard':
+            raise HTTPException(409, 'Очистка доступна только для подключения WGDashboard.')
+        # All references remain intact. Tombstone is never a valid provider
+        # profile and cannot be re-enabled by update or credential rotation.
+        conn.execute("""UPDATE servers SET state='disabled',
+            settings=?,health='unknown',checked_at=NULL,error_code=NULL,
+            version=version+1 WHERE id=? AND version=?""",
+            (c.encrypt(json.dumps({'_connection_removed': True})), sid, version))
+        conn.execute(
+            'INSERT INTO server_changes(server_id,created,action,version) VALUES (?,?,?,?)',
+            (sid, int(time.time()), 'connection_disconnected', version + 1)
+        )
+        row = dict(conn.execute('SELECT * FROM servers WHERE id=?', (sid,)).fetchone())
+        bound = conn.execute('SELECT count(*) FROM subscriptions WHERE server_id=?',
+                             (sid,)).fetchone()[0]
+    return {
+        **public(row),
+        'bound_subscriptions': bound,
+        'status': 'disconnected',
+        'remote_peers_revoked': False,
+        'history_preserved': True,
+    }
+
+
 def update_credentials(sid, data):
     """Меняет только доступ к API, сохраняя endpoint и привязки подписок."""
     with db() as conn:
@@ -384,6 +461,8 @@ def update_credentials(sid, data):
         if before['version'] != data.version:
             raise HTTPException(409, 'Сервер уже изменён. Обновите список и откройте замену доступа заново.')
         profile = decode(before)
+        if connection_removed(profile):
+            raise HTTPException(409, 'Подключение удалено. Добавьте новый сервер.')
         fields = data.model_fields_set - {'version'}
         legacy = before['protocol'] == 'xui' and profile.get('api') == 'legacy'
         if legacy:
