@@ -25,9 +25,10 @@ import pushok_deploy_upgrade_check as rehearsal
 import pushok_deploy_controller as ctrl
 
 WORK=Path('/var/lib/pushok-deploy-maintenance')
+HISTORY=Path('/var/lib/pushok-deploy-maintenance-history')
 OP_LABEL='io.pushok.deploy.maintenance'
 PHASES=('prepared','switching','candidate_ready','rolling_back','rolled_back',
-        'finalizing','committed','needs_review')
+        'finalizing','committed','needs_review','archiving','archived')
 
 
 class MaintenanceFailure(Exception):
@@ -361,14 +362,57 @@ def finalize(record):
     return public(save(record,'committed'))
 
 
+def archive(record):
+    """Retain all data, remove only the explicitly retired stopped container."""
+    phase=record.get('archive_from') if record['phase'] in ('archiving','archived') else record['phase']
+    require(phase in ('committed','rolled_back'),'CompletedMaintenanceRequired')
+    current=inspect(boot.NAME)
+    state=boot.read_state()
+    if phase=='committed':
+        new_container(record,boot.NAME)
+        require(identity(state)=={**record['old'],'image':record['image']},
+                'CandidateStateMismatch')
+        retired=old_name(record)
+        require(inventory_hash(WORK/'original')==record['original_digest'],
+                'OriginalSnapshotChanged')
+    else:
+        require(current['Id']==record['old_id'] and identity(state)==record['old']
+                and current['Config']['Image']==record['old']['image']
+                and current['Config']['Labels'].get(boot.LABEL)==record['old']['owner'],
+                'OriginalContainerIdentityChanged')
+        retired=failed_name(record)
+    if not os.path.lexists(HISTORY):
+        HISTORY.mkdir(mode=0o700)
+    backup.protected_dir(HISTORY)
+    require(HISTORY.stat().st_dev==WORK.stat().st_dev,'SameFilesystemRequired')
+    dest=HISTORY/record['id']
+    require(not os.path.lexists(dest),'MaintenanceHistoryAlreadyExists')
+    record=save({**record,'archive_from':phase},'archiving')
+    if retired in names():
+        item=old_container(record,retired) if phase=='committed' else new_container(record,retired)
+        require(item['State']['Running'] is False
+                and item['HostConfig']['RestartPolicy']['Name']=='no','RetiredContainerMustRemainStopped')
+        # No force, no volumes and no pruning. Never remove the live container.
+        require(item['Id']!=current['Id'],'RetiredContainerIdentityChanged')
+        boot.command(['docker','rm',item['Id']],timeout=60)
+    require(retired not in names(),'RetiredContainerRemovalNotConfirmed')
+    record=save(record,'archived')
+    os.rename(WORK,dest)
+    boot.sync_directory(HISTORY)
+    boot.sync_directory(WORK.parent)
+    return public(record)|{'history':str(dest),'data_deleted':False}
+
+
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     sub=p.add_subparsers(dest='action',required=True)
-    for action in ('prepare','apply','rollback','finalize'):
+    for action in ('prepare','apply','rollback','finalize','archive'):
         c=sub.add_parser(action)
         c.add_argument('--confirm-ip',required=True)
         c.add_argument('--confirm-image',required=True)
         c.add_argument('--confirm-drained',action='store_true')
+        if action=='archive':
+            c.add_argument('--confirm-archive',action='store_true')
         if action=='prepare':
             c.add_argument('--snapshot',type=Path,required=True)
             c.add_argument('--rehearsal-report',type=Path,required=True)
@@ -387,11 +431,16 @@ def main(argv=None):
                 if a.action=='status':
                     out=public(record)
                 else:
-                    confirmed(record['old']['ip'],record['image'],a.confirm_ip,
-                              a.confirm_image,a.confirm_drained)
-                    out={'apply':apply,'rollback':rollback,'finalize':finalize}[a.action](record)
+                    if a.action=='archive':
+                        require(a.confirm_archive and a.confirm_ip==record['old']['ip']
+                                and a.confirm_image==record['image'],'ExplicitArchiveConfirmationRequired')
+                        out=archive(record)
+                    else:
+                        confirmed(record['old']['ip'],record['image'],a.confirm_ip,
+                                  a.confirm_image,a.confirm_drained)
+                        out={'apply':apply,'rollback':rollback,'finalize':finalize}[a.action](record)
         print(json.dumps(out,sort_keys=True))
-        return 3 if out['status'] in ('needs_review','rolled_back','switching','rolling_back','finalizing') else 0
+        return 3 if out['status'] in ('needs_review','rolled_back','switching','rolling_back','finalizing','archiving') else 0
     except (MaintenanceFailure,boot.DeployError,backup.BackupFailure,https.HTTPSFailure,
             rehearsal.RehearsalFailure,ctrl.ControllerError) as e:
         print(json.dumps({'status':'blocked','error':str(e),'allocation_allowed':False}))
