@@ -238,7 +238,9 @@ def detached_server(sid, conn=None):
         row = dbconn.execute(
             'SELECT protocol,state,settings FROM servers WHERE id=?', (sid,)
         ).fetchone()
-        if not row or row['protocol'] != 'wg' or row['state'] != 'disabled':
+        # Keep the tombstone authoritative while an emergency drain marks
+        # the source as draining. Otherwise stale keys briefly reappear in Flow.
+        if not row or row['protocol'] != 'wg':
             return False
         return connection_removed(json.loads(c.decrypt(row['settings'])))
 
