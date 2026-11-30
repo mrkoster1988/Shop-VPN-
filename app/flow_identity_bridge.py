@@ -42,7 +42,7 @@ class ExchangeRequest(BaseModel):
 # reverse-proxy migration; never trust an arbitrary Host as a URL source.
 _LEGACY_FEED_PREFIX = 'https://pushok.shop/shop/flow/wireguard/'
 _CANONICAL_FEED_PREFIX = 'https://shop.pushok.shop/flow/wireguard/'
-_CANONICAL_FEED = re.compile(r'https://shop[.]pushok[.]shop/flow/wireguard/[A-Za-z0-9_-]{43}\\Z')
+_CANONICAL_FEED = re.compile(r'https://shop[.]pushok[.]shop/flow/wireguard/[A-Za-z0-9_-]{43}\Z')
 
 
 def compatible_flow_reply(reply, request_host: str) -> dict:
