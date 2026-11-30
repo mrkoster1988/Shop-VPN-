@@ -44,6 +44,9 @@ def test_gateway_validation_rejects_injection(gateway):
     ("10.77.0.0/16", ["10.0.0.0/22"], "InvalidAddressOrPool"),
     ("10.77.0.0/24", [], "KnownNetworkListRequired"),
     ("8.8.8.0/24", ["10.0.0.0/22"], "InvalidAddressOrPool"),
+    ("127.0.0.0/24", ["10.0.0.0/22"], "InvalidAddressOrPool"),
+    ("169.254.0.0/24", ["10.0.0.0/22"], "InvalidAddressOrPool"),
+    ("240.0.0.0/24", ["10.0.0.0/22"], "InvalidAddressOrPool"),
     ("10.77.0.1/24", ["10.0.0.0/22"], "InvalidAddressOrPool"),
 ])
 def test_pool_checks_block_overlap_and_public_ranges(pool, avoid, code):
@@ -80,6 +83,31 @@ def test_staging_rejects_unsafe_parent_and_symlink():
         bad.chmod(0o777)
         with pytest.raises(s.PlanError, match="UnsafeStagingParent"):
             s.stage(plan(), bad / "new")
+
+
+def test_staging_rejects_symlinked_ancestor():
+    with tempfile.TemporaryDirectory() as parent:
+        root = Path(parent)
+        real = root / "real"
+        real.mkdir(mode=0o700)
+        link = root / "linked"
+        link.symlink_to(real, target_is_directory=True)
+        with pytest.raises(OSError):
+            s.stage(plan(), link / "new")
+        assert not (real / "new").exists()
+
+
+def test_staging_rejects_writable_intermediate_ancestor():
+    with tempfile.TemporaryDirectory() as parent:
+        root = Path(parent)
+        unsafe = root / "unsafe"
+        unsafe.mkdir(mode=0o777)
+        unsafe.chmod(0o777)
+        private = unsafe / "private"
+        private.mkdir(mode=0o700)
+        with pytest.raises(s.PlanError, match="UnsafeStagingAncestor"):
+            s.stage(plan(), private / "new")
+        assert not (private / "new").exists()
 
 
 def test_certificate_filename_cannot_escape_directory():
