@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 from urllib.error import HTTPError, URLError
+from http.client import InvalidURL
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -54,7 +55,8 @@ def read_profile(filename):
     except ValueError as exc:
         raise PreflightError("InvalidPanelURL") from exc
     if (not host or parsed.username or parsed.password or parsed.query or parsed.fragment
-            or parsed.scheme not in ("http", "https") or any(ord(ch) < 33 for ch in url)):
+            or parsed.scheme not in ("http", "https")
+            or any(not (33 <= ord(ch) <= 126) for ch in url)):
         raise PreflightError("InvalidPanelURL")
     if parsed.scheme == "http":
         # An API key must not cross the public network in cleartext.
@@ -85,7 +87,7 @@ def check_dashboard(profile, protocol, *, opener=None):
         if len(raw) > 131072:
             raise PreflightError("OversizedResponse")
         body = json.loads(raw)
-    except (HTTPError, URLError, OSError, ValueError, UnicodeError) as exc:
+    except (HTTPError, URLError, InvalidURL, OSError, ValueError, UnicodeError) as exc:
         raise PreflightError("DashboardUnavailable") from exc
     if (not isinstance(body, dict) or body.get("status") is not True
             or not isinstance(body.get("data"), list)):
