@@ -99,7 +99,7 @@ def test_newly_issued_ready_subscription_beats_old_revoked_server(client):
     with db() as conn:
         conn.execute("""INSERT INTO subscriptions
             (id,user_id,protocol,state,expires,server_id,secret,credential_id)
-            VALUES ('zz-new',1,'wg','active',?,?,?)""",
+            VALUES ('zz-new',1,'wg','active',?,?,?,?)""",
             (int(time.time()) + 86400, 'target', c.encrypt(CONFIG), c.encrypt('fresh-key')))
     discovered = flow_wireguard.discover(1)['subscriptions']
     assert [row['state'] for row in discovered] == ['revoked', 'active']
