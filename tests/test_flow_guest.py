@@ -128,3 +128,34 @@ def test_dedicated_panel_is_reserved_for_guests(client):
         assert flow_auto_provision._node(conn, guest=True)['id'] == 'guest'
         assert flow_auto_provision._node(conn)['id'] == regular['id']
         assert servers.select(conn, 'wg')['id'] == regular['id']
+
+
+def test_android_guest_legacy_link_after_shop_subdomain_cutover(client, monkeypatch):
+    """The old Flow guest endpoint must return a feed it can actually import."""
+    _node()
+    assert _policy(client, monkeypatch, days=30).status_code == 200
+    monkeypatch.setattr(config, 'SECURE_COOKIE', True)
+    monkeypatch.setattr(config, 'PUBLIC_URL', 'https://shop.pushok.shop')
+    device, secret = 'a' * 64, 'b' * 64
+    headers = {'Authorization': 'Bearer ' + secret, 'Host': 'pushok.shop'}
+    first = client.post('/api/flow/guest', json={'device': device}, headers=headers)
+    assert first.status_code == 200 and first.json()['status'] == 'pending'
+
+    async def issue(sub):
+        return CONFIG
+    monkeypatch.setattr(providers, 'provision', issue)
+    assert asyncio.run(flow_auto_provision.process_pending()) == 1
+
+    old = client.post('/api/flow/guest', json={'device': device}, headers=headers)
+    new = client.post('/api/flow/guest', json={'device': device}, headers={
+        'Authorization': 'Bearer ' + secret, 'Host': 'shop.pushok.shop',
+    })
+    assert old.status_code == new.status_code == 200
+    legacy = old.json()['subscription_url']
+    canonical = new.json()['subscription_url']
+    assert old.json()['status'] == new.json()['status'] == 'active'
+    assert legacy.startswith('https://pushok.shop/shop/flow/wireguard/')
+    assert canonical.startswith('https://shop.pushok.shop/flow/wireguard/')
+    assert legacy.rsplit('/',1)[1] == canonical.rsplit('/',1)[1]
+    assert one('SELECT count(*) n FROM flow_guest_trials')['n'] == 1
+    assert old.headers['cache-control'] == 'private, no-store'
