@@ -27,7 +27,7 @@ import pushok_deploy_controller as ctrl
 WORK=Path('/var/lib/pushok-deploy-maintenance')
 OP_LABEL='io.pushok.deploy.maintenance'
 PHASES=('prepared','switching','candidate_ready','rolling_back','rolled_back',
-        'committed','needs_review')
+        'finalizing','committed','needs_review')
 
 
 class MaintenanceFailure(Exception):
@@ -214,6 +214,35 @@ def run_args(state,record):
     return argv[:-1]+['--label',OP_LABEL+'='+record['id'],argv[-1]]
 
 
+PEER_CHECK = """
+import http.client,json,sys
+key=sys.stdin.readline().strip()
+conn=http.client.HTTPConnection('127.0.0.1',10086,timeout=5)
+try:
+    conn.request('GET','/api/getWireguardConfigurationInfo?configurationName=wg0',
+                 headers={'wg-dashboard-apikey':key})
+    reply=conn.getresponse()
+    data=reply.read(524289)
+    if reply.status!=200 or len(data)>524288:raise SystemExit(2)
+    result=json.loads(data)
+    if result.get('status') is not True:raise SystemExit(3)
+    body=result.get('data')
+    if not isinstance(body,dict):raise SystemExit(4)
+    if body.get('configurationPeers')!=[] or body.get('configurationRestrictedPeers')!=[]:
+        raise SystemExit(5)
+    print('ok')
+finally:conn.close()
+"""
+
+
+def panel_empty(key):
+    result=subprocess.run(['docker','--host','unix:///var/run/docker.sock','exec','-i',
+                           boot.NAME,'python3','-c',PEER_CHECK],input=(key+'\n').encode(),
+                          stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=20,
+                          env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','HOME':'/root','LC_ALL':'C'})
+    return result.returncode==0 and result.stdout==b'ok\n'
+
+
 def check_candidate(record):
     state=boot.read_state()
     require(identity(state)=={**record['old'],'image':record['image']},
@@ -231,6 +260,7 @@ def check_candidate(record):
     key=keyfile.read_text().removesuffix('\n')
     require(re.fullmatch(r'[A-Za-z0-9_-]{43}',key) and rehearsal.api_check(boot.NAME,key),
             'CandidateAPIKeyNotConfirmed')
+    require(panel_empty(key),'CandidatePanelHasPeersOrUnsupportedSchema')
     require(inventory_hash(WORK/'original')==record['original_digest'],'OriginalSnapshotChanged')
 
 
@@ -242,6 +272,9 @@ def rollback(record):
     current=names()
     old=old_name(record)
     failed=failed_name(record)
+    if failed in current:
+        require(new_container(record,failed)['State']['Running'] is False,
+                'FailedCandidateMustRemainStopped')
     if boot.NAME in current:
         info=inspect(boot.NAME)
         if info['Id']==record['old_id']:
@@ -315,13 +348,15 @@ def apply(record):
 
 
 def finalize(record):
-    require(record['phase']=='candidate_ready','CandidateNotAccepted')
+    require(record['phase'] in ('candidate_ready','finalizing'),'CandidateNotAccepted')
     check_candidate(record)
     # Irreversible admission is outside this CLI. Persist commit intent first;
     # after this point a rollback can lose new data and is deliberately refused.
-    record=save(record,'committed')
+    record=save(record,'finalizing')
     boot.command(['docker','update','--restart=unless-stopped',boot.NAME])
-    return public(record)
+    require(new_container(record,boot.NAME)['HostConfig']['RestartPolicy']['Name']=='unless-stopped',
+            'CandidateRestartPolicyNotConfirmed')
+    return public(save(record,'committed'))
 
 
 def main(argv=None):
@@ -354,7 +389,7 @@ def main(argv=None):
                               a.confirm_image,a.confirm_drained)
                     out={'apply':apply,'rollback':rollback,'finalize':finalize}[a.action](record)
         print(json.dumps(out,sort_keys=True))
-        return 3 if out['status'] in ('needs_review','rolled_back','switching','rolling_back') else 0
+        return 3 if out['status'] in ('needs_review','rolled_back','switching','rolling_back','finalizing') else 0
     except (MaintenanceFailure,boot.DeployError,backup.BackupFailure,https.HTTPSFailure,
             rehearsal.RehearsalFailure,ctrl.ControllerError) as e:
         print(json.dumps({'status':'blocked','error':str(e),'allocation_allowed':False}))
