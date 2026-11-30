@@ -219,3 +219,34 @@ def test_no_confirm_does_not_invoke_docker(root, monkeypatch):
     monkeypatch.setattr(edge, "probe", lambda *_: (_ for _ in ()).throw(AssertionError("probe")))
     with pytest.raises(edge.Rejected, match="--confirm-edge-upgrade"):
         edge.main(["apply", "--dir", str(root)])
+
+
+def test_probe_supports_shop_at_subdomain_root(root, monkeypatch):
+    patch_probe(monkeypatch, root)
+    requested = []
+
+    def synthetic_http(path):
+        requested.append(path)
+        if path == "/shop/health":
+            return None
+        if path == "/health":
+            return {"status": "ok"}
+        if path == "/api/version":
+            return {"version": "v2.038"}
+        raise AssertionError("Unexpected internal path: " + path)
+
+    monkeypatch.setattr(edge, "internal", synthetic_http)
+    result = edge.probe(root)
+    assert result["runtime_version"] == "v2.038"
+    assert requested == ["/shop/health", "/health", "/api/version"]
+
+
+def test_probe_rejects_mismatched_runtime_health_and_version(root, monkeypatch):
+    patch_probe(monkeypatch, root)
+    monkeypatch.setattr(edge, "internal", lambda path: {"status": "ok"} if path == "/health" else None)
+    with pytest.raises(edge.Rejected, match="версию"):
+        edge.probe(root)
+
+    monkeypatch.setattr(edge, "internal", lambda path: None)
+    with pytest.raises(edge.Rejected, match="/health"):
+        edge.probe(root)
