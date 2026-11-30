@@ -22,7 +22,7 @@ import uuid
 import pushok_deploy as boot
 import pushok_deploy_controller as ctrl
 
-SHOP_URLS = ('https://pushok.shop', 'https://pushok.shop/shop')
+SHOP_URLS = ('https://pushok.shop', 'https://pushok.shop/shop', 'https://shop.pushok.shop')
 MAX_RESPONSE = 262144
 TOKEN = re.compile(r'[\x21-\x7e]{32,2048}')
 DOMAIN = re.compile(r'wg[1-9][0-9]{0,8}\.pushok\.shop')

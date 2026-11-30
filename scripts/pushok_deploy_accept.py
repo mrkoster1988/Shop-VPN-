@@ -22,7 +22,8 @@ import pushok_deploy_controller as ctrl
 import wg_fleet_probe as probe
 
 DOMAIN=r'wg[1-9][0-9]{0,8}\.pushok\.shop'
-CONTROL_URLS=('https://pushok.shop/health','https://pushok.shop/shop/health')
+CONTROL_URLS=('https://pushok.shop/health','https://pushok.shop/shop/health',
+              'https://shop.pushok.shop/health')
 DNS_SERVERS=('9.9.9.9','1.1.1.1','8.8.8.8')
 
 
