@@ -375,6 +375,9 @@ def drain(conn, sid, version, *, deadline_hours=24, lost=False, operation_id=Non
         raise HTTPException(409, 'Сервер уже изменён. Обновите список.')
     if type(deadline_hours) is not int or not 1 <= deadline_hours <= 720:
         raise HTTPException(422, 'Переходный период: от 1 до 720 часов.')
+    source_detached = servers.detached_server(sid, conn)
+    if source_detached and not lost:
+        raise HTTPException(409, 'Для отключённого сервера нужен подтверждённый аварийный перенос.')
     oid = operation_id or str(uuid.uuid4())
     # Adopt every known issued identity before migration. Expired local rows
     # are not proof that their remote peers were actually removed.
@@ -382,7 +385,20 @@ def drain(conn, sid, version, *, deadline_hours=24, lost=False, operation_id=Non
     for raw in conn.execute("SELECT * FROM subscriptions WHERE server_id=? AND protocol='wg'",(sid,)).fetchall():
         sub=dict(raw)
         if sub['state']=='active':
-            sync_primary(conn,sub)
+            if source_detached:
+                # Panel credentials have been erased. The original key may
+                # still work remotely: retain durable evidence and retry the
+                # revoke, but never mark the old peer as confirmed removed.
+                if sub.get('secret'):
+                    _remember(conn, sub, dict(node), service.primary_identity(sub),
+                              'retiring', sub['secret'], sub['expires'], state='revoking')
+                for d in conn.execute("SELECT * FROM devices WHERE subscription_id=? AND state='active' AND secret IS NOT NULL", (sub['id'],)).fetchall():
+                    device = dict(d)
+                    _remember(conn, sub, dict(node), service.device_identity(device),
+                              'retiring', device['secret'], device['expires'],
+                              device_id=device['id'], state='revoking')
+            else:
+                sync_primary(conn,sub)
         elif sub.get('secret') and sub['state']!='revoked':
             _remember(conn,sub,dict(node),service.primary_identity(sub),'retiring',sub['secret'],sub['expires'],state='revoking')
             for d in conn.execute("SELECT * FROM devices WHERE subscription_id=? AND state!='revoked'",(sub['id'],)).fetchall():
