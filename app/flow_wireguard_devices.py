@@ -7,7 +7,7 @@ import time
 
 from fastapi import HTTPException
 
-from . import config as c, flow_wireguard_v2 as v2
+from . import config as c, flow_wireguard_v2 as v2, servers
 from .db import db
 from .security import digest
 
@@ -15,7 +15,7 @@ from .security import digest
 def _owned_locked(conn, user_id, device_id):
     row = conn.execute(
         """SELECT d.*,s.protocol,s.state AS parent_state,s.expires AS parent_expires,
-                  s.access_source
+                  s.access_source,s.server_id AS parent_server_id
            FROM devices d JOIN subscriptions s ON s.id=d.subscription_id
            WHERE d.id=? AND s.user_id=?""", (device_id, user_id),
     ).fetchone()
@@ -57,7 +57,10 @@ def _feed_locked(conn, user_id, device_id, *, version=1, request_nonce=None):
     request_nonce = v2.require_nonce(version, request_nonce)
     row = _owned_locked(conn,user_id,device_id)
     now = int(time.time())
-    state = _state(row,now)
+    # Detachment supersedes pending/rotating states: no stale client
+    # profiles may escape after the owner has erased the panel connection.
+    state = ('revoked' if servers.detached_server(row['parent_server_id'], conn)
+             else _state(row, now))
     expiry = max(1,min(int(row['expires']),int(row['parent_expires'])))
     profiles = []
     if state=='active':

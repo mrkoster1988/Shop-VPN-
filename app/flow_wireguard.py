@@ -11,7 +11,7 @@ import time
 
 from fastapi import HTTPException
 
-from . import config as c, flow_wireguard_v2 as v2
+from . import config as c, flow_wireguard_v2 as v2, servers
 from .db import db
 
 
@@ -19,18 +19,23 @@ def discover(user_id: int) -> dict:
     now = int(time.time())
     with db() as conn:
         rows = conn.execute("""
-            SELECT id, state, expires, primary_key_state, secret, access_source
+            SELECT id, state, expires, primary_key_state, secret, access_source, server_id
               FROM subscriptions
              WHERE user_id=? AND protocol='wg'
              ORDER BY id
         """, (user_id,)).fetchall()
+        # The DB context closes at this indentation boundary. Resolve all
+        # detached flags while the transaction/connection is still open.
+        removed_by_id = {row['id']: servers.detached_server(row['server_id'], conn)
+                         for row in rows}
     items = []
     for row in rows:
-        active = (row['state'] == 'active' and row['primary_key_state'] == 'active'
+        removed = removed_by_id[row['id']]
+        active = (not removed and row['state'] == 'active' and row['primary_key_state'] == 'active'
                   and row['expires'] > now and bool(row['secret']))
         items.append({
             "subscription_id": row['id'],
-            "state": "active" if active else "pending" if row['state'] == 'pending'
+            "state": "revoked" if removed else "active" if active else "pending" if row['state'] == 'pending'
                 or row['primary_key_state'] == 'rotating' else
                 "revoked" if row['state'] == 'revoked' else "expired",
             "expires_at": max(1, int(row['expires'])),
@@ -48,14 +53,17 @@ def _feed_locked(conn, user_id: int, subscription_id: str, *, version=1, request
     request_nonce = v2.require_nonce(version, request_nonce)
     now = int(time.time())
     row = conn.execute("""
-        SELECT id, protocol, state, expires, primary_key_state, secret
+        SELECT id, protocol, state, expires, primary_key_state, secret, server_id
           FROM subscriptions WHERE user_id=? AND id=?
     """, (user_id, subscription_id)).fetchone()
     if row is None or row['protocol'] != 'wg':
         raise HTTPException(404, 'Подписка не найдена')
-    if row['state'] == 'pending' or row['primary_key_state'] == 'rotating':
+    if servers.detached_server(row['server_id'], conn):
+        # Withdraw the connection from Flow, not the paid entitlement in DB.
+        state, profiles = 'revoked', []
+    elif row['state'] == 'pending' or row['primary_key_state'] == 'rotating':
         raise HTTPException(409, 'Подключение ещё готовится')
-    if row['state'] == 'active' and row['expires'] > now and row['primary_key_state'] == 'active':
+    elif row['state'] == 'active' and row['expires'] > now and row['primary_key_state'] == 'active':
         if not row['secret']:
             raise HTTPException(409, 'Подключение ещё готовится')
         try:

@@ -274,6 +274,12 @@ class ServerUpdate(ServerFields):
     schedule_expiry: bool | None = None
     panel_timezone: str | None = Field(default=None, max_length=100)
 
+class ServerDisconnect(BaseModel):
+    model_config = {'extra':'forbid'}
+    version: int = Field(ge=1, strict=True)
+    confirmation: Literal['DISCONNECT_WGDASHBOARD']
+
+
 class ServerCredentials(BaseModel):
     model_config = {'extra':'forbid'}
     version: int = Field(ge=1, strict=True)
@@ -1092,9 +1098,11 @@ async def device_revoke(did: str,user=Depends(current_user)):
 
 @app.get('/api/devices/{did}/config')
 async def device_config(did: str,user=Depends(current_user)):
-    row=one('SELECT d.*,s.protocol,s.state AS parent_state,s.expires AS parent_expires FROM devices d JOIN subscriptions s ON s.id=d.subscription_id WHERE d.id=? AND s.user_id=?',(did,user['id']))
+    row=one('SELECT d.*,s.protocol,s.state AS parent_state,s.expires AS parent_expires,s.server_id AS parent_server_id FROM devices d JOIN subscriptions s ON s.id=d.subscription_id WHERE d.id=? AND s.user_id=?',(did,user['id']))
     if not row or row['state']!='active' or row['parent_state']!='active' or min(row['expires'],row['parent_expires'])<=time.time():
         raise HTTPException(404,'Действующий профиль не найден')
+    if row['protocol'] == 'wg' and servers.detached_server(row['parent_server_id']):
+        raise HTTPException(409, 'Подключение к серверу удалено владельцем Shop.')
     return {'config':c.decrypt(row['secret']),'protocol':row['protocol']}
 
 @app.get('/api/devices/{did}/download')
@@ -1293,6 +1301,8 @@ async def config_file(sid: str, user=Depends(current_user)):
     sub = one('SELECT * FROM subscriptions WHERE id=? AND user_id=?', (sid, user['id']))
     if not sub or sub['state'] != 'active' or sub['expires'] <= time.time() or sub['primary_key_state']!='active':
         raise HTTPException(404, 'Активная подписка не найдена')
+    if sub['protocol'] == 'wg' and servers.detached_server(sub['server_id']):
+        raise HTTPException(409, 'Подключение к серверу удалено владельцем Shop.')
     return {'config': c.decrypt(sub['secret']), 'protocol': sub['protocol']}
 
 @app.get('/api/subscriptions/{sid}/download')
@@ -1375,8 +1385,17 @@ async def update_server_credentials(sid: str, data: ServerCredentials):
         except (ValidationError, ValueError):
             raise HTTPException(422, 'Проверьте новые данные доступа для выбранного режима API.') from None
 
+@app.post('/api/admin/servers/{sid}/disconnect')
+async def disconnect_server(sid: str, data: ServerDisconnect, actor=Depends(admin)):
+    _developer_only(actor)
+    async with service.lock:
+        return servers.disconnect_wgdashboard(sid, data.version)
+
+
 @app.post('/api/admin/servers/{sid}/check', dependencies=[Depends(admin)])
 async def check_server(sid: str):
+    if servers.detached_server(sid):
+        raise HTTPException(409, 'Подключение WGDashboard удалено.')
     await server_routing.probe(sid)
     return next(item for item in servers.list_servers() if item['id']==sid)
 

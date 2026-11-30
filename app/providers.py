@@ -18,6 +18,8 @@ def available(protocol, user_id=None):
 async def probe_server(row):
     _require_vpn_protocol(row['protocol'])
     profile = servers.decode(row)
+    if servers.connection_removed(profile):
+        raise ValueError('ServerConnectionRemoved')
     async with httpx.AsyncClient(timeout=25, follow_redirects=False, trust_env=False) as client:
         if row['protocol'] in ('xui', 'vmess'):
             await panel.adapter(profile, row['protocol']).check(client)
