@@ -38,9 +38,9 @@ def fixture(tmp_path,monkeypatch):
     import stat
     def owned(path):
         s=path.lstat()
-        online.require(s.st_uid==os.geteuid() and not s.st_mode&0o022,'UnsafeOnlineSourceOwnership')
         online.require(stat.S_ISDIR(s.st_mode) or
             (stat.S_ISREG(s.st_mode) and s.st_nlink==1),'UnsafeOnlineSourceType')
+        online.require(s.st_uid==os.geteuid() and not s.st_mode&0o022,'UnsafeOnlineSourceOwnership')
         return s
     monkeypatch.setattr(online,'checked_stat',owned)
     def inventory(path):
