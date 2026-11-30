@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for completed encrypted daily archive for %i
+
+[Timer]
+OnCalendar=*-*-* 04..23:20:00 UTC
+RandomizedDelaySec=5min
+Persistent=true
+Unit=pushok-deploy-offsite@%i.service
+
+[Install]
+WantedBy=timers.target
