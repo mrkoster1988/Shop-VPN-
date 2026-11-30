@@ -25,6 +25,7 @@ import pushok_deploy as boot
 import pushok_deploy_https as https
 
 FORMAT = 1
+ONLINE_FORMAT = 2
 MAX_FILES = 20000
 MAX_BYTES = 4 * 1024**3
 MAX_MANIFEST = 8 * 1024**2
@@ -170,9 +171,12 @@ def inventory(root):
     return found
 
 
-def manifest(state, entries):
-    value={'schema_version':FORMAT,'created':int(time.time()),'ip':state['ip'],
+def manifest(state, entries, *, capture=None):
+    value={'schema_version':FORMAT if capture is None else ONLINE_FORMAT,
+           'created':int(time.time()),'ip':state['ip'],
            'image':state['image'],'owner':state['owner'],'entries':entries}
+    if capture is not None:
+        value['capture']=capture
     raw=json.dumps(value,sort_keys=True,separators=(',',':')).encode()
     require(len(raw)<=MAX_MANIFEST,'ManifestTooLarge')
     return raw
@@ -260,8 +264,11 @@ def create(output,to,confirm_ip):
 def parse_manifest(raw):
     require(len(raw)<=MAX_MANIFEST,'ManifestTooLarge')
     value=json.loads(raw)
-    require(isinstance(value,dict) and set(value)=={'schema_version','created','ip','image','owner','entries'}
-            and value['schema_version']==FORMAT
+    require(isinstance(value,dict),'InvalidManifest')
+    fields={'schema_version','created','ip','image','owner','entries'}
+    version=value.get('schema_version')
+    require(type(version) is int and version in (FORMAT,ONLINE_FORMAT)
+            and set(value)==(fields if version==FORMAT else fields|{'capture'})
             and type(value['created']) is int and value['created']>0
             and isinstance(value['owner'],str) and re.fullmatch(r'[0-9a-f]{32}',value['owner']),
             'InvalidManifest')
@@ -286,6 +293,22 @@ def parse_manifest(raw):
             total+=meta['size']
             require(total<=MAX_BYTES,'BackupSizeExceeded')
     require(all(entries[name]['type']=='file' for name in REQUIRED_FILES),'BackupRequiredFilesMissing')
+    if version==ONLINE_FORMAT:
+        capture=value['capture']
+        require(isinstance(capture,dict) and set(capture)=={
+                    'mode','started','finished','databases','cross_database_atomic'}
+                and capture['mode']=='online_sqlite'
+                and capture['cross_database_atomic'] is False
+                and type(capture['started']) is int and type(capture['finished']) is int
+                and 0<capture['started']<=capture['finished']<=value['created']
+                and isinstance(capture['databases'],list)
+                and all(isinstance(name,str) for name in capture['databases']),
+                'InvalidOnlineCapture')
+        databases=sorted(name for name,meta in entries.items()
+                         if meta['type']=='file' and name.startswith('data/db/') and name.endswith('.db'))
+        require(bool(databases) and capture['databases']==databases
+                and not any(name.startswith('data/db/') and name.endswith(('-wal','-shm','-journal'))
+                            for name in entries),'InvalidOnlineCapture')
     return value
 
 
@@ -391,9 +414,13 @@ def stage(archive,identity,destination,expected_ip,expected_sha256):
         require(not os.path.lexists(destination),'DestinationAlreadyExists')
         os.rename(root,destination)
         boot.sync_directory(destination.parent)
-    return {'status':'restoration_staged','ip':value['ip'],'image':value['image'],
-            'database_checks':databases,'files':len(value['entries']),
-            'activation_allowed':False}
+    online=value['schema_version']==ONLINE_FORMAT
+    result={'status':'online_recovery_staged' if online else 'restoration_staged',
+            'ip':value['ip'],'image':value['image'],'database_checks':databases,
+            'files':len(value['entries']),'activation_allowed':False}
+    if online:
+        result.update(capture_mode='online_sqlite',cross_database_atomic=False)
+    return result
 
 
 def main(argv=None):
