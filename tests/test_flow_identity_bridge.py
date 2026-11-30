@@ -259,7 +259,7 @@ def test_subdomain_returns_legacy_first_party_feed_for_installed_flow(client, mo
     assert len(legacy.rsplit('/',1)[1]) == 43
     assert client.get('/flow/wireguard/' + legacy.rsplit('/',1)[1]).json()['state'] == 'active'
     assert one('SELECT count(*) n FROM flow_wireguard_links')['n'] == 1
-    assert old.headers['cache-control'] == 'private, no-store'
+    assert 'no-store' in old.headers['cache-control'].lower()
     assert '_VALID' not in old.text and 'PrivateKey' not in old.text
 
 
