@@ -1270,13 +1270,17 @@ async def flow_cabinet_presence(request: Request):
 def flow_guest_claim(data: flow_guests.GuestRequest, request: Request):
     reply = flow_guests.claim(data.device, request.headers.get('authorization', ''),
                               request.client.host if request.client else 'unknown')
+    reply = flow_identity_bridge.compatible_flow_reply(
+        reply, request.headers.get('host', ''))
     return JSONResponse(reply, headers=flow_identity_bridge.headers())
 
 
 @app.post('/api/flow/bridge/exchange')
-async def flow_bridge_exchange(data: flow_identity_bridge.ExchangeRequest):
+async def flow_bridge_exchange(data: flow_identity_bridge.ExchangeRequest, request: Request):
     async with service.lock:
         value = flow_identity_bridge.exchange(data.ticket, data.client_id)
+    value = flow_identity_bridge.compatible_flow_reply(
+        value, request.headers.get('host', ''))
     return JSONResponse(value, headers=flow_identity_bridge.headers())
 
 
