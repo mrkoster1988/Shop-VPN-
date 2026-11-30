@@ -37,3 +37,25 @@ def test_independent_owner_domain_controls_links_cookies_and_origin(client,monke
         assert response.status_code==303 and response.headers['location']==prefix+'/'
         assert shop.get(prefix+'/api/me').status_code==200
         assert shop.get('/api/me').status_code==404
+
+
+def test_shop_root_subdomain_serves_assets_auth_and_blocks_foreign_origin(client, monkeypatch):
+    origin = 'https://shop.pushok.shop'
+    monkeypatch.setattr(c, 'PUBLIC_URL', origin)
+    monkeypatch.setattr(c, 'BASE_PATH', '')
+    monkeypatch.setattr(c, 'COOKIE_PATH', '/')
+    monkeypatch.setattr(c, 'SECURE_COOKIE', True)
+    with TestClient(create_app(''), base_url=origin) as shop:
+        page = shop.get('/')
+        assert page.status_code == 200
+        assert 'href="/static/style.css?v=' in page.text
+        assert shop.get('/health').status_code == 200
+        registered = shop.post('/api/auth/register',
+            json={'email':'root-owner@example.invalid','password':'long-owner-password'},
+            headers={'Origin':origin})
+        assert registered.status_code == 200
+        assert 'Path=/' in registered.headers['set-cookie']
+        assert 'Secure' in registered.headers['set-cookie']
+        assert shop.post('/api/auth/logout', json={},
+            headers={'Origin':'https://pushok.shop'}).status_code == 403
+        assert shop.get('/shop/health').status_code == 404
