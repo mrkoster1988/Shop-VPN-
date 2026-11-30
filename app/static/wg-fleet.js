@@ -432,7 +432,8 @@ const separations={any:'Любой другой сервер',different_provider
     remaining_reserve_unconfirmed:'После переноса нужно проверить наличие резерва.',
     standby_separation_unconfirmed:'Независимость существующего резерва по выбранному правилу не подтверждена.',
     standby_only_affected:'На исходном узле есть резервные подключения других аккаунтов. Для них потребуется новый резерв.',
-    remote_revocation_required:'Завершение требует подтверждённого отключения прежних ключей.'};
+    remote_revocation_required:'Завершение требует подтверждённого отключения прежних ключей.',
+    detached_source_revocation_unconfirmed:'Старая панель уже удалена: Shop не может отозвать прежние ключи. Отключите их на старом VPS и подтвердите отзыв отдельно. Операция сохранит статус неподтверждённого отзыва.'};
   function paintResilience(host,row){
     host.replaceChildren(el('h4','Резерв и инфраструктура'));
     const topology=row.topology||{},labels=el('dl',undefined,'wg-fleet-topology');
@@ -446,11 +447,12 @@ const separations={any:'Любой другой сервер',different_provider
   }
   function migrationForm(current,canManage,done,alive,close){
     const form=el('form',undefined,'wg-fleet-form wg-fleet-plan-form'),hours=integer(24,1,720),lost=input('','checkbox');
+    const detached=current().connection_detached===true;lost.checked=detached;
     const notice=feedback(),results=el('section',undefined,'wg-fleet-plan'),bar=el('div',undefined,'wg-fleet-plan-actions');
     const refresh=action('Рассчитать перенос',()=>load()),submit=canManage?el('button','Начать перенос','ui-button'):null;
     if(submit){submit.type='submit';submit.disabled=true;}
     const lostLabel=field('Аварийный перенос без ожидания клиентов',lost);lostLabel.className='wg-fleet-checkbox';
-    form.append(el('h4','План переноса'),el('p','Предварительная оценка показывает затронутые подписки и доступные места. Места закрепляются при выполнении переноса.','wg-fleet-note'),
+    form.append(el('h4','План переноса'),el('p',detached?'Прежняя панель уже отключена. Доступен только подтверждённый аварийный перенос; старые ключи остаются в учёте до реального отзыва.':'Предварительная оценка показывает затронутые подписки и доступные места. Места закрепляются при выполнении переноса.','wg-fleet-note'),
       field('Время на переход, часов',hours),lostLabel,results,bar,notice);
     bar.append(refresh);if(submit)bar.append(submit);bar.append(action('Закрыть',close));
     let plan=null,planOptions=null,receivedAt=0,lifetime=0,generation=0,busy=false,pending=null,expiryTimer=null;
@@ -458,7 +460,8 @@ const separations={any:'Любой другой сервер',different_provider
     const valid=()=>plan&&plan.can_start===true&&!plan.blockers.length&&plan.source_server_id===current().id&&
       plan.source_version===current().version&&performance.now()-receivedAt<lifetime;
     function buttons(){
-      hours.disabled=lost.disabled=!!pending||busy;
+      hours.disabled=!!pending||busy;
+      lost.disabled=detached||!!pending||busy;
       refresh.disabled=!!pending||busy;
       if(submit){submit.disabled=busy||(!pending&&!valid());submit.textContent=pending?'Повторить подтверждение':'Начать перенос';}
     }
@@ -562,7 +565,7 @@ const separations={any:'Любой другой сервер',different_provider
       paintReadiness(readinessBox,row);paintObserver(observerBox,row);paintResilience(resilienceBox,row);delete tile.dataset.snapshotStale;
       endpointView.paint(row);
       if(probeActions)probeActions.refresh();
-      name.textContent=row.name||'Сервер';domain.textContent=[row.location,row.domain||'Домен ещё не назначен'].filter(Boolean).join(' · ');
+      name.textContent=row.name||'Сервер';domain.textContent=row.connection_detached?'Панель отключена · подписки требуют переноса':[row.location,row.domain||'Домен ещё не назначен'].filter(Boolean).join(' · ');
       state.textContent=row.archived?'Архив':states[row.state]||'Состояние уточняется';state.dataset.state=row.archived?'archived':row.state||'unknown';
       tile.dataset.archived=String(!!row.archived);
       if(row.archived)replaceEditor();
@@ -681,7 +684,11 @@ const separations={any:'Любой другой сервер',different_provider
       });
       const cancelRetry=action('Отменить повтор',()=>{pendingEnrollment=null;sendEnroll=mutation();status.textContent='Повтор отменён. Проверьте текущее состояние наблюдателя.';refreshProbeActions();});
       probeActions={refresh:refreshProbeActions};
-      tools.append(check,edit,mode,drain,enroll,setupButton,revoke,cancelRetry);tile.append(tools,status,editor);
+      if(row.connection_detached){
+        tools.append(drain);
+        status.textContent='Узел отключён. Обычные настройки и проверка панели недоступны; используйте аварийный перенос.';
+      }else tools.append(check,edit,mode,drain,enroll,setupButton,revoke,cancelRetry);
+      tile.append(tools,status,editor);
     }
     function markStale(){migrationView?.invalidate('Сведения о парке устарели. Обновите состояние и расчёт.');tile.dataset.snapshotStale='true';endpointView.markStale();readinessBox.dataset.ready='unknown';const title=readinessBox.querySelector('h4');if(title)title.textContent='Статус требует обновления';}
     paint(initial);return {tile,paint,markStale,clear:replaceEditor};
