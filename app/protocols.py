@@ -56,7 +56,7 @@ PROTOCOLS = (
              'Явная поддержка AnyTLS в версии клиента; обычной поддержки TLS недостаточно.',
              'https://sing-box.sagernet.org/configuration/inbound/anytls/'),
     Protocol('amneziawg', 'AmneziaWG', 'VPN на основе WireGuard с маскировкой трафика.',
-             'Сервер AmneziaWG; отдельный адаптер предстоит реализовать',
+             'WGDashboard 4.3.4 (AWG 2.0); продажа требует отдельного адаптера',
              'Совместимый клиент AmneziaWG и совпадающие параметры версии; обычный WG не заменяет его.',
              'https://docs.amnezia.org/documentation/amnezia-wg/'),
     Protocol('openvpn', 'OpenVPN', 'VPN с выдачей профилей подключения.',
@@ -64,7 +64,7 @@ PROTOCOLS = (
              'Клиент OpenVPN, согласованные сертификаты и параметры профиля.',
              'https://openvpn.net/connect-docs/'),
     Protocol('ikev2-ipsec', 'IKEv2 / IPsec', 'Согласование и защита VPN-туннеля.',
-             'Сервер strongSwan; управляющий адаптер предстоит реализовать',
+             'strongSwan IKEv2 через swanctl/VICI; отдельный адаптер Pushok',
              'Клиент IKEv2/IPsec с выбранным способом аутентификации и доверенными сертификатами.',
              'https://docs.strongswan.org/docs/latest/howtos/introduction.html'),
 )
