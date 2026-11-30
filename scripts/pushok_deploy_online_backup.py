@@ -55,9 +55,9 @@ def budget(mib):
 
 def checked_stat(path):
     s=path.lstat()
-    require(s.st_uid==0 and not s.st_mode&0o022,'UnsafeOnlineSourceOwnership')
     require(stat.S_ISDIR(s.st_mode) or
             (stat.S_ISREG(s.st_mode) and s.st_nlink==1),'UnsafeOnlineSourceType')
+    require(s.st_uid==0 and not s.st_mode&0o022,'UnsafeOnlineSourceOwnership')
     return s
 
 
