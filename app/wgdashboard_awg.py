@@ -40,6 +40,43 @@ def _header_range(value):
     return low, high
 
 
+def _cps(value):
+    """Validate bounded AWG2 CPS grammar before handing a profile to a client."""
+    if not value:
+        return
+    if len(value) > 2048:
+        raise PanelError("AWG2InvalidCPS")
+    offset, approximate_length = 0, 0
+    while offset < len(value):
+        m = re.match(r"<([a-z]{1,2})(?:\s+([^<>]+))?>", value[offset:])
+        if m is None:
+            raise PanelError("AWG2InvalidCPS")
+        tag, arg = m.group(1), m.group(2)
+        if tag == "b":
+            if not arg:
+                raise PanelError("AWG2InvalidCPS")
+            code = arg.removeprefix("0x")
+            if not code or len(code) % 2 or not re.fullmatch(r"[0-9a-fA-F]+", code):
+                raise PanelError("AWG2InvalidCPS")
+            approximate_length += len(code) // 2
+        elif tag in ("r", "rc", "rd", "dz"):
+            if not arg or not re.fullmatch(r"[0-9]{1,4}", arg):
+                raise PanelError("AWG2InvalidCPS")
+            count = int(arg)
+            if not 1 <= count <= (4 if tag == "dz" else 1024):
+                raise PanelError("AWG2InvalidCPS")
+            approximate_length += count
+        elif tag in ("t", "d", "ds"):
+            if arg is not None:
+                raise PanelError("AWG2InvalidCPS")
+            approximate_length += 4 if tag == "t" else 0
+        else:
+            raise PanelError("AWG2InvalidCPS")
+        if approximate_length > 4096:
+            raise PanelError("AWG2InvalidCPS")
+        offset += m.end()
+
+
 class WGDashboardAWG2(WGDashboard):
     """Separate AWG adapter. Existing WG subscription and peer paths unchanged."""
 
@@ -106,6 +143,11 @@ class WGDashboardAWG2(WGDashboard):
             raise PanelError("AWG2ConfigSections") from None
         if set(parser.sections()) != {"Interface", "Peer"} or parser.defaults():
             raise PanelError("AWG2ConfigSections")
+        # ConfigParser folds indented lines; awg-quick may reparse them as
+        # executable directives, so reject every multiline value.
+        if any("\n" in value or "\r" in value for section in parser.sections()
+               for value in parser[section].values()):
+            raise PanelError("AWG2MultilineValue")
         interface = parser["Interface"]
         # The existing WG validator remains authoritative for keys, IPs,
         # AllowedIPs, endpoint and forbidden executable hooks.
@@ -127,9 +169,9 @@ class WGDashboardAWG2(WGDashboard):
             if key not in interface:
                 continue
             value = interface[key]
-            if (len(value) > 2048 or
-                    any(not (32 <= ord(ch) <= 126) for ch in value)):
+            if any(not (32 <= ord(ch) <= 126) for ch in value):
                 raise PanelError("AWG2InvalidCPS")
+            _cps(value)
         # Strip only AWG-specific settings for the well-tested WG identity,
         # IP, endpoint and injection-safe validation; never strip other fields.
         clean = configparser.ConfigParser(interpolation=None, strict=True)
