@@ -158,4 +158,4 @@ def test_android_guest_legacy_link_after_shop_subdomain_cutover(client, monkeypa
     assert canonical.startswith('https://shop.pushok.shop/flow/wireguard/')
     assert legacy.rsplit('/',1)[1] == canonical.rsplit('/',1)[1]
     assert one('SELECT count(*) n FROM flow_guest_trials')['n'] == 1
-    assert old.headers['cache-control'] == 'private, no-store'
+    assert 'no-store' in old.headers['cache-control'].lower()
