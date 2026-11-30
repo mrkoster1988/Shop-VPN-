@@ -167,7 +167,9 @@ def subscription_reply(uid, queued):
         # The owner has not configured a free or paid entitlement.
         return {'status':'disabled' if queued == 'disabled' else 'unavailable',
                 'subscription_url':None}
-    subscription=discovered[0]
+    # A detached historical subscription may precede a newly issued live one.
+    # Never let an old revoked server mask valid access on another WG node.
+    subscription=next((sub for sub in discovered if sub['ready']), discovered[0])
     state=subscription['state']
     if state!='active':
         return {'status':state if state in ('pending','expired','revoked') else 'unavailable',
