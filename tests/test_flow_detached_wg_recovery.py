@@ -47,6 +47,8 @@ def test_recovery_requires_lost_mode_signed_review_and_developer(client):
 
 def test_recovery_preserves_access_and_tracks_unconfirmed_old_peer(client, monkeypatch):
     expiry = disconnected_pair(client)
+    # The identity exchange intentionally refuses HTTP bearer links.
+    monkeypatch.setattr(c, 'PUBLIC_URL', 'https://testserver')
     link = client.put('/api/flow/wireguard/subscriptions/sub/link',
                       json={'action': 'enable', 'version': 0}).json()['url']
     assert flow_identity_bridge.subscription_reply(1, 'existing')['status'] == 'revoked'
@@ -94,15 +96,25 @@ def test_recovery_preserves_access_and_tracks_unconfirmed_old_peer(client, monke
     assert one("SELECT settings FROM servers WHERE id='source'")['settings'] is not None
 
 
-def test_newly_issued_ready_subscription_beats_old_revoked_server(client):
+
+def test_ready_subscription_is_preferred_over_historical_revoked_one(client, monkeypatch):
+    # The normal DB permits one WG subscription per user; a mocked legacy
+    # discovery response verifies that an inactive historical entry cannot
+    # mask an active current entitlement if an adapter returns both.
     disconnected_pair(client)
-    with db() as conn:
-        conn.execute("""INSERT INTO subscriptions
-            (id,user_id,protocol,state,expires,server_id,secret,credential_id)
-            VALUES ('zz-new',1,'wg','active',?,?,?,?)""",
-            (int(time.time()) + 86400, 'target', c.encrypt(CONFIG), c.encrypt('fresh-key')))
-    discovered = flow_wireguard.discover(1)['subscriptions']
-    assert [row['state'] for row in discovered] == ['revoked', 'active']
-    result = flow_identity_bridge.subscription_reply(1, 'existing')
-    assert result['status'] == 'active' and result['subscription_url']
-    assert flow_wireguard.feed_for_link(result['subscription_url'].rsplit('/', 1)[-1])['state'] == 'active'
+    items = [
+        {'subscription_id': 'old', 'state': 'revoked', 'ready': False},
+        {'subscription_id': 'new', 'state': 'active', 'ready': True},
+    ]
+    monkeypatch.setattr(flow_wireguard, 'discover',
+                        lambda _user: {'subscriptions': items})
+    monkeypatch.setattr(flow_wireguard, 'link_for_user',
+                        lambda _user, sid: {
+                            'enabled': sid == 'new',
+                            'version': 1,
+                            'url': 'https://pushok.shop/shop/flow/wireguard/test-link',
+                        })
+    assert flow_identity_bridge.subscription_reply(1, 'existing') == {
+        'status': 'active',
+        'subscription_url': 'https://pushok.shop/shop/flow/wireguard/test-link',
+    }
