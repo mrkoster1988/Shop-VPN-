@@ -64,13 +64,17 @@ def _calculate(conn, sid, version, deadline_hours, lost, now):
     if source['version'] != version:
         _reject('wg_fleet_plan_changed')
     try:
-        if servers.decode(source).get('api') != 'wgdashboard':
+        profile = servers.decode(source)
+        detached = servers.connection_removed(profile) and source['state'] == 'disabled'
+        if profile.get('api') != 'wgdashboard' and not (detached and lost):
             _reject('wg_fleet_node_missing', 404)
     except (ValueError, TypeError, KeyError, InvalidToken):
         _reject('wg_fleet_node_missing', 404)
 
     policy = fleet.policy(conn)
     blockers, warnings = Counter(), set()
+    if detached:
+        warnings.add('detached_source_revocation_unconfirmed')
     if not policy['enabled']:
         blockers['policy_disabled'] += 1
     meta = conn.execute('SELECT archived FROM wg_fleet_nodes WHERE server_id=?', (sid,)).fetchone()

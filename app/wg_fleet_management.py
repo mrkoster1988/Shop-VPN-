@@ -141,7 +141,8 @@ def snapshot(conn, *, developer=False):
             profile = servers.decode(row)
         except Exception:
             profile = {}
-        if profile.get('api') != 'wgdashboard' and not row['domain']:
+        detached = servers.connection_removed(profile)
+        if profile.get('api') != 'wgdashboard' and not row['domain'] and not detached:
             continue
         counts = fleet.counts(conn, row['id'], now)
         state = health.health_summary(conn, row['id'], row['version'], now=now)
@@ -151,6 +152,7 @@ def snapshot(conn, *, developer=False):
                       (counts['occupied']+counts['reserved'])/row['capacity'] if row['capacity'] else 0)
         item = {k: row[k] for k in ('id','name','location','domain','endpoint_ip','state','health','capacity','version','error_code')}
         item.update({
+            'connection_detached': detached,
             'dns_state': row['dns_state'] or 'unconfigured', 'archived': bool(row['archived']),
             'traffic_verified': state['traffic_verified'], 'checked_at': state['checked_at'],
             'traffic_status': state['traffic_status'], 'traffic_expires_at': state['traffic_expires_at'],
@@ -202,10 +204,14 @@ def _version(payload, row):
         raise HTTPException(409, 'Версия изменилась. Обновите список.')
 
 
-def _load_node(conn, payload):
+def _load_node(conn, payload, *, allow_detached=False):
     sid = _required_id(payload)
     row = conn.execute("SELECT * FROM servers WHERE id=? AND protocol='wg'", (sid,)).fetchone()
-    if not row or servers.decode(dict(row)).get('api') != 'wgdashboard':
+    if not row:
+        raise HTTPException(404, 'Сервер не найден')
+    profile = servers.decode(dict(row))
+    if profile.get('api') != 'wgdashboard' and not (
+            allow_detached and row['state'] == 'disabled' and servers.connection_removed(profile)):
         raise HTTPException(404, 'Сервер не найден')
     return dict(row)
 
@@ -573,7 +579,7 @@ def _execute(conn, action, payload):
     if action=='drain_plan':
         from . import wg_fleet_plan
         data = DrainPlan.model_validate(payload)
-        row = _load_node(conn,data.model_dump())
+        row = _load_node(conn,data.model_dump(),allow_detached=data.lost)
         return {'plan':wg_fleet_plan.build(conn,row['id'],data.version,
                                           deadline_hours=data.deadline_hours,lost=data.lost)}
     if action=='retry':
@@ -591,11 +597,14 @@ def _execute(conn, action, payload):
         conn.execute('UPDATE wg_fleet_policy SET enabled=?,version=version+1,updated=? WHERE id=1', (int(payload['enabled']),int(time.time())))
         return {'policy':fleet.policy(conn)}
     if action in ('state','drain'):
-        row = _load_node(conn,payload)
+        row = _load_node(conn,payload,allow_detached=action=='drain' and payload.get('lost') is True)
         _version(payload,row)
         if action=='drain':
             if type(payload.get('lost',False)) is not bool:
                 raise HTTPException(422, 'Проверьте режим переноса.')
+            if servers.detached_server(row['id'], conn) and (
+                    payload.get('lost') is not True or not payload.get('plan_token')):
+                raise HTTPException(409, 'Для отключённого узла обязателен расчёт аварийного переноса.')
             if not fleet.enabled(conn):
                 raise HTTPException(409, 'Сначала включите управление пулом WireGuard.')
             if 'plan_token' in payload:
