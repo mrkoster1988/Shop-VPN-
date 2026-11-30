@@ -228,17 +228,38 @@ def pull(ip,day,directory,identity,known_hosts):
         os.close(fd)
 
 
+def scheduled_config(path):
+    path=ctrl.safe_file(path,size_limit=16384)
+    cfg=json.loads(path.read_text())
+    require(isinstance(cfg,dict) and set(cfg)=={'ip','directory','identity','known_hosts'}
+            and all(isinstance(v,str) for v in cfg.values()),'InvalidRecoveryConfig')
+    target(cfg['ip'],datetime.datetime.now(datetime.timezone.utc).date().isoformat())
+    require(Path(cfg['directory'])==Path('/var/lib/pushok-offsite')/cfg['ip'],
+            'ScheduledRecoveryDirectoryRequired')
+    return cfg
+
+
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--ip',required=True)
-    p.add_argument('--day',required=True)
-    p.add_argument('--directory',type=Path,required=True)
-    p.add_argument('--identity',type=Path,required=True)
-    p.add_argument('--known-hosts',type=Path,required=True)
+    p.add_argument('--config',type=Path)
+    p.add_argument('--ip')
+    p.add_argument('--day')
+    p.add_argument('--directory',type=Path)
+    p.add_argument('--identity',type=Path)
+    p.add_argument('--known-hosts',type=Path)
     a=p.parse_args(argv)
     try:
         os.umask(0o077)
-        result=pull(a.ip,a.day,a.directory,a.identity,a.known_hosts)
+        if a.config is not None:
+            require(all(v is None for v in (a.ip,a.directory,a.identity,a.known_hosts)),
+                    'MixedRecoveryConfiguration')
+            cfg=scheduled_config(a.config)
+            result=pull(cfg['ip'],a.day or datetime.datetime.now(datetime.timezone.utc).date().isoformat(),
+                        Path(cfg['directory']),Path(cfg['identity']),Path(cfg['known_hosts']))
+        else:
+            require(all(v is not None for v in (a.ip,a.day,a.directory,a.identity,a.known_hosts)),
+                    'CompleteRecoveryTargetRequired')
+            result=pull(a.ip,a.day,a.directory,a.identity,a.known_hosts)
         print(json.dumps({k:result[k] for k in ('status','ip','day','ciphertext_bytes',
                   'ciphertext_sha256','restore_verified')},sort_keys=True))
         return 0
