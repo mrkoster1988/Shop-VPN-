@@ -3,17 +3,17 @@
 No new entitlement or trial is granted, and the old remote peer is never
 reported revoked without confirmation from the original VPS.
 """
-import json
+import time
 
 import pytest
 from fastapi import HTTPException
 
-from app import flow_identity_bridge, flow_wireguard, providers, servers
+from app import config as c, flow_identity_bridge, flow_wireguard, providers, servers
 from app import wg_fleet as fleet, wg_fleet_management as management
 from app import wg_fleet_plan as planner
 from app.db import db, one
 from test_shop import client
-from test_wg_fleet import command, entitled, fake_provider, node, reconcile
+from test_wg_fleet import CONFIG, command, entitled, fake_provider, node, reconcile
 
 
 def disconnected_pair(client):
@@ -92,3 +92,17 @@ def test_recovery_preserves_access_and_tracks_unconfirmed_old_peer(client, monke
     assert old['error'] == 'RemoteRevokeUnconfirmed'
     assert not any(row['server_id'] == 'source' for row in revoked)
     assert one("SELECT settings FROM servers WHERE id='source'")['settings'] is not None
+
+
+def test_newly_issued_ready_subscription_beats_old_revoked_server(client):
+    disconnected_pair(client)
+    with db() as conn:
+        conn.execute("""INSERT INTO subscriptions
+            (id,user_id,protocol,state,expires,server_id,secret,credential_id)
+            VALUES ('zz-new',1,'wg','active',?,?,?)""",
+            (int(time.time()) + 86400, 'target', c.encrypt(CONFIG), c.encrypt('fresh-key')))
+    discovered = flow_wireguard.discover(1)['subscriptions']
+    assert [row['state'] for row in discovered] == ['revoked', 'active']
+    result = flow_identity_bridge.subscription_reply(1, 'existing')
+    assert result['status'] == 'active' and result['subscription_url']
+    assert flow_wireguard.feed_for_link(result['subscription_url'].rsplit('/', 1)[-1])['state'] == 'active'
