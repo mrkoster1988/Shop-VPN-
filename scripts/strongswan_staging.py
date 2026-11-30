@@ -43,7 +43,13 @@ def prepare(gateway, pool, dns, certificate, avoid):
         existing = [ipaddress.ip_network(s, strict=False) for s in avoid]
     except ValueError as exc:
         raise PlanError("InvalidAddressOrPool") from exc
-    if (block.version != 4 or not block.is_private or not (24 <= block.prefixlen <= 29)
+    safe_private = (
+        ipaddress.ip_network("10.0.0.0/8"),
+        ipaddress.ip_network("172.16.0.0/12"),
+        ipaddress.ip_network("192.168.0.0/16"),
+    )
+    if (block.version != 4 or not (24 <= block.prefixlen <= 29)
+            or not any(block.subnet_of(allowed) for allowed in safe_private)
             or resolver.version != 4):
         raise PlanError("InvalidAddressOrPool")
     if not existing:
@@ -97,28 +103,51 @@ def render(plan):
 
 def stage(plan, destination):
     destination = Path(destination)
-    if not destination.is_absolute() or destination.exists() or destination.is_symlink():
+    if (not destination.is_absolute() or destination == Path("/")
+            or destination.name in ("", ".", "..")):
         raise PlanError("NewAbsoluteStagingDirectoryRequired")
-    parent = destination.parent
-    info = parent.lstat()
-    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
-            or info.st_mode & 0o022):
-        raise PlanError("UnsafeStagingParent")
-    destination.mkdir(mode=0o700)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = os.open("/", flags)
     try:
-        path = destination / "swanctl.conf"
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
-            output.write(render(plan))
-            output.flush()
-            os.fsync(output.fileno())
-        path.chmod(0o600)
-    except BaseException:
-        # Keep the new directory for inspection rather than deleting unknown data.
-        raise
-    return {"state": "staged_only", "file": str(path),
-            "system_changes": False, "certificates_created": False,
-            "traffic_verified": False}
+        # Keep directory descriptors from the filesystem root to the parent;
+        # no symlink ancestor can redirect a later path operation.
+        for component in destination.parent.parts[1:]:
+            next_fd = os.open(component, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = next_fd
+            info = os.fstat(descriptor)
+            if (info.st_mode & 0o022 and
+                    not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX)):
+                raise PlanError("UnsafeStagingAncestor")
+        parent = os.fstat(descriptor)
+        if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
+            raise PlanError("UnsafeStagingParent")
+        try:
+            os.mkdir(destination.name, 0o700, dir_fd=descriptor)
+        except FileExistsError as exc:
+            raise PlanError("NewAbsoluteStagingDirectoryRequired") from exc
+        rootfd = os.open(destination.name, flags, dir_fd=descriptor)
+        try:
+            fd = os.open("swanctl.conf",
+                         os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                         0o600, dir_fd=rootfd)
+            with os.fdopen(fd, "w", encoding="utf-8") as output:
+                os.fchmod(output.fileno(), 0o600)
+                output.write(render(plan))
+                output.flush()
+                os.fsync(output.fileno())
+            os.fsync(rootfd)
+        finally:
+            os.close(rootfd)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    return {
+        "state": "staged_only",
+        "file": str(destination / "swanctl.conf"),
+        "system_changes": False, "certificates_created": False,
+        "traffic_verified": False,
+    }
 
 
 def main(argv=None):
