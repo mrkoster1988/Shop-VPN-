@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily encrypted online WGDashboard backup
+
+[Timer]
+OnCalendar=*-*-* 03:15:00 UTC
+RandomizedDelaySec=20min
+Persistent=true
+Unit=pushok-deploy-online-backup.service
+
+[Install]
+WantedBy=timers.target
