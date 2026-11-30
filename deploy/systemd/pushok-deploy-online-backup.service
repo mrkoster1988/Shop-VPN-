@@ -1,0 +1,29 @@
+[Unit]
+Description=Pushok Deploy encrypted online SQLite backup
+Wants=network-online.target
+After=network-online.target docker.service
+ConditionPathExists=/etc/pushok/deploy/online-backup.json
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/pushok-deploy/source/scripts
+ExecStart=/usr/bin/python3 -E -s -B /opt/pushok-deploy/source/scripts/pushok_deploy_online_backup.py daily --config /etc/pushok/deploy/online-backup.json
+TimeoutStartSec=8min
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/run/lock /var/lib/pushok-deploy-backups /dev/shm
+TemporaryFileSystem=/dev/shm:rw,nosuid,nodev,noexec,mode=1777,size=300M
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+StandardOutput=journal
+StandardError=journal
