@@ -374,6 +374,44 @@ def verify_extracted(root,value):
     return count
 
 
+def inventory_digest(entries):
+    return hashlib.sha256(json.dumps(entries,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+
+def receipt_path(root):
+    root=Path(root)
+    return root.with_name(root.name+'.recovery.json')
+
+
+def verified_receipt(root,entries,expected_ip,*,offline_only=False):
+    """Require local recovery provenance and exact unchanged staged contents."""
+    root=protected_dir(root)
+    path=receipt_path(root)
+    boot.private_file(path)
+    require(0<path.stat().st_size<=16384,'InvalidRecoveryReceipt')
+    row=json.loads(path.read_text())
+    require(isinstance(row,dict) and set(row)=={
+        'schema_version','ip','image','owner','ciphertext_sha256','inventory_sha256',
+        'database_checks','capture_mode','cross_database_atomic'},
+        'InvalidRecoveryReceipt')
+    require(type(row['schema_version']) is int and row['schema_version'] in (FORMAT,ONLINE_FORMAT)
+            and row['ip']==expected_ip and isinstance(row['owner'],str)
+            and re.fullmatch(r'[0-9a-f]{32}',row['owner'])
+            and isinstance(row['ciphertext_sha256'],str)
+            and re.fullmatch(r'[0-9a-f]{64}',row['ciphertext_sha256'])
+            and type(row['database_checks']) is int and row['database_checks']>0
+            and row['inventory_sha256']==inventory_digest(entries)
+            and row['cross_database_atomic'] is (row['schema_version']==FORMAT)
+            and row['capture_mode']==('offline' if row['schema_version']==FORMAT else 'online_sqlite'),
+            'RecoveryReceiptMismatch')
+    boot.target(row['ip'],row['image'])
+    state=json.loads((root/'state.json').read_text())
+    require(state.get('state')=='local_ready' and all(state.get(k)==row[k] for k in ('ip','image','owner')),
+            'RecoveryReceiptMismatch')
+    require(not offline_only or row['schema_version']==FORMAT,'OfflineRecoveryRequiredForUpgrade')
+    return row
+
+
 def stage(archive,identity,destination,expected_ip,expected_sha256):
     archive=Path(archive)
     protected_dir(archive.parent)
@@ -383,6 +421,7 @@ def stage(archive,identity,destination,expected_ip,expected_sha256):
             and ciphertext_digest(archive)==expected_sha256,'TrustedBackupDigestMismatch')
     identity=private_identity(identity)
     destination=safe_destination(destination)
+    receipt=safe_destination(receipt_path(destination))
     require(destination!=boot.ROOT and boot.ROOT not in destination.parents,
             'RestoreMustUseSeparateStagingDirectory')
     require(isinstance(expected_ip,str) and 7<=len(expected_ip)<=15,'ExplicitTargetConfirmationRequired')
@@ -413,11 +452,21 @@ def stage(archive,identity,destination,expected_ip,expected_sha256):
         databases=verify_extracted(root,value)
         require(not os.path.lexists(destination),'DestinationAlreadyExists')
         os.rename(root,destination)
+        # A crash before this receipt is written leaves an unaccepted staged
+        # directory, never a valid upgrade source. No plaintext secrets here.
+        online=value['schema_version']==ONLINE_FORMAT
+        boot.write_new(receipt,json.dumps({
+            'schema_version':value['schema_version'],'ip':value['ip'],'image':value['image'],
+            'owner':value['owner'],'ciphertext_sha256':expected_sha256,
+            'inventory_sha256':inventory_digest(value['entries']),'database_checks':databases,
+            'capture_mode':'online_sqlite' if online else 'offline',
+            'cross_database_atomic':not online},sort_keys=True)+'\n')
         boot.sync_directory(destination.parent)
     online=value['schema_version']==ONLINE_FORMAT
     result={'status':'online_recovery_staged' if online else 'restoration_staged',
             'ip':value['ip'],'image':value['image'],'database_checks':databases,
-            'files':len(value['entries']),'activation_allowed':False}
+            'files':len(value['entries']),'recovery_receipt':str(receipt),
+            'activation_allowed':False}
     if online:
         result.update(capture_mode='online_sqlite',cross_database_atomic=False)
     return result
