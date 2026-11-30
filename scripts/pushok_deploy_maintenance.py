@@ -312,7 +312,11 @@ def rollback(record):
         old_container(record,old)
         require(boot.NAME not in current,'OriginalContainerNameOccupied')
         boot.command(['docker','rename',old,boot.NAME])
-    old_container(record,boot.NAME)
+    prior=old_container(record,boot.NAME)
+    if prior['HostConfig']['RestartPolicy']['Name']!='no':
+        boot.command(['docker','update','--restart=no',boot.NAME])
+    require(old_container(record,boot.NAME)['HostConfig']['RestartPolicy']['Name']=='no',
+            'OriginalRestartNotFenced')
     caddy_stopped(record)
     # Previous state was stopped. Preserve that state; operator must
     # explicitly re-open the old service after reviewing the failure.
