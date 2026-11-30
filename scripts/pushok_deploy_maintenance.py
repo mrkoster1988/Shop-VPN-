@@ -249,6 +249,8 @@ def check_candidate(record):
             'CandidateStateMismatch')
     caddy_stopped(record)
     new_container(record,boot.NAME)
+    previous=old_container(record,old_name(record))
+    require(previous['HostConfig']['RestartPolicy']['Name']=='no','OriginalRestartNotFenced')
     boot.wait_ready(state)
     require(boot.command(['docker','exec',boot.NAME,'wg','show','wg0','public-key'],capture=True)
             ==rehearsal.server_identity(WORK/'original'),'CandidateChangedServerIdentity')
