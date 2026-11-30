@@ -102,6 +102,20 @@ def test_profile_file_permissions_http_and_path_are_strict():
         assert pre.read_profile(file)["url"] == "http://127.0.0.1:10086"
 
 
+def test_malformed_url_is_sanitized_and_other_checks_continue():
+    with tempfile.TemporaryDirectory() as d:
+        file = profile_file(d, url="https://[::1")
+        def runner(command, **kwargs):
+            return subprocess.CompletedProcess(command, 1)
+        result = pre.report(awg_profile=file, strongswan=True, runner=runner)
+        assert result["checks"]["amneziawg"] == {
+            "state": "blocked", "managed_by": "wgdashboard",
+            "code": "InvalidPanelURL", "traffic_verified": False}
+        assert result["checks"]["ikev2"]["state"] == "inactive"
+        assert result["changes_applied"] is False
+        assert "https://[::1" not in json.dumps(result)
+
+
 def test_no_commands_and_unreachable_strongswan_redacted():
     calls = []
     def runner(cmd, **kwargs):

@@ -47,8 +47,8 @@ def read_profile(filename):
     url, token, name = (profile.get(k) for k in ("url", "token", "configuration"))
     if not all(isinstance(x, str) for x in (url, token, name)):
         raise PreflightError("InvalidProfileFields")
-    parsed = urlsplit(url)
     try:
+        parsed = urlsplit(url)
         host = parsed.hostname
         parsed.port
     except ValueError as exc:
