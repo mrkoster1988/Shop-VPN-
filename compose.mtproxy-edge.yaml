@@ -40,7 +40,7 @@ services:
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/shop/health', timeout=5).close()"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000' + __import__('urllib.parse',fromlist=['urlsplit']).urlsplit(__import__('os').environ.get('PUBLIC_URL','')).path.rstrip('/') + '/health', timeout=5).close()"]
       interval: 30s
       timeout: 8s
       retries: 4
