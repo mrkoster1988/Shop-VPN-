@@ -106,7 +106,7 @@ def test_malformed_url_is_sanitized_and_other_checks_continue():
     with tempfile.TemporaryDirectory() as d:
         def runner(command, **kwargs):
             return subprocess.CompletedProcess(command, 1)
-        for invalid_url in ("https://[::1", "http://127.0.0.1/\\x7f"):
+        for invalid_url in ("https://[::1", "http://127.0.0.1/\x7f"):
             file = profile_file(d, url=invalid_url)
             result = pre.report(awg_profile=file, strongswan=True, runner=runner)
             assert result["checks"]["amneziawg"] == {
