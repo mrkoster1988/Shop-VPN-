@@ -37,6 +37,31 @@ class ExchangeRequest(BaseModel):
     client_id: str | None = Field(default=None, max_length=47)
 
 
+# Flow <= 2.0.17 only accepts personal feeds at pushok.shop/shop.
+# Keep the bearer URL on a fixed first-party origin during the documented
+# reverse-proxy migration; never trust an arbitrary Host as a URL source.
+_LEGACY_FEED_PREFIX = 'https://pushok.shop/shop/flow/wireguard/'
+_CANONICAL_FEED_PREFIX = 'https://shop.pushok.shop/flow/wireguard/'
+_CANONICAL_FEED = re.compile(r'https://shop[.]pushok[.]shop/flow/wireguard/[A-Za-z0-9_-]{43}\Z')
+
+
+def compatible_flow_reply(reply, request_host: str) -> dict:
+    """Use legacy feed only for requests received via the old first-party host.
+
+    Shop account and entitlement remain authoritative. Do not rotate or issue a
+    second bearer token; both URLs point at the same /flow/wireguard/{token}.
+    """
+    if (request_host != 'pushok.shop' or
+            c.PUBLIC_URL != 'https://shop.pushok.shop' or
+            reply.get('status') != 'active'):
+        return reply
+    url = reply.get('subscription_url')
+    if not isinstance(url, str) or not _CANONICAL_FEED.fullmatch(url):
+        raise HTTPException(503, 'Личная ссылка временно недоступна')
+    return {**reply, 'subscription_url':
+            _LEGACY_FEED_PREFIX + url[len(_CANONICAL_FEED_PREFIX):]}
+
+
 def headers():
     return _HEADERS.copy()
 

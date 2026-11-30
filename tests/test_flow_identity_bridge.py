@@ -5,6 +5,7 @@ import hmac
 import json
 import secrets
 import time
+import pytest
 from uuid import UUID
 
 from app import config as c, flow_identity_bridge as bridge
@@ -234,3 +235,51 @@ def test_paid_wg_queue_precedes_old_revocation_for_same_account_only(client, mon
     assert _call(client).json()['status'] == 'revoked'
     add_admin_order(uid, 'paid-purchase', status='paid', protocol='wg')
     assert _call(client).json() == {'status':'pending','subscription_url':None}
+
+
+def test_subdomain_returns_legacy_first_party_feed_for_installed_flow(client, monkeypatch):
+    """Flow 2.0.17 rejects new-domain URLs; both paths represent one bearer key."""
+    _enabled(monkeypatch)
+    monkeypatch.setattr(c, 'PUBLIC_URL', 'https://shop.pushok.shop')
+    from app import service
+    service.telegram_account(98455677)
+    expires = int(time.time()) + 86400
+    with db() as conn:
+        conn.execute("INSERT INTO subscriptions(id,user_id,protocol,expires,state,secret,access_source) "
+                     "VALUES ('owned',1,'wg',?,'active',?,'purchase')",
+                     (expires,c.encrypt(_VALID)))
+    old = client.post(PATH, json={'ticket':_ticket()}, headers={'Host':'pushok.shop'})
+    new = client.post(PATH, json={'ticket':_ticket()}, headers={'Host':'shop.pushok.shop'})
+    assert old.status_code == new.status_code == 200
+    legacy = old.json()['subscription_url']
+    canonical = new.json()['subscription_url']
+    assert legacy.startswith('https://pushok.shop/shop/flow/wireguard/')
+    assert canonical.startswith('https://shop.pushok.shop/flow/wireguard/')
+    assert legacy.rsplit('/',1)[1] == canonical.rsplit('/',1)[1]
+    assert len(legacy.rsplit('/',1)[1]) == 43
+    assert client.get('/flow/wireguard/' + legacy.rsplit('/',1)[1]).json()['state'] == 'active'
+    assert one('SELECT count(*) n FROM flow_wireguard_links')['n'] == 1
+    assert old.headers['cache-control'] == 'private, no-store'
+    assert '_VALID' not in old.text and 'PrivateKey' not in old.text
+
+
+def test_legacy_feed_adapter_only_for_exact_origin_and_valid_active_link(monkeypatch):
+    monkeypatch.setattr(c, 'PUBLIC_URL', 'https://shop.pushok.shop')
+    url = 'https://shop.pushok.shop/flow/wireguard/' + 'a'*43
+    original = {'status':'active', 'subscription_url':url}
+    expect = 'https://pushok.shop/shop/flow/wireguard/' + 'a'*43
+    assert bridge.compatible_flow_reply(original, 'pushok.shop')['subscription_url'] == expect
+    for host in ('pushok.shop.evil.example','shop.pushok.shop','PUSHOK.SHOP','pushok.shop:443',''):
+        assert bridge.compatible_flow_reply(original,host) == original
+    assert bridge.compatible_flow_reply({'status':'revoked','subscription_url':None},'pushok.shop') == {
+        'status':'revoked','subscription_url':None}
+    assert bridge.compatible_flow_reply(original,'pushok.shop')['subscription_url'] == expect
+    from fastapi import HTTPException
+    for malicious in (
+        'https://shop.pushok.shop.evil.example/flow/wireguard/'+'a'*43,
+        'https://shop.pushok.shop/flow/wireguard/'+'a'*43+'?x=1',
+        'https://shop.pushok.shop/flow/wireguard/'+'a'*42,
+    ):
+        with pytest.raises(HTTPException) as exc:
+            bridge.compatible_flow_reply({'status':'active','subscription_url':malicious},'pushok.shop')
+        assert exc.value.status_code == 503
