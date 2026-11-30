@@ -15,7 +15,7 @@ import stat
 import subprocess
 import sys
 from urllib.error import HTTPError, URLError
-from http.client import InvalidURL
+from http.client import HTTPException
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -87,7 +87,7 @@ def check_dashboard(profile, protocol, *, opener=None):
         if len(raw) > 131072:
             raise PreflightError("OversizedResponse")
         body = json.loads(raw)
-    except (HTTPError, URLError, InvalidURL, OSError, ValueError, UnicodeError) as exc:
+    except (HTTPError, URLError, HTTPException, OSError, ValueError, UnicodeError) as exc:
         raise PreflightError("DashboardUnavailable") from exc
     if (not isinstance(body, dict) or body.get("status") is not True
             or not isinstance(body.get("data"), list)):

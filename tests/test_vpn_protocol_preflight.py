@@ -117,6 +117,30 @@ def test_malformed_url_is_sanitized_and_other_checks_continue():
             assert invalid_url not in json.dumps(result)
 
 
+def test_broken_http_chunks_and_status_are_sanitized_without_aborting_other_checks():
+    from http.client import IncompleteRead, BadStatusLine
+
+    class BrokenOpener:
+        def __init__(self, error):
+            self.error = error
+
+        def open(self, req, timeout):
+            raise self.error
+
+    with tempfile.TemporaryDirectory() as d:
+        file = profile_file(d)
+        def runner(command, **kwargs):
+            return subprocess.CompletedProcess(command, 1)
+        for error in (IncompleteRead(b"partial", 123), BadStatusLine("bad status line")):
+            result = pre.report(awg_profile=file, strongswan=True,
+                                opener=BrokenOpener(error), runner=runner)
+            assert result["checks"]["amneziawg"]["code"] == "DashboardUnavailable"
+            assert result["checks"]["amneziawg"]["state"] == "blocked"
+            assert result["checks"]["ikev2"]["state"] == "inactive"
+            assert result["changes_applied"] is False
+            assert "partial" not in json.dumps(result) and "bad status line" not in json.dumps(result)
+
+
 def test_no_commands_and_unreachable_strongswan_redacted():
     calls = []
     def runner(cmd, **kwargs):
