@@ -1,0 +1,26 @@
+[Unit]
+Description=Pull encrypted Pushok Deploy daily archive for %i
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/pushok/deploy/recovery/%i.json
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/pushok-deploy/source/scripts
+ExecStart=/usr/bin/python3 -E -s -B /opt/pushok-deploy/source/scripts/pushok_deploy_offsite.py --config /etc/pushok/deploy/recovery/%i.json
+TimeoutStartSec=12min
+UMask=0077
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/pushok-offsite
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true

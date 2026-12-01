@@ -128,12 +128,15 @@ def test_replay_refuses_changed_server_identity(db, monkeypatch):
 def test_origin_allowlist_refuses_credentials_to_other_sites(db, monkeypatch):
     monkeypatch.setattr(handoff, 'send', lambda *_: pytest.fail('unexpected network'))
     for url in ('http://pushok.shop', 'https://evil.example', 'https://pushok.shop.evil.example',
-                'https://pushok.shop:444', 'https://pushok.shop/shop/'):
+                'https://pushok.shop:444', 'https://pushok.shop/shop/',
+                'https://shop.pushok.shop.evil.example','https://shop.pushok.shop:444',
+                'https://shop.pushok.shop/shop','https://shop.pushok.shop/'):
         with pytest.raises(handoff.HandoffError, match='ApprovedShopOriginRequired'):
             register(db, shop_url=url)
 
 
-def test_http_request_uses_existing_command_and_no_redirects(monkeypatch):
+@pytest.mark.parametrize('shop_url',handoff.SHOP_URLS)
+def test_http_request_uses_existing_command_and_no_redirects(monkeypatch,shop_url):
     seen = {}
     class Response:
         status = 200
@@ -152,8 +155,8 @@ def test_http_request_uses_existing_command_and_no_redirects(monkeypatch):
         return Opener()
     monkeypatch.setattr(handoff.urllib.request, 'build_opener', opener)
     payload = {'api_token': PANEL}
-    assert handoff.send(SHOP, JOB, payload, OWNER) == reply()
-    assert seen == {'url': SHOP + '/api/admin/wg-fleet/commands',
+    assert handoff.send(shop_url, JOB, payload, OWNER) == reply()
+    assert seen == {'url': shop_url + '/api/admin/wg-fleet/commands',
                     'body': {'action': 'deploy_register', 'request_id': JOB, 'payload': payload},
                     'auth': 'Bearer ' + OWNER, 'timeout': 30}
     with pytest.raises(handoff.HandoffError, match='ShopRedirectRefused'):

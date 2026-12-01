@@ -180,7 +180,8 @@ def test_node_version_change_blocks_before_publication():
         cycle.validate_node(node,{'ip':IP},registered)
 
 
-def test_scoped_transport_never_sends_general_management_command(monkeypatch):
+@pytest.mark.parametrize('shop_url',cycle.handoff.SHOP_URLS)
+def test_scoped_transport_never_sends_general_management_command(monkeypatch,shop_url):
     seen = []
     class Response:
         status=200
@@ -192,14 +193,14 @@ def test_scoped_transport_never_sends_general_management_command(monkeypatch):
             seen.append((req.full_url, json.loads(req.data), req.get_header('Authorization')))
             return Response()
     monkeypatch.setattr(cycle.urllib.request,'build_opener',lambda *_:Client())
-    cycle.register_sender(SHOP,JOB,{'api_token':KEY},OWNER)
-    cycle.shop_request(SHOP,OWNER,JOB,'status')
-    cycle.shop_request(SHOP,OWNER,JOB,'check',request_id=str(uuid.uuid4()))
-    assert all(url==SHOP+'/api/admin/wg-fleet/deploy' and auth=='Bearer '+OWNER
+    cycle.register_sender(shop_url,JOB,{'api_token':KEY},OWNER)
+    cycle.shop_request(shop_url,OWNER,JOB,'status')
+    cycle.shop_request(shop_url,OWNER,JOB,'check',request_id=str(uuid.uuid4()))
+    assert all(url==shop_url+'/api/admin/wg-fleet/deploy' and auth=='Bearer '+OWNER
                for url,_,auth in seen)
     assert [body['action'] for _,body,_ in seen]==['register','status','check']
     assert all(body['job_id']==JOB for _,body,_ in seen)
     with pytest.raises(cycle.CycleError):
-        cycle.shop_request(SHOP,OWNER,JOB,'state')
+        cycle.shop_request(shop_url,OWNER,JOB,'state')
     with pytest.raises(cycle.CycleError):
-        cycle.shop_request(SHOP,OWNER,JOB,'check',payload={'id':'another'},request_id=JOB)
+        cycle.shop_request(shop_url,OWNER,JOB,'check',payload={'id':'another'},request_id=JOB)

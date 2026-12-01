@@ -36,7 +36,8 @@ def test_wrong_server_identity_fails():
         accept.profile(PROFILE,IP,DOMAIN,PRIVATE)
 
 
-def test_external_probe_creates_only_temporary_isolated_route(monkeypatch):
+@pytest.mark.parametrize('control',accept.CONTROL_URLS)
+def test_external_probe_creates_only_temporary_isolated_route(monkeypatch,control):
     data=accept.profile(PROFILE,IP,DOMAIN,PUBLIC)
     assert data['endpoint']==IP+':51820'
     commands=[]
@@ -54,7 +55,7 @@ def test_external_probe_creates_only_temporary_isolated_route(monkeypatch):
         return {'failure_code':None,'dns_ok':True,'https_ok':True,
                 'handshake_at':123,'rx_delta_bytes':512,'tx_delta_bytes':256}
     monkeypatch.setattr(accept.probe,'probe_traffic',traffic)
-    out=accept.check(data,IP,DOMAIN,'9.9.9.9','https://pushok.shop/shop/health',200,IP)
+    out=accept.check(data,IP,DOMAIN,'9.9.9.9',control,200,IP)
     assert out['status']=='external_test_passed'
     assert out['submitted_to_shop'] is False and out['allocation_allowed'] is False
     assert all(args[:2]!=['ip','route'] for args in commands)

@@ -136,3 +136,29 @@ def test_running_owned_node_is_never_stopped(monkeypatch):
     monkeypatch.setattr(backup.boot,'command',lambda *_a,**_k:pytest.fail('must not mutate Docker'))
     with pytest.raises(backup.BackupFailure,match='StopOwnedNodeDuringMaintenanceFirst'):
         backup.inspect_owned_stopped()
+
+
+def test_recovery_provenance_requires_exact_inventory_and_offline_format(source,monkeypatch):
+    entries=synthetic_inventory(source)
+    monkeypatch.setattr(backup,'protected_dir',lambda path:path)
+    monkeypatch.setattr(backup.boot,'private_file',lambda _:None)
+    receipt=backup.receipt_path(source)
+    def write(version=backup.FORMAT,**changes):
+        row={'schema_version':version,'ip':STATE['ip'],'image':STATE['image'],
+             'owner':STATE['owner'],'ciphertext_sha256':'c'*64,
+             'inventory_sha256':backup.inventory_digest(entries),'database_checks':1,
+             'capture_mode':'offline' if version==backup.FORMAT else 'online_sqlite',
+             'cross_database_atomic':version==backup.FORMAT,**changes}
+        receipt.write_text(json.dumps(row))
+    write()
+    assert backup.verified_receipt(source,entries,STATE['ip'],offline_only=True)['capture_mode']=='offline'
+    write(backup.ONLINE_FORMAT)
+    assert backup.verified_receipt(source,entries,STATE['ip'])['capture_mode']=='online_sqlite'
+    with pytest.raises(backup.BackupFailure,match='OfflineRecoveryRequiredForUpgrade'):
+        backup.verified_receipt(source,entries,STATE['ip'],offline_only=True)
+    write(inventory_sha256='0'*64)
+    with pytest.raises(backup.BackupFailure,match='RecoveryReceiptMismatch'):
+        backup.verified_receipt(source,entries,STATE['ip'])
+    write(owner='0'*32)
+    with pytest.raises(backup.BackupFailure,match='RecoveryReceiptMismatch'):
+        backup.verified_receipt(source,entries,STATE['ip'])

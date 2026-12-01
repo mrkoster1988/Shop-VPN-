@@ -86,6 +86,7 @@ def protected_snapshot(root,expected_ip):
     root=backup.protected_dir(root)
     require(root!=boot.ROOT and boot.ROOT not in root.parents,'RecoveryCopyRequired')
     entries=backup.inventory(root)
+    receipt=backup.verified_receipt(root,entries,expected_ip,offline_only=True)
     state=json.loads((root/'state.json').read_text())
     require(state.get('state')=='local_ready' and state.get('ip')==expected_ip,
             'SnapshotIdentityMismatch')
@@ -95,7 +96,7 @@ def protected_snapshot(root,expected_ip):
     boot.private_file(token)
     require(re.fullmatch(r'[A-Za-z0-9_-]{43}',token.read_text().removesuffix('\n')),
             'SnapshotAPICredentialMissing')
-    return state,entries
+    return state,entries,receipt
 
 
 def server_identity(root):
@@ -143,7 +144,7 @@ def rehearse(snapshot,image,confirm_ip,disposable):
     require(disposable and os.geteuid()==0,'ExplicitDisposableRootHostRequired')
     require(not os.path.lexists(boot.ROOT),'ProductionDeploymentPresent')
     require(not boot.command(['docker','ps','-aq'],capture=True),'DisposableDockerHostRequired')
-    state,entries=protected_snapshot(snapshot,confirm_ip)
+    state,entries,receipt=protected_snapshot(snapshot,confirm_ip)
     candidate(image,state['image'])
     source_key=server_identity(snapshot)
     owner=secrets.token_hex(16)
@@ -182,6 +183,8 @@ def rehearse(snapshot,image,confirm_ip,disposable):
             require(count>0,'CandidateDatabaseMissing')
             return {'status':'candidate_rehearsal_passed','previous_image':state['image'],
                     'candidate_image':image,'ip':confirm_ip,'database_checks':count,
+                    'source_ciphertext_sha256':receipt['ciphertext_sha256'],
+                    'source_inventory_sha256':receipt['inventory_sha256'],
                     'production_changed':False,'upgrade_applied':False}
         finally:
             # Discover an ambiguously created candidate only by its unique
