@@ -1351,11 +1351,16 @@ test('developer sees delete controls only for eligible records',()=>{
   const node={id:'srv',name:'Test WG',protocol:'wg',profile:'wgdashboard',
     health:'unknown',checked_at:0,location:'',capacity:0,occupied:0,
     bound_subscriptions:0,state:'disabled',version:1,
+    can_delete:true,delete_blocker:null,
     schedule_expiry:false,panel_timezone:null};
   const server=page.run("role='owner';serverCard("+JSON.stringify(node)+")");
   assert.match(server,/data-server-delete="srv"/);
-  const used=page.run("role='owner';serverCard("+JSON.stringify({...node,bound_subscriptions:1})+")");
+  const used=page.run("role='owner';serverCard("+JSON.stringify({...node,bound_subscriptions:1,can_delete:false,delete_blocker:'Исторические подписки'})+")");
   assert.doesNotMatch(used,/data-server-delete=/);
+  assert.match(used,/Исторические подписки/);
+  const fleet=page.run("role='owner';serverCard("+JSON.stringify({...node,can_delete:false,delete_blocker:'Парк WireGuard'})+")");
+  assert.doesNotMatch(fleet,/data-server-delete=/);
+  assert.match(fleet,/Парк WireGuard/);
 });
 
 test('light admin theme does not target public storefront',()=>{
