@@ -200,7 +200,7 @@ class Staging:
                      'order_history_state','order_milestones','bot_menu_settings','wgdashboard_keys',
                      'wgdashboard_expirations','hysteria2_credentials','tuic_credentials','update_checker',
                      'cabinet_vpn_limits','cabinet_vpn_notices','cabinet_vpn_invoices',
-                     'vpn_access_changes','vpn_renewal_choices','wg_client_platform','wg_observed_peers','wg_peer_owners','wg_daily_usage',
+                     'wg_reset_batches','vpn_access_changes','vpn_renewal_choices','wg_client_platform','wg_observed_peers','wg_peer_owners','wg_daily_usage',
                      'flow_wireguard_versions','flow_wireguard_links',
                      'flow_wireguard_device_versions','flow_wireguard_device_links',
                      'flow_wireguard_v2_versions','flow_wireguard_device_v2_versions','flow_wireguard_v3_versions','flow_wireguard_device_v3_versions',
@@ -208,7 +208,7 @@ class Staging:
         allowed_new|=WG_FLEET_NEW_TABLES
         added=sorted(set(new)-set(old))
         check_new_wg_fleet_tables(current,added)
-        for table in ('cabinet_vpn_limits','cabinet_vpn_notices','cabinet_vpn_invoices','vpn_access_changes','vpn_renewal_choices','wg_client_platform','wg_observed_peers','wg_peer_owners','wg_daily_usage'):
+        for table in ('cabinet_vpn_limits','cabinet_vpn_notices','cabinet_vpn_invoices','wg_reset_batches','vpn_access_changes','vpn_renewal_choices','wg_client_platform','wg_observed_peers','wg_peer_owners','wg_daily_usage'):
             check(table not in added or current['counts'].get(table)==0,
                   'Unexpected VPN change or notification during migration')
         for table in ('flow_wireguard_device_links','flow_wireguard_device_versions'):
