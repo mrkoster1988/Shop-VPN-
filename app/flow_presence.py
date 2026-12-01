@@ -82,21 +82,33 @@ def metrics(peer, sampled_at):
             'sent': byte_count('total_receive', 'cumu_receive')}
 
 
+# Both cabinet projections use the same fulfilled orders. A past order is
+# descriptive history and never changes the entitlement in subscriptions.
+TARIFF_SQL = """(SELECT CASE WHEN o.kind='trial' AND o.plan='trial' AND o.plan_name='Пробный доступ'
+                         THEN 'Пробник' ELSE COALESCE(NULLIF(TRIM(o.plan_name),''),p.name) END
+             FROM orders o LEFT JOIN plans p ON p.id=o.plan
+             WHERE o.user_id=s.user_id AND o.protocol=s.protocol AND o.status='active'
+             AND o.kind NOT IN ('referral','free_renewal')
+             ORDER BY o.target_expires DESC,o.created DESC,o.id DESC LIMIT 1)"""
+LAST_ORDER_EXPIRY_SQL = """(SELECT o.target_expires FROM orders o
+    WHERE o.user_id=s.user_id AND o.protocol=s.protocol AND o.status='active' AND o.target_expires>0
+    ORDER BY o.created DESC,o.id DESC LIMIT 1)"""
+
+
+GRANT_TERM_SQL = """(SELECT g.target_expires FROM flow_auto_grants g
+    WHERE g.subscription_id=s.id AND g.target_expires>0)"""
+
+
 async def snapshot(maintenance=False):
     from . import cabinet_notices, wg_activity
     global _cached, _until
     async with _lock:
         if not maintenance and _cached is not None and time.monotonic()<_until:return _cached
         now=int(time.time())
-        subscriptions=all_rows("""SELECT s.*,u.telegram_id,b.mtproxy_uuid,x.request_id,x.days,x.before_expires,x.target_expires,n.kind AS notice_kind,n.payload AS notice_payload,n.created AS notice_created,n.outcome AS notice_outcome,n.delivered AS notice_finished,c.version AS renewal_version,c.assigned_name,rp.name AS renewal_name,rp.id AS renewal_plan_id,
+        subscriptions=all_rows(f"""SELECT s.*,u.telegram_id,b.mtproxy_uuid,x.request_id,x.days,x.before_expires,x.target_expires,n.kind AS notice_kind,n.payload AS notice_payload,n.created AS notice_created,n.outcome AS notice_outcome,n.delivered AS notice_finished,c.version AS renewal_version,c.assigned_name,rp.name AS renewal_name,rp.id AS renewal_plan_id,
             EXISTS(SELECT 1 FROM flow_auto_grants g WHERE g.subscription_id=s.id
                    AND g.state IN ('pending','expired')) AS first_grant_waiting,
-            (SELECT CASE WHEN o.kind='trial' AND o.plan='trial' AND o.plan_name='Пробный доступ'
-                         THEN 'Пробник' ELSE COALESCE(NULLIF(TRIM(o.plan_name),''),p.name) END
-             FROM orders o LEFT JOIN plans p ON p.id=o.plan
-             WHERE o.user_id=s.user_id AND o.protocol=s.protocol AND o.status='active'
-             AND o.kind NOT IN ('referral','free_renewal')
-             ORDER BY o.target_expires DESC,o.created DESC,o.id DESC LIMIT 1) AS tariff
+            {LAST_ORDER_EXPIRY_SQL} AS last_order_expires_at, {GRANT_TERM_SQL} AS grant_expires_at, {TARIFF_SQL} AS tariff
             FROM subscriptions s JOIN users u ON u.id=s.user_id LEFT JOIN flow_bridge_identities b ON b.shop_user_id=u.id
             LEFT JOIN cabinet_vpn_notices n ON n.id=(SELECT id FROM cabinet_vpn_notices
                 WHERE subscription_id=s.id AND user_id=s.user_id AND kind IN ('premium','renewal_plan') ORDER BY id DESC LIMIT 1)
@@ -110,6 +122,8 @@ async def snapshot(maintenance=False):
         changes={r['subscription_id']:r for r in all_rows('SELECT * FROM vpn_access_changes WHERE applied IS NULL')}
         revoked={r['subscription_id']:r['revoked_at'] for r in all_rows('SELECT subscription_id,revoked_at FROM admin_subscription_revocations')}
         with db() as conn:
+            detached = {sid for sid in {sub['server_id'] for sub in subscriptions}
+                        if servers.detached_server(sid, conn)}
             platform_observations = wg_client_platform.current(conn,now)
             notices_enabled=runtime_settings.read(conn,'notifications')['order_ready_enabled']
         latest_endpoint = {}
@@ -120,6 +134,10 @@ async def snapshot(maintenance=False):
             row={'state':state,'expires_at':sub['expires'] or None,'subscription_id':sid,'device_limit':sub['device_limit'],
                  'online':None,'last_seen':None,'received':None,'sent':None,'activity_known':False,
                  'legacy_reminder':bool(sub['reminder']),'expected':0,'observed':0,'has_recent':False}
+            row['last_order_expires_at'] = sub['last_order_expires_at']
+            row['grant_expires_at'] = sub['grant_expires_at']
+            row['primary_ready'] = (state == 'active' and sub['primary_key_state'] == 'active'
+                                    and bool(sub['secret']) and sub['server_id'] not in detached)
             row.update(renewal_version=sub['renewal_version'] or 0,renewal_name=sub['renewal_name'],renewal_plan_id=sub['renewal_plan_id'])
             if sub['notice_kind']:
                 # Older terminal rows did not distinguish delivery from a blocked chat.

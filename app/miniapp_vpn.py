@@ -62,6 +62,20 @@ def router_for(purchase_model, purchase, order_status):
     def reply(value):
         return JSONResponse(value,headers={'Cache-Control':'private, no-store'})
 
+    @router.post('/connection')
+    async def connection(identity: Identity, request: Request):
+        from . import flow_wireguard
+        user = await account('connection', identity, request)
+        ready = next((sub for sub in flow_wireguard.discover(user['id'])['subscriptions']
+                      if sub['ready']), None)
+        if ready:
+            feed = flow_wireguard.feed_for_owned_subscription(user['id'], ready['subscription_id'])
+            if feed['state'] == 'active':
+                for profile in feed['profiles']:
+                    if profile['id'] == 'primary' and profile['protocol'] == 'wireguard':
+                        return reply({'config': profile['config'], 'expires_at': feed['expires_at']})
+        raise HTTPException(409, 'vpn_connection_not_ready')
+
     @router.post('/gift')
     async def gift(data: Gift, request: Request):
         from . import service, premium

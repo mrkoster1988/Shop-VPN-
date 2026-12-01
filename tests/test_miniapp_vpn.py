@@ -73,3 +73,33 @@ def test_rank_gifts_stack_on_account_and_retry_once(client,monkeypatch):
     execute("UPDATE subscriptions SET expires=?,state='expired'",(start-86400,))
     assert claim(third,30).json()['expires']<=int(time.time())+30*86400
     assert len(calls)==3
+
+
+def test_personal_connection_checks_owner_and_expiry(client,monkeypatch):
+    from test_flow_wireguard import _seed, _VALID
+    secret = 'ab' * 32
+    monkeypatch.setenv('FLOW_SHOP_BRIDGE_SECRET', secret)
+    monkeypatch.setattr(config, 'PUBLIC_URL', 'https://shop.pushok.shop')
+    monkeypatch.setattr(config, 'SECURE_COOKIE', True)
+    owner = {'subject': str(uuid4()), 'telegram_id': 12345}
+    other = {'subject': str(uuid4()), 'telegram_id': 54321}
+
+    def request(identity):
+        raw = json.dumps({**identity, 'nonce': str(uuid4())}).encode()
+        stamp = str(int(time.time()))
+        signature = hmac.digest(bytes.fromhex(secret), miniapp_vpn.DOMAIN + stamp.encode() + b':connection:' + raw, 'sha256')
+        return client.post('/api/flow/miniapp-vpn/connection', content=raw, headers={
+            'Content-Type': 'application/json', 'X-Pushok-Management': stamp + ':' + signature.hex()})
+
+    assert request(owner).status_code == 409
+    assert one('SELECT count(*) AS n FROM subscriptions')['n'] == 0
+    uid = one('SELECT id FROM users WHERE telegram_id=?',(owner['telegram_id'],))['id']
+    end = int(time.time()) + 3600
+    _seed(uid, 'personal-connection', end)
+    assert request(other).status_code == 409
+    result = request(owner)
+    assert result.json() == {'config': _VALID, 'expires_at': end}
+    assert 'no-store' in result.headers['cache-control']
+    assert request({**other,'telegram_id':owner['telegram_id']}).status_code == 409
+    execute("UPDATE subscriptions SET expires=0 WHERE id='personal-connection'")
+    assert request(owner).status_code == 409

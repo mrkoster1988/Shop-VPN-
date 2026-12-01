@@ -827,7 +827,10 @@ async def logout(request: Request):
 
 @app.get('/api/me')
 async def me(user=Depends(current_user)):
-    subs = all_rows('SELECT s.id,s.protocol,s.expires,s.state,s.device_limit,s.primary_key_state,s.access_source,(s.rotation_error IS NOT NULL) AS primary_retrying,coalesce(l.enabled,0) AS link_enabled,coalesce(l.follow_rotation,0) AS link_follows_rotation FROM subscriptions s LEFT JOIN subscription_links l ON l.subscription_id=s.id WHERE s.user_id=?', (user['id'],))
+    from .flow_presence import GRANT_TERM_SQL, LAST_ORDER_EXPIRY_SQL, TARIFF_SQL
+    subs = all_rows(f'''SELECT s.id,s.protocol,s.expires,s.state,s.device_limit,s.primary_key_state,s.access_source,
+        COALESCE(c.assigned_name,{TARIFF_SQL}) AS tariff_name,
+        {LAST_ORDER_EXPIRY_SQL} AS last_order_expires_at, {GRANT_TERM_SQL} AS grant_expires_at, (s.secret IS NOT NULL) AS has_profile,(s.rotation_error IS NOT NULL) AS primary_retrying,coalesce(l.enabled,0) AS link_enabled,coalesce(l.follow_rotation,0) AS link_follows_rotation FROM subscriptions s LEFT JOIN subscription_links l ON l.subscription_id=s.id LEFT JOIN vpn_renewal_choices c ON c.subscription_id=s.id WHERE s.user_id=?''', (user['id'],))
     orders = all_rows('SELECT id,protocol,plan,plan_name,days,amount,currency,method,status,created,payment_url,attempts,device_limit,kind,base_amount,discount,promo_code,promo_percent FROM orders WHERE user_id=? ORDER BY created DESC LIMIT 50', (user['id'],))
     with db() as conn:
         if wg_fleet_management.fleet.enabled(conn):
