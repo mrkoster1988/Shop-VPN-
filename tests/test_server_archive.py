@@ -77,3 +77,27 @@ def test_expired_on_detached_node_is_reported_as_expired_to_flow(client):
     assert feed['state']=='expired' and feed['profiles']==[]
     d=flow_wireguard_devices.feed_for_user(1,'8b300651-e466-466b-9140-eac2296b6b63')
     assert d['state']=='expired' and d['profiles']==[]
+
+
+def test_empty_disabled_wireguard_with_registered_observer_must_be_archived(client):
+    from app.db import db
+    from test_wg_fleet import node
+    node('observed')
+    with db() as conn:
+        conn.execute("UPDATE servers SET state='disabled' WHERE id='observed'")
+    record=next(x for x in client.get('/api/admin/servers',headers=auth()).json()['servers']
+                if x['id']=='observed')
+    assert record['bound_subscriptions']==0
+    assert record['can_delete'] is False
+    assert 'парк' in record['delete_blocker'].lower() or 'wireguard' in record['delete_blocker'].lower()
+    response=client.delete('/api/admin/servers/observed',headers=auth())
+    assert response.status_code==409
+    assert one("SELECT id FROM servers WHERE id='observed'") is not None
+    archived=toggle_observed(client,record['version'],True)
+    assert archived.status_code==200
+
+
+def toggle_observed(client, version, hidden):
+    return client.put('/api/admin/servers/observed/visibility',
+        headers=auth(), json={'version':version,'hidden':hidden,
+            'confirmation':'ARCHIVE_SERVER' if hidden else 'RESTORE_SERVER'})
