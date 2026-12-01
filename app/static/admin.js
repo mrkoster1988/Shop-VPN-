@@ -1676,6 +1676,7 @@ function serverCard(server) {
       <p>Подключение отключено. Адрес панели и API-токен удалены из Shop.</p>
       <p class="muted">Привязанные подписки сохранены: ${Number(server.bound_subscriptions)||0}. Ранее выданные ключи на самом VPS автоматически не отозваны.</p>
       <p class="muted">Для подключения заново создайте новый сервер с новыми настройками.</p>
+      <p class="muted">Физическое удаление недоступно: ${esc(server.delete_blocker||'исторические данные должны сохраниться')}.</p>
       ${serverArchiveButton(server)}</article>`;
   }
   const health = server.health === 'ok' ? 'API доступен' : server.health === 'error' ? 'Ошибка API' : 'Ещё не проверен';
@@ -1683,8 +1684,10 @@ function serverCard(server) {
   return `<form class="plan-editor" data-server="${esc(server.id)}" data-version="${server.version}"><h3>${esc(server.name)}</h3><p>${esc(protocolLabel(server.protocol))} · ${esc(serverProfileLabel[server.profile] || server.profile)} · ${health}</p><p>Проверка: ${esc(dateTime(server.checked_at))}</p><p class="muted">🔒 Профиль подключения сохранён в Shop. API-адрес и секреты намеренно не отображаются; это не подтверждение доступности сервера.</p><p>Занято: ${server.occupied} · Всего привязано: ${server.bound_subscriptions}</p><label>Название<input name="name" value="${esc(server.name)}" maxlength="80" required></label><label>Локация<input name="location" value="${esc(server.location)}" maxlength="80"></label><label>Лимит занятых подписок (0 — без лимита)<input name="capacity" type="number" min="0" max="1000000" value="${server.capacity}" required></label><label>Режим<select name="state">${Object.entries(serverState).map(([id,label])=>`<option value="${id}" ${server.state===id?'selected':''}>${label}</option>`).join('')}</select></label>${panelExpiry}<button type="submit" class="small">Сохранить настройки сервера</button><button type="button" class="small secondary" data-server-check="${esc(server.id)}">Проверить API</button><button type="button" class="text-link" data-server-edit="${esc(server.id)}">Профиль подключения</button><button type="button" class="text-link" data-server-credentials="${esc(server.id)}">Обновить доступ</button>
     ${role==='owner' && server.protocol==='wg' && server.profile==='wgdashboard'
       ? '<button type="button" class="danger-action" data-server-disconnect="'+esc(server.id)+'">Отключить и очистить подключение</button>' : ''}
-    ${role==='owner' && server.state==='disabled' && !server.bound_subscriptions
+    ${role==='owner' && server.state==='disabled' && server.can_delete === true
       ? '<button type="button" class="danger-action" data-server-delete="'+esc(server.id)+'">Удалить пустой сервер</button>' : ''}
+    ${role==='owner' && server.state==='disabled' && server.can_delete!==true
+      ? '<p class="muted">Физическое удаление недоступно: '+esc(server.delete_blocker||'связанные данные и ключи требуют сохранения')+'.</p>' : ''}
     ${serverArchiveButton(server)}
     </form>`;
 }
