@@ -37,8 +37,13 @@ def test_trial_tariff_display_preserves_saved_orders_and_custom_names(
                    VALUES ('trial-label-order',?,'wg',?,?,1,0,1,'active',?)""",(user['id'],plan,name,kind))
     if assigned:
         execute('INSERT INTO vpn_renewal_choices VALUES (?,NULL,1,?,?,NULL)',(sid,str(uuid4()),assigned))
+    execute("UPDATE orders SET target_expires=1800000000 WHERE user_id=? AND protocol='wg'",(user['id'],))
     monkeypatch.setattr(flow_presence,'_until',0)
     snapshot=asyncio.run(flow_presence.snapshot())
+    source_row=snapshot['accounts'][subject]
+    assert source_row['last_order_expires_at'] == (1800000000 if plan else None)
+    assert source_row['expires_at'] != 1800000000
+
     assert snapshot['accounts'][subject]['tariff_name']==expected
     if plan:
         assert one("SELECT plan_name FROM orders WHERE id='trial-label-order'")['plan_name']==name

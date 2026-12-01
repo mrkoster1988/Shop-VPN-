@@ -263,7 +263,13 @@ function renderAccount() {
   const expanded=new Set(Array.from($('subscriptions').querySelectorAll?.('details[data-subscription-options][open]')||[],el=>el.dataset.subscriptionOptions));
   $('subscriptions').innerHTML = me.subscriptions.length ? me.subscriptions.map(s => {
     const active = s.state === 'active' && s.expires*1000 > Date.now();
-    const primaryReady=active && (s.primary_key_state || 'active')==='active';
+    const termDate=ts=>new Date(ts*1000).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',dateStyle:'short',timeStyle:'short'})+' мск';
+    const term=s.state==='pending'?'Подключение готовится':s.state==='revoked'?'Доступ отозван':active&&s.expires===253402214400?'Premium · бессрочно':
+      s.expires>0?(active?'Доступ до ':'Срок закончился ')+termDate(s.expires):
+      s.last_order_expires_at?'По последнему заказу до '+termDate(s.last_order_expires_at):
+      s.grant_expires_at?'По записи автовыдачи до '+termDate(s.grant_expires_at):'Дата окончания не сохранена';
+    const tariff=s.tariff_name||(s.access_source==='trial'?'Пробник':'');
+    const primaryReady=active && s.has_profile!==0 && (s.primary_key_state || 'active')==='active';
     const accessLabel=active?'Активно':s.state==='pending'?'Готовится':s.state==='revoked'?'Отозвано':'Истекло';
     const stateClass=active?'active':s.state==='pending'?'pending':'canceled';
     const configure=primaryReady?'<button type="button" class="small" data-config="'+esc(s.id)+'">Настроить подключение ↗</button>':'';
@@ -276,8 +282,8 @@ function renderAccount() {
     ].filter(Boolean);
     const renewal=s.state!=='pending'?'<button type="button" class="small secondary" data-renew="'+esc(s.protocol)+'">'+(active?'Продлить подписку':'Возобновить подписку')+'</button>':'';
     return '<article class="subscription"><div class="subscription-top"><h3>'+esc(protocolName(s.protocol))+'</h3><span class="status '+stateClass+'">'+accessLabel+'</span></div>'+
-      (s.access_source==='trial'?'<p class="subscription-kind">Пробник</p>':'')+
-      '<p class="subscription-expiry">'+(active?(s.expires===253402214400?'Premium · бессрочно':'Доступ до '+date(s.expires)):s.state==='pending'?'Подключение готовится':s.state==='revoked'?'Доступ отозван':'Подписка закончилась')+'</p><p>'+esc(profileAllowance(s.device_limit ?? 4,s.unlimited_devices))+'</p>'+
+      (tariff?'<p class="subscription-kind">'+esc(tariff)+'</p>':'')+
+      '<p class="subscription-expiry">'+esc(term)+'</p><p>'+esc(profileAllowance(s.device_limit ?? 4,s.unlimited_devices))+'</p>'+
       (s.primary_key_state==='rotating'?'<p>Меняем основной ключ'+(s.primary_retrying?' · повторим после ошибки':'')+'. Дополнительные профили не меняются.</p>':'')+
       '<div class="subscription-primary">'+flow+configure+renewal+'</div>'+
       (options.length?'<details class="subscription-options" data-subscription-options="'+esc(s.id)+'"'+(expanded.has(s.id)?' open':'')+'><summary>Управление подключением</summary><div class="actions">'+options.join('')+'</div></details>':'')+'</article>';
