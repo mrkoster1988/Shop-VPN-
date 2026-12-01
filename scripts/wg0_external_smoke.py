@@ -9,6 +9,7 @@ encrypted UDP socket retains an internet route, while all probe traffic
 remains inside the independent test namespace. No secrets are printed.
 """
 import argparse
+from contextlib import contextmanager
 import base64
 import ipaddress
 import json
@@ -233,11 +234,8 @@ def existing_peer():
     return parsed
 
 
-def smoke():
-    destination = preflight()
-    peer = existing_peer()
-    namespace = "pwgsm-" + secrets.token_hex(5)
-    iface = "pwgsm" + secrets.token_hex(4)
+@contextmanager
+def isolated_peer(peer, namespace, iface):
     created_namespace = False
     created_link = False
     try:
@@ -262,6 +260,29 @@ def smoke():
         command(["ip", "-n", namespace, "link", "set", iface, "mtu", "1420", "up"])
         command(["ip", "-n", namespace, "link", "set", "lo", "up"])
         command(["ip", "-n", namespace, "route", "add", "default", "dev", iface])
+        yield
+    finally:
+        cleanup_failed = False
+        if created_link:
+            try:
+                command(["ip", "link", "delete", iface], timeout=8)
+            except SmokeFailure:
+                cleanup_failed = True
+        if created_namespace:
+            try:
+                command(["ip", "netns", "delete", namespace], timeout=8)
+            except SmokeFailure:
+                cleanup_failed = True
+        if cleanup_failed:
+            raise SmokeFailure("isolated_namespace_cleanup_unconfirmed")
+
+
+def smoke():
+    destination = preflight()
+    peer = existing_peer()
+    namespace = "pwgsm-" + secrets.token_hex(5)
+    iface = "pwgsm" + secrets.token_hex(4)
+    with isolated_peer(peer, namespace, iface):
         route = command(["ip", "-n", namespace, "route", "get", destination])
         if not re.search(r"\bdev\s+" + re.escape(iface) + r"\b", route):
             raise SmokeFailure("isolated_route_unavailable")
@@ -290,20 +311,6 @@ def smoke():
                 "handshake_age_seconds": age, "received_bytes": received,
                 "sent_bytes": sent, "dns": "ok", "https": "ok",
                 "public_exit_ip": probe["exit_ip"], "isolated_namespace": True}
-    finally:
-        cleanup_failed = False
-        if created_link:
-            try:
-                command(["ip", "link", "delete", iface], timeout=8)
-            except SmokeFailure:
-                cleanup_failed = True
-        if created_namespace:
-            try:
-                command(["ip", "netns", "delete", namespace], timeout=8)
-            except SmokeFailure:
-                cleanup_failed = True
-        if cleanup_failed:
-            raise SmokeFailure("isolated_namespace_cleanup_unconfirmed")
 
 
 def main(argv=None):
