@@ -279,6 +279,7 @@ def public(row):
         result['schedule_expiry'] = bool(profile.get('schedule_expiry', False))
         result['panel_timezone'] = profile.get('panel_timezone')
     result.setdefault('connection_detached', False)
+    result['admin_hidden'] = bool(row.get('admin_hidden', 0))
     result['bound_subscriptions'] = row.get('bound_subscriptions', 0)
     result['occupied'] = row.get('occupied', 0)
     return result
@@ -288,8 +289,40 @@ def list_servers():
     now = int(time.time())
     return [public(row) for row in all_rows("""SELECT v.*,
         (SELECT count(*) FROM subscriptions s WHERE s.server_id=v.id) AS bound_subscriptions,
-        (SELECT count(*) FROM subscriptions s WHERE s.server_id=v.id AND (s.state='pending' OR (s.state='active' AND s.expires>?))) AS occupied
+        (SELECT count(*) FROM subscriptions s WHERE s.server_id=v.id AND (s.state='pending' OR (s.state='active' AND s.expires>?))) AS occupied,
+        COALESCE((SELECT CASE WHEN c.action='owner_hidden' THEN 1 ELSE 0 END
+            FROM server_changes c WHERE c.server_id=v.id
+            AND c.action IN ('owner_hidden','owner_unhidden')
+            ORDER BY c.id DESC LIMIT 1),0) AS admin_hidden
         FROM servers v ORDER BY v.created,v.id""", (now,))]
+
+
+def owner_set_visibility(sid: str, *, version: int, hidden: bool) -> dict:
+    """Archive only the admin-list presentation; never delete peer/ledger data.
+
+    The server_changes ledger already exists on every supported Shop version.
+    No new tables, remote actions, active-server moves or hidden wireguard
+    routing are introduced. A hidden server remains visible in fleet recovery.
+    """
+    with db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        row = conn.execute('SELECT id,state,version FROM servers WHERE id=?', (sid,)).fetchone()
+        if not row:
+            raise HTTPException(404, 'Сервер не найден')
+        if row['version'] != version:
+            raise HTTPException(409, 'Настройки сервера изменились. Обновите список.')
+        if hidden and row['state'] != 'disabled':
+            raise HTTPException(409, 'Можно скрыть только выключенный сервер.')
+        previous = conn.execute("""SELECT action FROM server_changes
+            WHERE server_id=? AND action IN ('owner_hidden','owner_unhidden')
+            ORDER BY id DESC LIMIT 1""", (sid,)).fetchone()
+        already_hidden = bool(previous and previous['action'] == 'owner_hidden')
+        if already_hidden != hidden:
+            conn.execute("""INSERT INTO server_changes(server_id,created,action,version)
+                VALUES (?,?,?,?)""",
+                (sid, int(time.time()), 'owner_hidden' if hidden else 'owner_unhidden', version))
+    return {'ok': True, 'hidden': hidden, 'history_preserved': True,
+            'remote_peers_revoked': False}
 
 
 def select(conn, protocol):
