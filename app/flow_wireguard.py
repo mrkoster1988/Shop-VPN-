@@ -35,9 +35,12 @@ def discover(user_id: int) -> dict:
                   and row['expires'] > now and bool(row['secret']))
         items.append({
             "subscription_id": row['id'],
-            "state": "revoked" if removed else "active" if active else "pending" if row['state'] == 'pending'
-                or row['primary_key_state'] == 'rotating' else
-                "revoked" if row['state'] == 'revoked' else "expired",
+            "state": "revoked" if row['state'] == 'revoked' else
+                "expired" if row['state'] == 'expired' or
+                    (row['state'] == 'active' and row['expires'] <= now) else
+                "revoked" if removed else "active" if active else "pending" if
+                    row['state'] == 'pending' or row['primary_key_state'] == 'rotating' else
+                "expired",
             "expires_at": max(1, int(row['expires'])),
             "ready": active,
             "access_source": row['access_source'],
@@ -58,8 +61,11 @@ def _feed_locked(conn, user_id: int, subscription_id: str, *, version=1, request
     """, (user_id, subscription_id)).fetchone()
     if row is None or row['protocol'] != 'wg':
         raise HTTPException(404, 'Подписка не найдена')
-    if servers.detached_server(row['server_id'], conn):
-        # Withdraw the connection from Flow, not the paid entitlement in DB.
+    if row['state'] == 'expired' or (row['state'] == 'active' and row['expires'] <= now):
+        # An owner-expired entitlement stays expired even on a disconnected node.
+        state, profiles = 'expired', []
+    elif servers.detached_server(row['server_id'], conn):
+        # Withdraw only still-entitled connections, not an already expired term.
         state, profiles = 'revoked', []
     elif row['state'] == 'pending' or row['primary_key_state'] == 'rotating':
         raise HTTPException(409, 'Подключение ещё готовится')
