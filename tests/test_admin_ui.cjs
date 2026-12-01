@@ -204,6 +204,41 @@ test('registry renders untested API honestly and escapes server names', async ()
   assert.ok(!markup.includes('<img') && !markup.includes('API доступен'));
 });
 
+test('disabled disconnected servers remain recoverable in the archive', async () => {
+  const page=adminPage();
+  const old=uiServer({state:'disabled',protocol:'wg',profile:'disconnected',
+    connection_detached:true,admin_hidden:true,bound_subscriptions:16,occupied:0});
+  page.run("role='owner'");
+  const request=page.run('refreshServers()');
+  page.reply({servers:[old],unassigned_subscriptions:0});await request;
+  assert.equal(page.element('server-list').innerHTML,'');
+  assert.match(page.element('servers-archive-state').textContent,/В архиве: 1/);
+  page.element('servers-show-archived').checked=true;
+  page.run("renderServerList()");
+  assert.match(page.element('server-list').innerHTML,/Вернуть сервер из архива/);
+  assert.match(page.element('server-list').innerHTML,/Привязанные подписки сохранены: 16/);
+  assert.doesNotMatch(page.element('server-list').innerHTML,/data-server-delete=/);
+});
+
+test('owner can archive disabled bound server through versioned owner endpoint',async()=>{
+  const page=adminPage(),old=uiServer({state:'disabled',protocol:'wg',
+    profile:'disconnected',connection_detached:true,admin_hidden:false,
+    bound_subscriptions:16,occupied:0,version:4});
+  page.run('role="owner";confirm=()=>true;serverCache='+JSON.stringify([old]));
+  const click=page.run(`$('server-list').onclick({target:{
+    closest(sel){return sel==='[data-server-visibility]' ?
+      {dataset:{serverVisibility:'node-a'},disabled:false}:null;}
+  }})`);
+  assert.equal(page.requests[0],'/shop/api/admin/servers/node-a/visibility');
+  assert.deepEqual(page.bodies[0],{version:4,hidden:true,confirmation:'ARCHIVE_SERVER'});
+  page.reply({ok:true,hidden:true,history_preserved:true,remote_peers_revoked:false});
+  await new Promise(setImmediate);
+  page.replyAt(1,{servers:[{...old,admin_hidden:true}],unassigned_subscriptions:0});
+  await click;
+  assert.match(page.element('servers-notice').textContent,/скрыт из рабочего списка/);
+  assert.match(page.element('servers-archive-state').textContent,/В архиве: 1/);
+});
+
 test('editing server metadata preserves connection credentials without sending a profile', async () => {
   class Fields { constructor(form){this.fields=form.fields;} get(name){return this.fields[name];} }
   const page=adminPage({FormData:Fields});
@@ -1316,11 +1351,16 @@ test('developer sees delete controls only for eligible records',()=>{
   const node={id:'srv',name:'Test WG',protocol:'wg',profile:'wgdashboard',
     health:'unknown',checked_at:0,location:'',capacity:0,occupied:0,
     bound_subscriptions:0,state:'disabled',version:1,
+    can_delete:true,delete_blocker:null,
     schedule_expiry:false,panel_timezone:null};
   const server=page.run("role='owner';serverCard("+JSON.stringify(node)+")");
   assert.match(server,/data-server-delete="srv"/);
-  const used=page.run("role='owner';serverCard("+JSON.stringify({...node,bound_subscriptions:1})+")");
+  const used=page.run("role='owner';serverCard("+JSON.stringify({...node,bound_subscriptions:1,can_delete:false,delete_blocker:'Исторические подписки'})+")");
   assert.doesNotMatch(used,/data-server-delete=/);
+  assert.match(used,/Исторические подписки/);
+  const fleet=page.run("role='owner';serverCard("+JSON.stringify({...node,can_delete:false,delete_blocker:'Парк WireGuard'})+")");
+  assert.doesNotMatch(fleet,/data-server-delete=/);
+  assert.match(fleet,/Парк WireGuard/);
 });
 
 test('light admin theme does not target public storefront',()=>{

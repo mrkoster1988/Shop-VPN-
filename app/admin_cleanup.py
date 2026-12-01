@@ -304,27 +304,43 @@ def delete_unused_plan(plan_id: str):
     return {'ok': True, 'status': 'deleted'}
 
 
+def server_delete_blocker(conn, sid: str):
+    """Explain why a server cannot be physically purged without losing history."""
+    row = conn.execute('SELECT state FROM servers WHERE id=?', (sid,)).fetchone()
+    if not row:
+        return 'Сервер не найден.'
+    if row['state'] != 'disabled':
+        return 'Сначала выключите сервер.'
+    if conn.execute('SELECT 1 FROM subscriptions WHERE server_id=?', (sid,)).fetchone():
+        return 'К серверу привязаны исторические подписки. Скрывайте его в архиве.'
+    for table in ('wgdashboard_keys','wgdashboard_expirations',
+                  'tuic_credentials','hysteria2_credentials'):
+        if conn.execute('SELECT 1 FROM '+table+' WHERE server_id=?', (sid,)).fetchone():
+            return 'На сервере учтены ключи или задания. Подтвердите отзыв и используйте архив.'
+    # A WG fleet node's permanent serial / DNS identity must never be reused.
+    # An observer or an in-progress migration also prevents physical deletion.
+    for table in ('wg_fleet_nodes','wg_fleet_probes','wg_fleet_placements'):
+        if conn.execute('SELECT 1 FROM '+table+' WHERE server_id=?', (sid,)).fetchone():
+            return 'Сервер связан с парком WireGuard. Используйте архив вместо удаления.'
+    if conn.execute('SELECT 1 FROM wg_fleet_operations WHERE source_server_id=?', (sid,)).fetchone():
+        return 'На сервере сохранена операция переноса. Используйте архив.'
+    return None
+
+
 def delete_unused_server(sid: str):
-    """Only an empty, disabled server may be removed from the registry."""
+    """Only an actually empty disabled server may be physically deleted."""
     with db() as conn:
         conn.execute('BEGIN IMMEDIATE')
-        row = conn.execute('SELECT id,state FROM servers WHERE id=?', (sid,)).fetchone()
-        if not row:
+        if conn.execute('SELECT 1 FROM servers WHERE id=?',(sid,)).fetchone() is None:
             raise HTTPException(404, 'Сервер не найден')
-        if row['state'] != 'disabled':
-            raise HTTPException(409, 'Сначала выключите сервер.')
-        if conn.execute('SELECT 1 FROM subscriptions WHERE server_id=?', (sid,)).fetchone():
-            raise HTTPException(409, 'К серверу привязаны подписки. Сначала разберите их.')
-        for table in ('wgdashboard_keys','wgdashboard_expirations',
-                      'tuic_credentials','hysteria2_credentials'):
-            if conn.execute('SELECT 1 FROM '+table+' WHERE server_id=?', (sid,)).fetchone():
-                raise HTTPException(409, 'В сервере хранятся ключи или задания. '
-                                    'Нужно проверить их отзыв.')
+        reason = server_delete_blocker(conn, sid)
+        if reason is not None:
+            raise HTTPException(409, reason)
         conn.execute('DELETE FROM server_changes WHERE server_id=?', (sid,))
         conn.execute('DELETE FROM server_probe_history WHERE server_id=?', (sid,))
         conn.execute('DELETE FROM server_routing_nodes WHERE server_id=?', (sid,))
         try:
             conn.execute('DELETE FROM servers WHERE id=?', (sid,))
         except sqlite3.IntegrityError:
-            raise HTTPException(409, 'Сервер связан с другими данными.') from None
+            raise HTTPException(409, 'Сервер связан с другими данными. Используйте архив.') from None
     return {'ok': True, 'status': 'deleted'}

@@ -1664,30 +1664,53 @@ $('orders-next').onclick = () => showOrders(ordersPage+1);
 
 const serverProfileLabel = {legacy_vless:'Legacy API', clients_vless:'Clients JSON API', clients_vmess:'3x-ui Clients JSON · VMess', sui_hysteria2:'S-UI apiv2 · Hysteria2', sui_tuic:'S-UI apiv2 · TUIC v5', remnawave_vless:'Remnawave v3 API', wireguard_agent:'Pushok WG-агент', wgdashboard:'WGDashboard'};
 const serverState = {active:'Принимать новых', draining:'Только продления', maintenance:'Обслуживание', disabled:'Выдача выключена'};
+function serverArchiveButton(server) {
+  if (role !== 'owner' || server.state !== 'disabled') return '';
+  const hidden = server.admin_hidden === true;
+  return '<button type="button" class="small secondary" data-server-visibility="'+esc(server.id)+'">'+
+    (hidden ? 'Вернуть сервер из архива' : 'Скрыть сервер из рабочего списка')+'</button>';
+}
 function serverCard(server) {
   if (server.connection_detached) {
     return `<article class="plan-editor"><h3>${esc(server.name)}</h3>
       <p>Подключение отключено. Адрес панели и API-токен удалены из Shop.</p>
       <p class="muted">Привязанные подписки сохранены: ${Number(server.bound_subscriptions)||0}. Ранее выданные ключи на самом VPS автоматически не отозваны.</p>
-      <p class="muted">Для подключения заново создайте новый сервер с новыми настройками.</p></article>`;
+      <p class="muted">Для подключения заново создайте новый сервер с новыми настройками.</p>
+      <p class="muted">Физическое удаление недоступно: ${esc(server.delete_blocker||'исторические данные должны сохраниться')}.</p>
+      ${serverArchiveButton(server)}</article>`;
   }
   const health = server.health === 'ok' ? 'API доступен' : server.health === 'error' ? 'Ошибка API' : 'Ещё не проверен';
   const panelExpiry = server.profile === 'wgdashboard' ? `<label><input name="schedule_expiry" type="checkbox" ${server.schedule_expiry?'checked':''}> Дублировать срок подписки заданием WGDashboard</label><label>Часовой пояс ОС панели<input name="panel_timezone" value="${esc(server.panel_timezone || 'Europe/Moscow')}" maxlength="100" placeholder="Europe/Moscow" required></label><p class="muted">Панель удалит peer по расписанию, даже если Shop временно выключен. Укажите часовой пояс самого сервера WGDashboard.</p>` : '';
   return `<form class="plan-editor" data-server="${esc(server.id)}" data-version="${server.version}"><h3>${esc(server.name)}</h3><p>${esc(protocolLabel(server.protocol))} · ${esc(serverProfileLabel[server.profile] || server.profile)} · ${health}</p><p>Проверка: ${esc(dateTime(server.checked_at))}</p><p class="muted">🔒 Профиль подключения сохранён в Shop. API-адрес и секреты намеренно не отображаются; это не подтверждение доступности сервера.</p><p>Занято: ${server.occupied} · Всего привязано: ${server.bound_subscriptions}</p><label>Название<input name="name" value="${esc(server.name)}" maxlength="80" required></label><label>Локация<input name="location" value="${esc(server.location)}" maxlength="80"></label><label>Лимит занятых подписок (0 — без лимита)<input name="capacity" type="number" min="0" max="1000000" value="${server.capacity}" required></label><label>Режим<select name="state">${Object.entries(serverState).map(([id,label])=>`<option value="${id}" ${server.state===id?'selected':''}>${label}</option>`).join('')}</select></label>${panelExpiry}<button type="submit" class="small">Сохранить настройки сервера</button><button type="button" class="small secondary" data-server-check="${esc(server.id)}">Проверить API</button><button type="button" class="text-link" data-server-edit="${esc(server.id)}">Профиль подключения</button><button type="button" class="text-link" data-server-credentials="${esc(server.id)}">Обновить доступ</button>
     ${role==='owner' && server.protocol==='wg' && server.profile==='wgdashboard'
       ? '<button type="button" class="danger-action" data-server-disconnect="'+esc(server.id)+'">Отключить и очистить подключение</button>' : ''}
-    ${role==='owner' && server.state==='disabled' && !server.bound_subscriptions
+    ${role==='owner' && server.state==='disabled' && server.can_delete === true
       ? '<button type="button" class="danger-action" data-server-delete="'+esc(server.id)+'">Удалить пустой сервер</button>' : ''}
+    ${role==='owner' && server.state==='disabled' && server.can_delete!==true
+      ? '<p class="muted">Физическое удаление недоступно: '+esc(server.delete_blocker||'связанные данные и ключи требуют сохранения')+'.</p>' : ''}
+    ${serverArchiveButton(server)}
     </form>`;
 }
 function showServerNotice(message) {
   const previous = String($('servers-notice').textContent || '').trim();
   $('servers-notice').textContent = message + (previous ? ' ' + previous : '');
 }
+function renderServerList() {
+  const all = Array.isArray(serverCache) ? serverCache : [];
+  const archived = all.filter(s => s.admin_hidden === true && s.state === 'disabled');
+  const show = $('servers-show-archived').checked;
+  const rows = show ? all : all.filter(s => !(s.admin_hidden === true && s.state === 'disabled'));
+  $('server-list').innerHTML = rows.map(s=>delegatedRole()?'<article class="admin-order"><h3>'+esc(s.name)+'</h3><p>'+esc(protocolLabel(s.protocol))+' · '+esc(serverState[s.state]||s.state)+'</p><p>API: '+esc(s.health)+' · Занято: '+esc(s.occupied)+' · Лимит: '+esc(s.capacity||'без лимита')+'</p><p>Проверено: '+esc(dateTime(s.checked_at))+'</p></article>':serverCard(s)).join('');
+  $('servers-archive-state').textContent = archived.length ?
+    'В архиве: '+archived.length+'. Архив скрывает карточку только в этом списке; подписки, ключи, история и переносы не удаляются.' :
+    'В архиве пока нет серверов.';
+  if (!rows.length && all.length) $('server-list').textContent = 'Рабочий список пуст. Включите «Показать архив», чтобы вернуть скрытый сервер.';
+}
+$('servers-show-archived').onchange = renderServerList;
 async function refreshServers() {
   const data = await api('servers');
   serverCache = data.servers;
-  $('server-list').innerHTML = data.servers.map(s=>delegatedRole()?'<article class="admin-order"><h3>'+esc(s.name)+'</h3><p>'+esc(protocolLabel(s.protocol))+' · '+esc(serverState[s.state]||s.state)+'</p><p>API: '+esc(s.health)+' · Занято: '+esc(s.occupied)+' · Лимит: '+esc(s.capacity||'без лимита')+'</p><p>Проверено: '+esc(dateTime(s.checked_at))+'</p></article>':serverCard(s)).join('');
+  renderServerList();
   $('servers-notice').textContent = data.unassigned_subscriptions ? 'Есть подписки без привязки: '+data.unassigned_subscriptions+'. Автоматический перенос запрещён; проверьте настройки миграции.' : data.servers.length ? '' : 'Добавьте первый сервер для продажи VPN.';
 }
 function setServerStep(step) {
@@ -1916,6 +1939,27 @@ $('server-list').onsubmit = async event => {
   }
 };
 $('server-list').onclick = async event => {
+  const visibility=event.target.closest('[data-server-visibility]');
+  if(visibility && role==='owner'){
+    const server=serverCache.find(s=>s.id===visibility.dataset.serverVisibility);
+    if(!server || server.state!=='disabled')return;
+    const hidden=server.admin_hidden!==true;
+    if(!confirm((hidden?'Скрыть ':'Вернуть из архива ') +server.name+
+        '? Это меняет только список серверов в админке. Подписки, прежние VPN-ключи и незавершённые переносы сохраняются.'))return;
+    visibility.disabled=true;
+    try{
+      await api('servers/'+encodeURIComponent(server.id)+'/visibility',{
+        method:'PUT',data:{version:server.version,hidden,
+          confirmation:hidden?'ARCHIVE_SERVER':'RESTORE_SERVER'}});
+      await refreshServers();
+      showServerNotice(hidden?'Сервер скрыт из рабочего списка. Откройте «Показать архив» для восстановления.':
+        'Сервер возвращён из архива.');
+    }catch(error){
+      $('servers-notice').textContent='❌ Изменить видимость сервера не удалось: '+error.message;
+      visibility.disabled=false;
+    }
+    return;
+  }
   const disconnect=event.target.closest('[data-server-disconnect]');
   if(disconnect && role==='owner'){
     const server=serverCache.find(s=>s.id===disconnect.dataset.serverDisconnect);

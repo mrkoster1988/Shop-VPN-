@@ -232,12 +232,12 @@ def test_probe_supports_shop_at_subdomain_root(root, monkeypatch):
         if path == "/health":
             return {"status": "ok"}
         if path == "/api/version":
-            return {"version": "v2.040"}
+            return {"version": "v2.041"}
         raise AssertionError("Unexpected internal path: " + path)
 
     monkeypatch.setattr(edge, "internal", synthetic_http)
     result = edge.probe(root)
-    assert result["runtime_version"] == "v2.040"
+    assert result["runtime_version"] == "v2.041"
     assert requested == ["/shop/health", "/health", "/api/version"]
 
 

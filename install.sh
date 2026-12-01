@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # A fixed release prevents downloading a moving main branch during installation.
-VERSION=v2.040
+VERSION=v2.041
 main() {
   local archive_version="$VERSION"
   command -v curl >/dev/null || { echo 'Нужен curl.' >&2; exit 1; }

@@ -59,8 +59,15 @@ def _feed_locked(conn, user_id, device_id, *, version=1, request_nonce=None):
     now = int(time.time())
     # Detachment supersedes pending/rotating states: no stale client
     # profiles may escape after the owner has erased the panel connection.
-    state = ('revoked' if servers.detached_server(row['parent_server_id'], conn)
-             else _state(row, now))
+    if row['state'] == 'revoked' or row['parent_state'] == 'revoked':
+        state = 'revoked'
+    elif row['parent_state'] == 'expired' or (
+            row['parent_state'] == 'active' and row['parent_expires'] <= now):
+        state = 'expired'
+    elif servers.detached_server(row['parent_server_id'], conn):
+        state = 'revoked'
+    else:
+        state = _state(row, now)
     expiry = max(1,min(int(row['expires']),int(row['parent_expires'])))
     profiles = []
     if state=='active':

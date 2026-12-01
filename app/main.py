@@ -280,6 +280,13 @@ class ServerDisconnect(BaseModel):
     confirmation: Literal['DISCONNECT_WGDASHBOARD']
 
 
+class ServerVisibility(BaseModel):
+    model_config = {'extra': 'forbid'}
+    version: int = Field(ge=1, strict=True)
+    hidden: bool = Field(strict=True)
+    confirmation: Literal['ARCHIVE_SERVER','RESTORE_SERVER']
+
+
 class ServerCredentials(BaseModel):
     model_config = {'extra':'forbid'}
     version: int = Field(ge=1, strict=True)
@@ -1587,6 +1594,19 @@ async def admin_plan_delete(plan_id: str = APIPath(min_length=1,max_length=32),
     _developer_only(actor)
     async with service.lock:
         return admin_cleanup.delete_unused_plan(plan_id)
+
+
+@app.put('/api/admin/servers/{sid}/visibility')
+async def admin_server_visibility(
+        data: ServerVisibility,
+        sid: str = APIPath(min_length=1,max_length=100),
+        actor=Depends(admin)):
+    _developer_only(actor)
+    expected = 'ARCHIVE_SERVER' if data.hidden else 'RESTORE_SERVER'
+    if data.confirmation != expected:
+        raise HTTPException(422, 'Подтвердите действие с архивом сервера.')
+    async with service.lock:
+        return servers.owner_set_visibility(sid, version=data.version, hidden=data.hidden)
 
 
 @app.delete('/api/admin/servers/{sid}')
