@@ -1,4 +1,5 @@
 """One bounded two-way TCP sample through the existing WG0 technical peer."""
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -83,7 +84,31 @@ def require_host(address):
         raise SystemExit('Открыта другая VPS')
 
 
-def shop():
+def https_sample(ns):
+    host = 'speed.cloudflare.com'
+    addresses = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
+    address = next(ip for _, _, _, _, (ip, _) in addresses if ipaddress.ip_address(ip).is_global)
+    size = 8 * 1024 * 1024
+    prefix = ['ip','netns','exec',ns,'curl','--disable','--ipv4','--noproxy','*',
+              '--resolve',f'{host}:443:{address}','--connect-timeout','6','--max-time','45',
+              '--fail','--silent','--show-error','--output','/dev/null']
+    readings = []
+    for direction in ('download', 'upload'):
+        upload = direction == 'upload'
+        url = f'https://{host}/__up' if upload else f'https://{host}/__down?bytes={size}'
+        args = ['--header','Content-Type: application/octet-stream','--data-binary','@-'] if upload else []
+        fmt = '%{http_code} %{size_' + direction + '} %{time_total}'
+        result = subprocess.run([*prefix, '--write-out', fmt, *args, url], check=True,
+                                input=bytes(size) if upload else b'', stdout=subprocess.PIPE, timeout=50)
+        code, amount, elapsed = result.stdout.decode('ascii').split()
+        if code != '200' or float(amount) != size or float(elapsed) <= 0:
+            raise SystemExit('Неполный замер ' + direction)
+        readings.append(size * 8 / float(elapsed) / 1_000_000)
+    return {'download_mbps':round(readings[0],2),'upload_mbps':round(readings[1],2),
+            'working_capacity_mbps':int(min(readings))}
+
+
+def shop(use_https=False):
     require_host('45.90.57.136')
     sys.path.insert(0, '/opt/pushok-wg0-observer')
     import wg0_registered_observer as observer
@@ -96,8 +121,11 @@ def shop():
         ns = 'wg0-measure-' + secrets.token_hex(4)
         iface = 'wg0m' + secrets.token_hex(4)
         with observer.wg0.isolated_peer(profile['peer'], ns, iface):
-            raw = subprocess.check_output(['ip', 'netns', 'exec', ns, *child('sample')], timeout=60)
-        result = json.loads(raw)
+            if use_https:
+                result = https_sample(ns)
+            else:
+                raw = subprocess.check_output(['ip', 'netns', 'exec', ns, *child('sample')], timeout=60)
+                result = json.loads(raw)
         print(json.dumps(result), flush=True)
         if result['working_capacity_mbps'] < 1:
             raise SystemExit('Замер ниже 1 Мбит/с')
@@ -121,7 +149,7 @@ if __name__ == '__main__':
         listen()
     elif mode == 'sample':
         print(json.dumps(sample()))
-    elif mode == 'shop':
-        shop()
+    elif mode in ('shop', 'shop-https'):
+        shop(use_https=mode == 'shop-https')
     else:
         raise SystemExit('Укажите wg2 или shop')
