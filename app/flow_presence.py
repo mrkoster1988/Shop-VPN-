@@ -84,6 +84,9 @@ def metrics(peer, sampled_at):
 
 # Both cabinet projections use the same fulfilled orders. A past order is
 # descriptive history and never changes the entitlement in subscriptions.
+RESET_NAME_SQL = """(SELECT 'Доступ на ' || a.days || ' дн.' FROM vpn_access_changes a
+    WHERE a.subscription_id=s.id AND a.action LIKE 'reset:%' AND a.applied>0
+    AND a.target=s.expires AND s.access_source='admin' ORDER BY a.applied DESC LIMIT 1)"""
 TARIFF_SQL = """(SELECT CASE WHEN o.kind='trial' AND o.plan='trial' AND o.plan_name='Пробный доступ'
                          THEN 'Пробник' ELSE COALESCE(NULLIF(TRIM(o.plan_name),''),p.name) END
              FROM orders o LEFT JOIN plans p ON p.id=o.plan
@@ -108,7 +111,7 @@ async def snapshot(maintenance=False):
         subscriptions=all_rows(f"""SELECT s.*,u.telegram_id,b.mtproxy_uuid,x.request_id,x.days,x.before_expires,x.target_expires,n.kind AS notice_kind,n.payload AS notice_payload,n.created AS notice_created,n.outcome AS notice_outcome,n.delivered AS notice_finished,c.version AS renewal_version,c.assigned_name,rp.name AS renewal_name,rp.id AS renewal_plan_id,
             EXISTS(SELECT 1 FROM flow_auto_grants g WHERE g.subscription_id=s.id
                    AND g.state IN ('pending','expired')) AS first_grant_waiting,
-            {LAST_ORDER_EXPIRY_SQL} AS last_order_expires_at, {GRANT_TERM_SQL} AS grant_expires_at, {TARIFF_SQL} AS tariff
+            {LAST_ORDER_EXPIRY_SQL} AS last_order_expires_at, {GRANT_TERM_SQL} AS grant_expires_at, {TARIFF_SQL} AS tariff, {RESET_NAME_SQL} AS grant_name
             FROM subscriptions s JOIN users u ON u.id=s.user_id LEFT JOIN flow_bridge_identities b ON b.shop_user_id=u.id
             LEFT JOIN cabinet_vpn_notices n ON n.id=(SELECT id FROM cabinet_vpn_notices
                 WHERE subscription_id=s.id AND user_id=s.user_id AND kind IN ('premium','renewal_plan') ORDER BY id DESC LIMIT 1)
@@ -147,7 +150,7 @@ async def snapshot(maintenance=False):
                 row['plan_notice']={'created':sub['notice_created'],'delivery':outcome,
                     'text':cabinet_notices.message({'kind':sub['notice_kind'],'payload':sub['notice_payload']},{}).removeprefix('Pushok ИИ').strip()}
             row['is_premium']=premium.active(sub)
-            row['tariff_name']=('Premium' if row['is_premium'] else None) or sub['assigned_name'] or sub['tariff'] or (
+            row['tariff_name']=('Premium' if row['is_premium'] else None) or sub['grant_name'] or sub['assigned_name'] or sub['tariff'] or (
                 'Гостевой доступ' if sub['wg_configuration']==servers.GUEST_CONFIGURATION else
                 'Пробник' if sub['access_source']=='trial' else None)
             # An auto-grant reservation can exist before there is a profile to download.
@@ -166,7 +169,7 @@ async def snapshot(maintenance=False):
                     import json
                     proposal=json.loads(operation['identity'])
                     row['tariff_retry']={k:proposal[k] for k in ('plan_id','plan_version','name')}
-                else:
+                elif not operation['action'].startswith('reset:'):
                     row['pending_change']={k:operation[k] for k in ('request_id','action')}
                     row['pending_change'].update(value=operation['days'],before=operation['before_expiry'])
             if state=='revoked':row['revoked_at']=revoked.get(sid)
