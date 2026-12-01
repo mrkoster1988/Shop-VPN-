@@ -567,6 +567,8 @@ def init_db():
         from . import vpn_plans
         vpn_plans.install(conn)
         vpn_lifecycle.install(conn)
+        from . import wg_reset_grants
+        wg_reset_grants.install(conn)
         from . import wg_fleet
         wg_fleet.create_schema(conn)
 

@@ -1302,6 +1302,7 @@ const orderStatus = {pending:'Ожидает оплаты', checkout:'Оплат
 const protocolLabel = value => ({wg:'WireGuard',xui:'VLESS',vmess:'VMess AEAD',hysteria2:'Hysteria2',tuic:'TUIC v5'})[value] || value;
 const dateTime = value => value ? new Date(value * 1000).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК' : '—';
 async function refreshUsers() {
+  if ($('wg-reset-panel')) $('wg-reset-panel').hidden = role!=='owner';
   const request = ++usersRequest;
   $('users-prev').disabled = true; $('users-next').disabled = true;
   $('users-state').textContent = 'Загрузка пользователей…';
@@ -2379,4 +2380,59 @@ $('ads-expense-list').onsubmit=event=>{
 // The server renders only a presence hint, never a cookie value or trusted role.
 if(document.querySelector('meta[name="shop-staff-session"]')?.content==='1') {
   void restoreStaffSession();
+}
+
+if ($('wg-reset-preview')) {
+  const info=$('wg-reset-result'), form=$('wg-reset-form'), resume=$('wg-reset-resume');
+  const preview=$('wg-reset-preview'), select=$('wg-reset-node'), days=$('wg-reset-days');
+  let group, last;
+  function showReceipt(r) {
+    last=r;
+    resume.hidden=!r?.pending.length;
+    if(r) info.textContent='Подтверждено WGDashboard: '+r.applied+' из '+r.total+
+      '. Профили готовы: '+r.ready+'. Срок: '+r.days+' дн.'+(r.expires?' До '+dateTime(r.expires)+'.':'');
+  }
+  async function applyPending(r) {
+    const epoch=authEpoch;
+    const failed=[];
+    for(const id of r.pending) {
+      if(epoch!==authEpoch || role!=='owner')return;
+      try {
+        showReceipt(await api('wg-reset-grants/'+r.batch_id+'/apply/'+id,{method:'POST'}));
+      } catch(error) {
+        failed.push(error.message);
+      }
+    }
+    const snapshot=await api('wg-reset-grants');
+    showReceipt(snapshot.latest);
+    if(failed.length) info.textContent+=' Ожидают повтора: '+failed.length+'. '+failed[0];
+    await refreshUsers();
+  }
+  const run=async work=>{
+    preview.disabled=resume.disabled=form.querySelector('button').disabled=true;
+    try{await work();}catch(error){info.textContent=error.message;}
+    finally{preview.disabled=resume.disabled=form.querySelector('button').disabled=false;}
+  };
+  preview.onclick=()=>run(async()=>{
+    group=await api('wg-reset-grants');
+    select.replaceChildren(...group.nodes.map(n=>new Option(n.name,n.id)));
+    showReceipt(group.latest);
+    form.hidden=!group.total || !group.nodes.length || !!group.latest?.pending.length;
+    if(!group.latest?.pending.length && group.total)
+      info.textContent='Обнулённых подписок: '+group.total+'. Готовых узлов: '+group.nodes.length+'.';
+    else if(!group.latest)info.textContent='Обнулённых подписок: '+group.total+'.';
+  });
+  form.onsubmit=event=>{
+    event.preventDefault();
+    if(!group || !select.value || !confirm('Выдать '+group.total+' клиентам профили на '+select.selectedOptions[0].text+
+        ' на '+days.value+' дн.?'))return;
+    run(async()=>{
+      const batch=await api('wg-reset-grants',{method:'POST',data:{request_id:crypto.randomUUID(),
+        fingerprint:group.fingerprint,server_id:select.value,days:Number(days.value)}});
+      form.hidden=true;
+      showReceipt(batch);
+      await applyPending(batch);
+    });
+  };
+  resume.onclick=()=>run(()=>applyPending(last));
 }
