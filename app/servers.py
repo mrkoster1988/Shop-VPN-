@@ -280,6 +280,8 @@ def public(row):
         result['panel_timezone'] = profile.get('panel_timezone')
     result.setdefault('connection_detached', False)
     result['admin_hidden'] = bool(row.get('admin_hidden', 0))
+    result['can_delete'] = bool(row.get('can_delete', False))
+    result['delete_blocker'] = row.get('delete_blocker')
     result['bound_subscriptions'] = row.get('bound_subscriptions', 0)
     result['occupied'] = row.get('occupied', 0)
     return result
@@ -287,14 +289,21 @@ def public(row):
 
 def list_servers():
     now = int(time.time())
-    return [public(row) for row in all_rows("""SELECT v.*,
-        (SELECT count(*) FROM subscriptions s WHERE s.server_id=v.id) AS bound_subscriptions,
-        (SELECT count(*) FROM subscriptions s WHERE s.server_id=v.id AND (s.state='pending' OR (s.state='active' AND s.expires>?))) AS occupied,
-        COALESCE((SELECT CASE WHEN c.action='owner_hidden' THEN 1 ELSE 0 END
-            FROM server_changes c WHERE c.server_id=v.id
-            AND c.action IN ('owner_hidden','owner_unhidden')
-            ORDER BY c.id DESC LIMIT 1),0) AS admin_hidden
-        FROM servers v ORDER BY v.created,v.id""", (now,))]
+    from . import admin_cleanup
+    with db() as conn:
+        rows = [dict(row) for row in conn.execute("""SELECT v.*,
+            (SELECT count(*) FROM subscriptions s WHERE s.server_id=v.id) AS bound_subscriptions,
+            (SELECT count(*) FROM subscriptions s WHERE s.server_id=v.id AND (s.state='pending' OR (s.state='active' AND s.expires>?))) AS occupied,
+            COALESCE((SELECT CASE WHEN c.action='owner_hidden' THEN 1 ELSE 0 END
+                FROM server_changes c WHERE c.server_id=v.id
+                AND c.action IN ('owner_hidden','owner_unhidden')
+                ORDER BY c.id DESC LIMIT 1),0) AS admin_hidden
+            FROM servers v ORDER BY v.created,v.id""", (now,))]
+        for row in rows:
+            reason = admin_cleanup.server_delete_blocker(conn, row['id'])
+            row['can_delete'] = reason is None
+            row['delete_blocker'] = reason
+        return [public(row) for row in rows]
 
 
 def owner_set_visibility(sid: str, *, version: int, hidden: bool) -> dict:
