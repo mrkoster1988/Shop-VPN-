@@ -5,6 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && useradd --uid 10001 --create-home shop
 COPY app ./app
+COPY scripts/release_numbers.py ./scripts/release_numbers.py
 COPY scripts/backup.py ./scripts/backup.py
 COPY scripts/status.py ./scripts/status.py
 COPY scripts/panel_check.py ./scripts/panel_check.py

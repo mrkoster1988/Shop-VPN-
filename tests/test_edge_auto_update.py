@@ -136,3 +136,9 @@ def test_private_password_file_must_not_be_world_readable(tmp_path):
         auto.only_regular_private(p)
     p.chmod(0o600)
     assert auto.only_regular_private(p) == p
+
+
+def test_legacy_to_numeric_patch_checks_for_skipped_releases():
+    assert auto.discover([rel('v2.0.45'), rel('v2.0.44')], 'v2.043') == 'v2.0.44'
+    with pytest.raises(auto.edge.Rejected):
+        auto.discover([rel('v2.0.46')], 'v2.0.44')

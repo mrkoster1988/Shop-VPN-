@@ -56,8 +56,8 @@ def discover(releases, current):
     ordered = sorted(set(candidates))
     selected, tag = ordered[0]
     # 2.000 is the direct successor of 0.068 in the published Shop series.
-    next_minor = selected == (cur[0], cur[1] + 1)
-    if not next_minor and (current, tag) != ('v0.068', 'v2.000'):
+    next_patch = selected == (cur[0], cur[1], cur[2] + 1)
+    if not next_patch and (current, tag) != ('v0.068', 'v2.000'):
         raise edge.Rejected("Пропущена версия Shop. Нужна ручная проверка миграций")
     return tag
 

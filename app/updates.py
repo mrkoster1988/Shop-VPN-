@@ -13,6 +13,8 @@ import httpx
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, field_validator
 
+from scripts.release_numbers import version_key as version
+
 from . import diagnostics
 from .db import db
 
@@ -23,11 +25,6 @@ MAX_RESPONSE = 256 * 1024
 LEASE_SECONDS = 120
 MANUAL_INTERVAL = 60
 log = logging.getLogger('pushok.updates')
-
-
-def version(value):
-    match = re.fullmatch(r'v(0|[1-9][0-9]{0,5})\.([0-9]{3})', value or '')
-    return tuple(map(int, match.groups())) if match else None
 
 
 class Schedule(BaseModel):
@@ -81,14 +78,26 @@ def _row(conn):
     return dict(conn.execute('SELECT * FROM update_checker WHERE id=1').fetchone())
 
 
+def cached_release(raw):
+    if not raw:
+        return None
+    try:
+        release = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(release, dict) or not version(release.get('tag')):
+        return None
+    return release
+
+
 def status(now=None):
     from . import update_install
     now = int(time.time()) if now is None else now
     with db() as conn:
         row = _row(conn)
-    release = json.loads(row['release_json']) if row['release_json'] else None
+    release = cached_release(row['release_json'])
     checking = bool(row['lease_token'] and row['lease_until'] > now)
-    error = row['error_code']
+    error = row['error_code'] or ('invalid_release' if row['release_json'] and not release else None)
     if row['lease_token'] and not checking:
         error = 'interrupted'
     stale = bool(release and (error or not row['last_success'] or now - row['last_success'] > 48 * 3600))
@@ -249,8 +258,8 @@ async def check(*, manual=False):
     token, row = claim
     try:
         async with asyncio.timeout(20):
-            cached = json.loads(row['release_json']) if row['release_json'] else None
-            release, etag = await fetch_release(row['etag'], cached)
+            cached = cached_release(row['release_json'])
+            release, etag = await fetch_release(row['etag'] if cached else '', cached)
     except asyncio.CancelledError:
         _finish(token, error=CheckError('interrupted'))
         raise

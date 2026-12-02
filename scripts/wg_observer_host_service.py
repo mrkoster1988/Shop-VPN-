@@ -16,7 +16,7 @@ import wg_observer_host as agent
 guards = agent.guards
 SOURCE_ROOT = Path(__file__).parent
 WORK_ROOT = agent.HOST_WORK_ROOT
-FILES = ('wg_observer_host.py', 'wg_observer_host_service.py', 'update_source.py',
+FILES = ('wg_observer_host.py', 'wg_observer_host_service.py', 'update_source.py', 'release_numbers.py',
          'wg_fleet_probe_service.py', 'wg_fleet_endpoint_probe_service.py',
          'wg_fleet_probe.py', 'wg_fleet_endpoint_probe.py', 'wg_fleet_probe_transport.py')
 MARK = '# Managed by Pushok wg_observer_host_service.py'
