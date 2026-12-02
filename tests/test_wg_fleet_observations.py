@@ -98,6 +98,17 @@ def test_unknown_observation_breaks_streak_but_true_failures_still_recover(
         assert one('SELECT count(*) n FROM wg_fleet_operations')['n'] == 0
     _, decision = accept('node-a', 5, https_ok=False, failure_code='https_failed')
     assert decision['confirmed'] and decision['reason'] == 'confirmed_datapath_failure'
+    # Scheduling an emergency migration can cross a wall-clock second.
+    clock = int(time.time())
+    monkeypatch.setattr(time, 'time', lambda: clock)
+    original_drain = fleet.drain
+
+    def drain_after_tick(*args, **kwargs):
+        nonlocal clock
+        clock += 1
+        return original_drain(*args, **kwargs)
+
+    monkeypatch.setattr(fleet, 'drain', drain_after_tick)
     reconcile()
     assert one("SELECT server_id,expires FROM subscriptions WHERE id='sub'") == {
         'server_id': 'node-b', 'expires': expiry}
