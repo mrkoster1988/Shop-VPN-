@@ -18,10 +18,11 @@ import sys
 import tempfile
 from urllib.parse import urlsplit
 
-try:
-    from scripts.release_numbers import version_key
-except ModuleNotFoundError:
-    from release_numbers import version_key
+# Host upgrades are also loaded by path from an isolated checkout.
+number_spec = importlib.util.spec_from_file_location('shop_release_numbers', Path(__file__).with_name('release_numbers.py'))
+release_numbers = importlib.util.module_from_spec(number_spec)
+number_spec.loader.exec_module(release_numbers)
+version_key = release_numbers.version_key
 
 spec=importlib.util.spec_from_file_location('shop_installer',Path(__file__).with_name('install.py'))
 i=importlib.util.module_from_spec(spec);spec.loader.exec_module(i)
