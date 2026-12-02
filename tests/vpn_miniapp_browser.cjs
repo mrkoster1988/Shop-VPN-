@@ -10,6 +10,7 @@ fs.mkdirSync(output, {recursive: true});
 const origin = 'https://pushok.test';
 const rawLaunch = 'auth_date=1900000000&hash=synthetic_signature_only&user=%7B%22id%22%3A1234%7D';
 const referral = 'a'.repeat(24);
+const testTicketUrl = 'https://pushok.shop/flow/connect#ticket=pv1.' + 'q'.repeat(43);
 const now = Math.floor(Date.now() / 1000);
 const plan = {id: 'month', name: 'Месяц', price: 140, stars: 140, days: 30, version: 4, device_limit: 4, enabled: true, free_activation_limit: 0, free_traffic_gb: 0, free_auto_renew: false, free_max_renewals: 0};
 const newCatalog = () => ({currency: 'XTR', payment_available: true, payment_policy_version: 3, protocols: [{id: 'wg', name: 'WireGuard', available: true}, {id: 'xui', name: 'VLESS', available: true}], plans: [{...plan}, {...plan, id: 'quarter', name: 'Три месяца', days: 90, price: 390, stars: 390}], support: 'Поддержка тестового сервиса', terms: 'Условия тестовой покупки'});
@@ -19,17 +20,20 @@ async function fixture(browser, options = {}) {
   const base = options.rootPath ? '' : '/shop';
   const page = await browser.newPage({viewport: {width: options.width || 390, height: 844}, reducedMotion: 'reduce'});
   const state = {calls: [], errors: [], unexpected: [], staff: false, expired: false, flow: false, order: null, noticesRead: false,
-    profile: {id: 1, telegram_id: 1234, display_name: options.longName ? 'ОченьДлинноеИмяБезПробеловДляПроверкиМобильногоИнтерфейсаПушок' : 'Тестовый пользователь', avatar_url: '', phone_verified: false, allow_public: false},
+    profile: {verification_enabled: true, connection_details_enabled: Boolean(options.manual), qr_enabled: Boolean(options.manual), id: 1, telegram_id: 1234, display_name: options.longName ? 'ОченьДлинноеИмяБезПробеловДляПроверкиМобильногоИнтерфейсаПушок' : 'Тестовый пользователь', avatar_url: '', phone_verified: false, allow_public: false},
     referrals: newReferrals(), catalog: newCatalog(), subscriptions: options.empty ? [] : [{id: 'sub-test', protocol: 'wg', state: 'active', primary_key_state: 'active', expires: now + 864000, device_limit: 4}], leaders: options.empty ? [] : [{rank: 1, display_name: 'Участник теста', invited: 3, phone_verified: true}], releaseMe: null};
+  state.settings = {verification_enabled: true, connection_details_enabled: Boolean(options.manual),
+    qr_enabled: Boolean(options.manual), version: 1};
   if (options.referral) { state.referrals.can_bind = true; state.referrals.can_share = false; state.referrals.balance_days = 0; state.subscriptions = []; }
   if (options.subscriptions) state.subscriptions = options.subscriptions;
-  state.flow = Boolean(options.flowEnabled);
+
   page.on('pageerror', error => state.errors.push(error.message));
   await page.addInitScript(({launch, noTelegram}) => {
-    window.__invoiceCalls = []; window.__telegramLinks = []; window.__backVisible = false;
+    window.__flowLinks = []; window.__invoiceCalls = []; window.__telegramLinks = []; window.__backVisible = false;
     window.Telegram = {WebApp: {initData: noTelegram ? '' : launch, colorScheme: 'dark', safeAreaInset: {top: 20, bottom: 20}, contentSafeAreaInset: {top: 12, bottom: 0},
       ready() {}, expand() {}, setHeaderColor() {}, setBackgroundColor() {}, onEvent() {}, isVersionAtLeast() {return true;},
       BackButton: {show() {window.__backVisible = true;}, hide() {window.__backVisible = false;}, onClick(fn) {window.__back = fn;}},
+      openLink(url) {window.__flowLinks.push({url, active: navigator.userActivation.isActive});},
       openTelegramLink(url) {window.__telegramLinks.push(url);},
       openInvoice(url, callback) {window.__invoiceCalls.push(url); window.__finishInvoice = callback;},
       requestContact(callback) {callback(true);}, addToHomeScreen() {window.__shortcutAdded = true;}
@@ -73,12 +77,16 @@ async function fixture(browser, options = {}) {
     if (api === '/orders/order-test') return route.fulfill({json: state.order});
     if (api === '/subscriptions/sub-test/config') return route.fulfill({json: {protocol: 'wg', config: '[Interface]\nPrivateKey = synthetic_not_a_key\nAddress = 192.0.2.1/32'}});
     if (api === '/subscriptions/sub-test/qr') return route.fulfill({contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQ1cAAAAASUVORK5CYII=', 'base64')});
-    if (api === '/subscriptions/sub-test/flow') {
+    if (api === '/subscriptions/sub-test/flow/connect' && method === 'POST') {
       if (options.flowFailure) return route.fulfill({status: 503, json: {detail: 'Flow временно недоступен'}});
-      if (method === 'PUT') state.flow = true;
-      return route.fulfill({json: {enabled: state.flow, version: 1, url: state.flow ? 'https://subscriptions.example/sub/synthetic_private_link' : null}});
+      return route.fulfill({json: {url: testTicketUrl, expires_at: Math.floor(Date.now()/1000) + 120}});
     }
-    if (api === '/management') return route.fulfill(state.staff ? {json: {actor: {role: 'owner', role_label: 'Владелец', email: 'staff@example.test'}, summary: {users: 5, active: 3, pending_orders: 1}, plans: state.catalog.plans, can_edit_plans: true}} : {status: 401, json: {detail: 'Войдите как сотрудник'}});
+    if (api === '/management') return route.fulfill(state.staff ? {json: {actor: {role: 'owner', role_label: 'Владелец', email: 'staff@example.test'}, summary: {users: 5, active: 3, pending_orders: 1}, plans: state.catalog.plans, can_edit_plans: true, settings: state.settings}} : {status: 401, json: {detail: 'Войдите как сотрудник'}});
+    if (api === '/management/settings' && method === 'PUT' && state.staff) {
+      state.settings = {...body, version: state.settings.version + 1};
+      Object.assign(state.profile, state.settings);
+      return route.fulfill({json: state.settings});
+    }
     if (api.startsWith('/management/plans') && ['PUT', 'POST'].includes(method)) return route.fulfill({json: {...body, version: 5}});
     state.unexpected.push(method + ' ' + p); return route.fulfill({status: 404, json: {detail: 'Unexpected test API'}});
   });
@@ -104,6 +112,25 @@ async function noOverflow(page, label) {
   const browser = await chromium.launch({headless: true, args: ['--no-sandbox'], ...(executablePath ? {executablePath} : {})});
   const checked = [];
   try {
+    {
+      const {page} = await fixture(browser, {width: 320, query: '?view=subscriptions', subscriptions: [
+        {id: 'sub-test', protocol: 'wg', state: 'active', expires: now + 86400, tariff_name: 'Тариф семьи',
+          device_limit: 0, last_seen: now - 20, received: 1024, sent: 0},
+        {id: 'vmess-test', protocol: 'vmess', state: 'active', expires: now + 86400, device_limit: 3}
+      ]});
+      try {
+        const cards = page.locator('.subscription-card');
+        await cards.first().getByText('Тариф семьи').waitFor();
+        assert.equal(await cards.first().locator('.avatar-vpn').count(), 1);
+        assert.equal(await cards.last().locator('.avatar-vpn').count(), 0);
+        assert.deepEqual(await cards.first().locator('.subscription-facts dd').allTextContents(), ['1 КБ','0 Б','0']);
+        assert.deepEqual(await cards.last().locator('.subscription-facts dd').allTextContents(), ['—','—','3']);
+        await screen(page, 'plans');
+        await page.locator('.plan.long-term').getByText('130 ★ за 30 дней').waitFor();
+        await noOverflow(page, 'MTProxy tariff and subscription metrics @ 320');
+        checked.push('subscription-activity-and-tariffs');
+      } finally {await page.close();}
+    }
     for (const width of [320, 390, 768]) {
       const {page, state} = await fixture(browser, {width, longName: true, launchHash: true});
       try {
@@ -129,6 +156,17 @@ async function noOverflow(page, label) {
         await screen(page, 'management'); await page.getByLabel('Email сотрудника').fill('staff@example.test'); await page.getByLabel('Пароль', {exact: true}).fill('synthetic-password-only'); await page.getByRole('button', {name: 'Войти в управление'}).click();
         await page.getByText('Владелец', {exact: true}).waitFor(); await page.getByRole('button', {name: 'Изменить тариф Месяц', exact: true}).click(); await page.getByLabel('Название', {exact: true}).fill('Обновлённый месяц'); await noOverflow(page, 'plan editor @ ' + width); await page.getByRole('button', {name: 'Сохранить тариф', exact: true}).click(); await page.getByText('Тариф сохранён', {exact: true}).waitFor();
         assert.equal(state.calls.find(call => call.p.endsWith('/management/plans/month') && call.method === 'PUT').body.version, 4);
+        assert.equal(await page.getByLabel('Показывать QR-коды').isDisabled(), true);
+        await page.getByLabel('Верификация профиля').uncheck();
+        await page.getByLabel('Показывать ручные настройки подключения').check();
+        await page.getByRole('button', {name: 'Сохранить настройки', exact: true}).click();
+        await page.getByText('Настройки сохранены.', {exact: true}).waitFor();
+        await screen(page, 'profile');
+        assert.equal(await page.getByRole('button', {name: 'Подтвердить номер'}).count(), 0);
+        await screen(page, 'subscriptions');
+        await page.getByRole('button', {name: 'Настройки подключения', exact: true}).click();
+        await page.getByRole('button', {name: 'Скопировать настройки'}).waitFor();
+        assert.equal(await page.getByRole('button', {name: 'Показать QR-код'}).count(), 0);
         assert.deepEqual(state.errors, []); assert.deepEqual(state.unexpected, []); checked.push('screens-' + width);
       } finally {await page.close();}
     }
@@ -136,11 +174,12 @@ async function noOverflow(page, label) {
       const {page, state} = await fixture(browser, {query: '?view=subscriptions'});
       try {
         await page.locator('[data-screen="subscriptions"]').waitFor();
-        assert.equal(state.calls.some(call => call.p.endsWith('/sub-test/flow')), false, 'Opening subscriptions does not fetch or create an import link');
-        await page.getByRole('button', {name: 'Открыть в Pushok Flow', exact: true}).click(); await page.getByRole('button', {name: 'Создать ссылку для Flow'}).click();
-        const link = page.getByRole('link', {name: 'Открыть Pushok Flow', exact: true}); await link.waitFor(); const href = new URL(await link.getAttribute('href'));
-        assert.equal(href.search, ''); assert.equal(href.pathname, '/shop/static/flow-import.html'); assert.ok(href.hash.includes('synthetic_private_link'));
-        await page.getByRole('button', {name: 'Закрыть', exact: true}).click(); await screen(page, 'plans'); await page.getByRole('button', {name: 'Продлить', exact: true}).first().click();
+        await page.getByRole('button', {name: 'Подключить в Flow', exact: true}).click();
+        const handoff = await page.evaluate(() => window.__flowLinks);
+        assert.deepEqual(handoff, [{url: testTicketUrl, active: true}], 'A single foreground tap dispatches a trusted App Link');
+        assert.equal(await page.locator('#sheet').isVisible(), false);
+        assert.equal(await page.getByRole('button', {name: 'Настройки и QR-код', exact: true}).count(), 0);
+        await screen(page, 'plans'); await page.getByRole('button', {name: 'Продлить', exact: true}).first().click();
         await page.getByLabel('Принимаю условия продажи и политику конфиденциальности').check(); await page.getByRole('button', {name: 'Перейти к оплате'}).click(); await page.getByRole('button', {name: 'Оплатить 140 ★'}).waitFor();
         const checkout = state.calls.find(call => call.p.endsWith('/orders') && call.method === 'POST'); assert.equal(checkout.body.plan_version, 4); assert.equal(checkout.body.accept_terms, true); assert.equal(checkout.body.payment_policy_version, 3);
         await page.getByRole('button', {name: 'Оплатить 140 ★'}).click(); await page.waitForFunction(() => window.__invoiceCalls.length === 1); await page.evaluate(() => window.__finishInvoice('cancelled'));
@@ -157,29 +196,31 @@ async function noOverflow(page, label) {
         await page.getByRole('heading', {name: 'Номер подтверждён'}).waitFor();
         await page.getByRole('button', {name: 'Выйти из Mini App', exact: true}).click(); await page.getByRole('button', {name: 'Выйти', exact: true}).click(); await page.locator('#entry-status').filter({hasText: 'Вы вышли'}).waitFor();
         assert.equal(await page.locator('#workspace').textContent(), ''); assert.equal(await page.locator('#sheet-body').textContent(), ''); assert.equal(await page.locator('#profile-shortcut').textContent(), '');
-        const stores = await page.evaluate(() => JSON.stringify([Object.entries(localStorage), Object.entries(sessionStorage)])); assert.equal(stores.includes(rawLaunch), false); assert.equal(stores.includes('synthetic_private_link'), false);
+        const stores = await page.evaluate(() => JSON.stringify([Object.entries(localStorage), Object.entries(sessionStorage)])); assert.equal(stores.includes(rawLaunch), false); assert.equal(stores.includes('pv1.'), false);
         assert.deepEqual(state.errors, []); assert.deepEqual(state.unexpected, []); checked.push('checkout-contact-flow-logout');
       } finally {await page.close();}
     }
     {
-      const {page, state} = await fixture(browser, {rootPath: true, query: '?view=subscriptions', flowEnabled: true, width: 320});
+      const {page, state} = await fixture(browser, {rootPath: true, width: 320});
       try {
         const skip = page.getByRole('link', {name: 'Перейти к содержимому'});
         await skip.focus(); await page.keyboard.press('Enter');
         assert.equal(await page.evaluate(() => document.activeElement.id), 'screen');
-        assert.equal(new URL(page.url()).hash, '#/subscriptions');
-        await page.getByRole('button', {name: 'Открыть в Pushok Flow', exact: true}).click();
-        const link = page.getByRole('link', {name: 'Открыть Pushok Flow', exact: true}); await link.waitFor();
-        const href = new URL(await link.getAttribute('href'));
-        assert.equal(href.pathname, '/static/flow-import.html'); assert.equal(href.search, ''); assert.ok(href.hash.includes('synthetic_private_link'));
-        assert.equal(state.calls.filter(call => call.p.endsWith('/sub-test/flow')).map(call => call.method).join(','), 'GET');
+        assert.equal(new URL(page.url()).hash, '#/home');
+        const install = page.getByRole('link', {name: 'Установить или обновить Flow'});
+        assert.equal(await install.getAttribute('href'), 'https://pushok.shop/api/v1/vpn/flow.apk');
+        await page.locator('.connect-button').click();
+        assert.deepEqual(await page.evaluate(() => window.__flowLinks), [{url: testTicketUrl, active: true}]);
+        assert.equal(state.calls.filter(call => call.p.endsWith('/sub-test/flow/connect')).map(call => call.method).join(','), 'POST');
+        assert.equal(await page.locator('#sheet').isVisible(), false);
+        assert.equal(await page.locator('a[href*="pv1."]').count(), 0);
         assert.equal(await page.locator('.legal-links a').first().getAttribute('href'), '/vpn/legal/terms');
         await noOverflow(page, 'Flow on Shop subdomain @ 320');
         assert.deepEqual(state.errors, []); assert.deepEqual(state.unexpected, []); checked.push('root-path-existing-flow-link');
       } finally {await page.close();}
     }
     {
-      const {page, state} = await fixture(browser, {query: '?view=subscriptions', flowFailure: true, subscriptions: [
+      const {page, state} = await fixture(browser, {query: '?view=subscriptions', flowFailure: true, manual: true, subscriptions: [
         {id: 'sub-test', protocol: 'wg', state: 'active', expires: now + 86400},
         {id: 'vmess-test', protocol: 'vmess', state: 'active', expires: now + 86400},
         {id: 'expired', protocol: 'wg', state: 'active', expires: now - 60},
@@ -188,13 +229,14 @@ async function noOverflow(page, label) {
       ]});
       try {
         const cards = page.locator('#workspace article');
-        assert.equal(await cards.getByRole('button', {name: 'Открыть в Pushok Flow', exact: true}).count(), 1);
+        assert.equal(await cards.getByRole('button', {name: 'Подключить в Flow', exact: true}).count(), 1);
         assert.equal(await cards.getByRole('button', {name: 'Настройки и QR-код', exact: true}).count(), 2);
         assert.equal(await cards.nth(1).getByRole('button', {name: 'Настройки и QR-код', exact: true}).count(), 1);
-        await cards.first().getByRole('button', {name: 'Открыть в Pushok Flow', exact: true}).click();
+        await cards.first().getByRole('button', {name: 'Подключить в Flow', exact: true}).click();
+        assert.deepEqual(await page.evaluate(() => window.__flowLinks), []);
+        await page.locator('#toast').filter({hasText: 'Не удалось подготовить подключение'}).waitFor();
+        await cards.first().getByRole('button', {name: 'Настройки и QR-код', exact: true}).click();
         const dialog = page.getByRole('dialog');
-        await dialog.getByText('Flow временно недоступен', {exact: true}).waitFor();
-        await dialog.getByRole('button', {name: 'Настройки и QR-код', exact: true}).click();
         await dialog.getByLabel('Личные настройки подключения').waitFor();
         await dialog.getByRole('button', {name: 'Показать QR-код', exact: true}).click();
         await page.waitForFunction(() => document.querySelector('.config-qr')?.naturalWidth > 0);

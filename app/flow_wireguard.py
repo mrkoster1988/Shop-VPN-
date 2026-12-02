@@ -11,7 +11,7 @@ import time
 
 from fastapi import HTTPException
 
-from . import config as c, flow_wireguard_v2 as v2, servers
+from . import config as c, flow_wireguard_v2 as v2, flow_feed_links, servers
 from .db import db
 
 
@@ -150,11 +150,6 @@ def _require_owned_wg(conn, user_id: int, subscription_id: str, *, active: bool)
     return row
 
 
-def _link_url(token: str) -> str:
-    # The consumer must never see a WGDashboard admin credential.
-    return c.PUBLIC_URL.rstrip('/') + '/flow/wireguard/' + token
-
-
 def link_for_user(user_id: int, subscription_id: str) -> dict:
     with db() as conn:
         _require_owned_wg(conn, user_id, subscription_id, active=False)
@@ -166,22 +161,13 @@ def link_for_user(user_id: int, subscription_id: str) -> dict:
         return {'enabled': False, 'version': 0, 'url': None}
     if not row['enabled']:
         return {'enabled': False, 'version': row['version'], 'url': None}
-    try:
-        raw = c.decrypt(row['token_secret'])
-        from .security import digest
-        if not isinstance(raw, str) or re.fullmatch(r'[A-Za-z0-9_-]{43}', raw) is None or digest(raw) != row['token_hash']:
-            raise ValueError('Invalid link')
-    except Exception:
-        raise HTTPException(503, 'Ссылка временно недоступна') from None
-    return {'enabled': True, 'version': row['version'], 'url': _link_url(raw)}
+    return {'enabled': True, 'version': row['version'], 'url': flow_feed_links.url(row, 'wg')}
 
 
 def change_link(user_id: int, subscription_id: str, action: str,
                 expected_version: int) -> dict:
     # A single database transaction serializes issuance, CAS rotation and revoke.
     # Repeating 'enable' does not issue another token, even if a response was lost.
-    import secrets
-    from .security import digest
     if action not in ('enable', 'rotate', 'disable'):
         raise HTTPException(422, 'Неизвестное действие')
     with db() as conn:
@@ -204,19 +190,7 @@ def change_link(user_id: int, subscription_id: str, action: str,
             elif action in ('enable', 'rotate'):
                 if action == 'rotate' and (row is None or not row['enabled']):
                     raise HTTPException(409, 'Сначала создайте ссылку')
-                token = secrets.token_urlsafe(32)
-                secret = c.encrypt(token)
-                hashed = digest(token)
-                if row is None:
-                    conn.execute(
-                        'INSERT INTO flow_wireguard_links'
-                        '(subscription_id,token_hash,token_secret,enabled,version) '
-                        'VALUES (?,?,?,1,1)', (subscription_id, hashed, secret))
-                else:
-                    conn.execute('UPDATE flow_wireguard_links SET '
-                                 'token_hash=?,token_secret=?,enabled=1,version=version+1 '
-                                 'WHERE subscription_id=?',
-                                 (hashed, secret, subscription_id))
+                flow_feed_links.write_enabled(conn, subscription_id, 'wg')
             else:
                 raise HTTPException(422, 'Неизвестное действие')
     return link_for_user(user_id, subscription_id)
@@ -224,7 +198,6 @@ def change_link(user_id: int, subscription_id: str, action: str,
 
 def feed_for_link(token: str, *, version=1, request_nonce=None) -> dict:
     from .security import digest
-    import re
     if not isinstance(token, str) or re.fullmatch(r'[A-Za-z0-9_-]{43}', token) is None:
         raise HTTPException(404, 'Ссылка не найдена')
     with db() as conn:

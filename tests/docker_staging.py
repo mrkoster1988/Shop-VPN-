@@ -209,7 +209,8 @@ class Staging:
         # allowlist current with tables introduced by later schema migrations;
         # historical tables and values are still compared above.
         allowed_new|={'sqlite_sequence','vpn_miniapp_profiles','vpn_miniapp_notice_reads',
-                     'vpn_miniapp_orders','vpn_miniapp_payment_incidents','vpn_miniapp_proofs',
+                     'vpn_miniapp_orders','vpn_miniapp_payment_incidents','vpn_miniapp_proofs','vpn_flow_handoffs',
+                     'vpn_miniapp_settings',
                      'wg_fleet_audit','wg_fleet_dns_records','wg_fleet_endpoint_alternates',
                      'wg_fleet_endpoint_health','wg_fleet_endpoint_probe_tokens','wg_fleet_endpoint_probes',
                      'wg_fleet_failures','wg_fleet_health','wg_fleet_moves','wg_fleet_nodes',
@@ -240,8 +241,10 @@ class Staging:
         for table in ('flow_bridge_identities','flow_bridge_devices','flow_bridge_nonces'):
             check(table not in added or current['counts'].get(table) == 0,
                   'Automatic identity bridge created users/devices during migration')
+        check('vpn_miniapp_settings' not in added or current['counts'].get('vpn_miniapp_settings') == 1,
+              'VPN Mini App migration did not install its default settings')
         for table in ('vpn_miniapp_profiles','vpn_miniapp_notice_reads','vpn_miniapp_orders',
-                      'vpn_miniapp_payment_incidents','vpn_miniapp_proofs'):
+                      'vpn_miniapp_payment_incidents','vpn_miniapp_proofs','vpn_flow_handoffs'):
             check(table not in added or current['counts'].get(table) == 0,
                   'VPN Mini App migration created user or payment data')
         check('flow_guest_trials' not in added or current['counts'].get('flow_guest_trials') == 0,

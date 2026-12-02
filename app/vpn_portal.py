@@ -41,9 +41,77 @@ def install(conn):
           user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
           notice_id TEXT NOT NULL, created INTEGER NOT NULL,
           PRIMARY KEY(user_id,notice_id));
+        CREATE TABLE IF NOT EXISTS vpn_miniapp_settings (
+          id INTEGER PRIMARY KEY CHECK(id=1), verification_enabled INTEGER NOT NULL,
+          connection_details_enabled INTEGER NOT NULL, qr_enabled INTEGER NOT NULL,
+          version INTEGER NOT NULL);
+        INSERT OR IGNORE INTO vpn_miniapp_settings VALUES (1,1,0,0,1);
         CREATE INDEX IF NOT EXISTS vpn_miniapp_referral_month
           ON referral_bindings(inviter_id,created);
     """)
+
+
+class VisibilitySettings(BaseModel):
+    model_config = {'extra': 'forbid'}
+    verification_enabled: bool = Field(strict=True)
+    connection_details_enabled: bool = Field(strict=True)
+    qr_enabled: bool = Field(strict=True)
+    version: int = Field(strict=True, ge=1)
+
+    @model_validator(mode='after')
+    def require_details_for_qr(self):
+        if self.qr_enabled and not self.connection_details_enabled:
+            raise ValueError('Для QR-кода включите ручные настройки')
+        return self
+
+
+def visibility(conn):
+    row = conn.execute('SELECT * FROM vpn_miniapp_settings WHERE id=1').fetchone()
+    return {'verification_enabled': bool(row['verification_enabled']),
+            'connection_details_enabled': bool(row['connection_details_enabled']),
+            'qr_enabled': bool(row['qr_enabled']), 'version': row['version']}
+
+
+def update_visibility(data):
+    with db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        current = visibility(conn)
+        if current['version'] != data.version:
+            raise HTTPException(409, 'Настройки уже изменились. Обновите раздел.')
+        if current != data.model_dump():
+            conn.execute("""UPDATE vpn_miniapp_settings SET verification_enabled=?,
+                connection_details_enabled=?,qr_enabled=?,version=version+1 WHERE id=1""",
+                (data.verification_enabled, data.connection_details_enabled, data.qr_enabled))
+            if not data.verification_enabled:
+                conn.execute("""UPDATE vpn_miniapp_profiles SET verification_expires=NULL,
+                    verification_requested_at=NULL WHERE verification_expires IS NOT NULL""")
+        return visibility(conn)
+
+
+def require_connection_details(*, qr=False):
+    with db() as conn:
+        settings = visibility(conn)
+    if not settings['connection_details_enabled'] or (qr and not settings['qr_enabled']):
+        raise HTTPException(404, 'Ручные настройки подключения недоступны')
+
+
+def add_subscription_activity(subscriptions, uid):
+    """Expose the owner's last observed WG activity, without querying panels on page load."""
+    if not any(sub['protocol'] == 'wg' for sub in subscriptions):
+        return
+    with db() as conn:
+        observations = {
+            row['id']: row for row in conn.execute("""
+                SELECT s.id, MAX(p.seen) AS last_seen, SUM(p.total_rx) AS received,
+                       SUM(p.total_tx) AS sent
+                FROM subscriptions s JOIN wg_observed_peers p ON p.subscription_id=s.id
+                WHERE s.user_id=? AND s.protocol='wg' GROUP BY s.id
+            """, (uid,))
+        }
+    for sub in subscriptions:
+        row = observations.get(sub['id'])
+        if row is not None:
+            sub.update(last_seen=row['last_seen'] or None, received=row['received'], sent=row['sent'])
 
 
 def clean_name(value):
@@ -89,12 +157,17 @@ def profile_for(conn, user):
     if row is None:
         raise HTTPException(401, 'Заново откройте приложение в Telegram')
     expires = row['verification_expires']
+    settings = visibility(conn)
+    verified_at = row['phone_verified_at'] if settings['verification_enabled'] else None
     return {
         'id': user['id'], 'telegram_id': user['telegram_id'],
         'display_name': row['display_name'] or row['telegram_name'] or 'Пользователь',
         'username': row['username'], 'photo_url': row['photo_url'], 'avatar_url': row['photo_url'],
-        'allow_public': bool(row['allow_public']), 'phone_verified': row['phone_verified_at'] is not None,
-        'phone_verified_at': row['phone_verified_at'],
+        'allow_public': bool(row['allow_public']), 'phone_verified': verified_at is not None,
+        'phone_verified_at': verified_at,
+        'verification_enabled': settings['verification_enabled'],
+        'connection_details_enabled': settings['connection_details_enabled'],
+        'qr_enabled': settings['qr_enabled'],
         'verification_expires': expires if expires and expires > time.time() else None,
     }
 
@@ -146,6 +219,8 @@ def request_verification(user=Depends(current_user)):
     with db() as conn:
         conn.execute('BEGIN IMMEDIATE')
         current = profile_for(conn, user)
+        if not current['verification_enabled']:
+            raise HTTPException(404, 'Верификация отключена')
         if current['phone_verified']:
             return {'ok': True, 'phone_verified': True, 'expires': None}
         expires = current['verification_expires']
@@ -178,7 +253,8 @@ def verify_contact(telegram_id, contact, *, message_date):
             verification_requested_at=NULL,verification_expires=NULL,updated=?
             WHERE user_id=(SELECT id FROM users WHERE telegram_id=?)
               AND phone_verified_at IS NULL AND verification_requested_at<=?
-              AND verification_expires>=? AND verification_expires>?""",
+              AND verification_expires>=? AND verification_expires>?
+              AND EXISTS(SELECT 1 FROM vpn_miniapp_settings WHERE id=1 AND verification_enabled=1)""",
             (now, now, telegram_id, message_date, message_date, now)).rowcount
     return changed == 1
 
@@ -202,12 +278,13 @@ def leaders(user=Depends(current_user)):
             WHERE p.allow_public=1 AND b.created>=? AND b.created<?
             GROUP BY b.inviter_id ORDER BY invited DESC,min(b.created),b.inviter_id LIMIT 10""",
             (start, end)).fetchall()
+        verification_enabled = visibility(conn)['verification_enabled']
         own_count = conn.execute('SELECT count(*) FROM referral_bindings WHERE inviter_id=? AND created>=? AND created<?',
                                  (user['id'], start, end)).fetchone()[0]
     return {'month': month, 'own_count': own_count, 'items': [
         {'rank': rank, 'display_name': row['display_name'] or row['telegram_name'] or 'Пользователь',
          'photo_url': row['photo_url'], 'avatar_url': row['photo_url'],
-         'phone_verified': row['phone_verified_at'] is not None, 'invited': row['invited']}
+         'phone_verified': verification_enabled and row['phone_verified_at'] is not None, 'invited': row['invited']}
         for rank, row in enumerate(rows, 1)]}
 
 

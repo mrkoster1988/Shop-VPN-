@@ -97,6 +97,27 @@ def test_existing_account_and_subscription_are_reused(client, monkeypatch):
     assert client.get('/api/me').status_code == 401
 
 
+def test_only_own_observed_traffic_is_exposed_in_subscription_card(client, monkeypatch):
+    enable(client, monkeypatch)
+    assert login(client, signed()).status_code == 200
+    uid = vpn_user(client)['id']
+    now = int(time.time())
+    with db() as conn:
+        other = conn.execute('INSERT INTO users(telegram_id,created) VALUES (?,?)', (999, now)).lastrowid
+        for sid, owner in [('me', uid), ('other', other)]:
+            conn.execute("INSERT INTO subscriptions(id,user_id,protocol,expires,state) VALUES (?,?,'wg',?,'active')",
+                         (sid, owner, now + 3600))
+        for sid, peer, rx in [('me', 'test-peer-a', 0), ('me', 'test-peer-b', 32), ('other', 'test-peer-c', 900)]:
+            conn.execute("INSERT INTO wg_observed_peers(subscription_id,peer,total_rx,total_tx,seen,sampled) VALUES (?,?,?,NULL,?,?)",
+                         (sid, peer, rx, now - 10, now))
+    response = client.get('/api/vpn-miniapp/me')
+    assert response.status_code == 200
+    items = response.json()['subscriptions']
+    assert len(items) == 1
+    assert (items[0]['id'], items[0]['received'], items[0]['sent'], items[0]['last_seen']) == ('me', 32, None, now - 10)
+    assert 'test-peer-' not in response.text
+
+
 def test_reload_reordered_query_uppercase_hash_and_replay(client, monkeypatch):
     enable(client, monkeypatch)
     raw = signed()

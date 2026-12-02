@@ -63,6 +63,14 @@ def test_checkout_uses_dedicated_invoice_and_server_verified_receipt(client, mon
     subscription = one('SELECT * FROM subscriptions')
     assert subscription['state'] == 'active'
     sid = subscription['id']
+    for action in ('config', 'download', 'qr'):
+        assert client.get(f'/api/vpn-miniapp/subscriptions/{sid}/{action}').status_code == 404
+    bootstrap(client)
+    settings = client.get('/api/vpn-miniapp/management').json()['settings']
+    route = '/api/vpn-miniapp/management/settings'
+    settings = client.put(route, json={**settings, 'connection_details_enabled': True}).json()
+    assert client.get(f'/api/vpn-miniapp/subscriptions/{sid}/qr').status_code == 404
+    assert client.put(route, json={**settings, 'qr_enabled': True}).status_code == 200
     assert client.get('/api/vpn-miniapp/subscriptions/' + sid + '/config').json()['config'] == 'fixture-wireguard-config'
     assert client.get('/api/vpn-miniapp/subscriptions/' + sid + '/download').text == 'fixture-wireguard-config'
     assert client.get('/api/vpn-miniapp/subscriptions/' + sid + '/qr').headers['content-type'] == 'image/png'
