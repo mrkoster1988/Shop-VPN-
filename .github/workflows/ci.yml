@@ -35,12 +35,22 @@ jobs:
           PANEL_UI_OUTPUT: ${{ runner.temp }}/panel-ui-screenshots
           HOST_UI_LOG_PREVIEWS: '1'
           STOREFRONT_UI_OUTPUT: ${{ runner.temp }}/shop-storefront-screenshots
+          VPN_MINIAPP_UI_OUTPUT: ${{ runner.temp }}/vpn-miniapp-screenshots
         run: |
           node tests/panel_wizard_browser.cjs
           node tests/wg_fleet_browser.cjs
           node tests/updates_browser.cjs
           node tests/storefront_compact_browser.cjs
           node tests/mobile_turnkey_browser.cjs
+          node tests/vpn_miniapp_browser.cjs
+      - name: Save synthetic VPN Mini App screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pushok-vpn-miniapp-screenshots
+          path: ${{ runner.temp }}/vpn-miniapp-screenshots/
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Save synthetic storefront desktop and mobile screenshots
         if: always()
         uses: actions/upload-artifact@v4

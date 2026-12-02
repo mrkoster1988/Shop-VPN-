@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#071625">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="vpn-base" content="__BASE_PATH__">
+  <title>Pushok VPN · Mini App</title>
+  <link rel="stylesheet" href="__BASE_PATH__/static/vpn-miniapp.css">
+  <script src="__BASE_PATH__/static/vpn/vendor/telegram-web-app.baa788a6f686.js" defer></script>
+  <script src="__BASE_PATH__/static/flow-links.js" defer></script>
+  <script src="__BASE_PATH__/static/vpn-miniapp.js" defer></script>
+</head>
+<body class="vpn-miniapp" data-vpn-miniapp="true">
+  <a class="skip-link" href="#screen">Перейти к содержимому</a>
+  <div class="app-frame">
+    <header class="topbar">
+      <button id="back" type="button" class="icon-button" aria-label="Назад" hidden>‹</button>
+      <a class="brand" href="#/home" aria-label="Pushok VPN — главная"><img src="__BASE_PATH__/static/vpn/pushok-pencil.webp" alt="" width="36" height="40"><span><strong id="page-label">puShok</strong><small id="brand-caption">VPN</small></span></a>
+      <button id="refresh" type="button" class="icon-button" aria-label="Обновить данные" hidden>↻</button>
+      <a id="notification-shortcut" class="icon-button" href="#/notifications" aria-label="Уведомления" hidden><span id="unread-count" class="unread-count" hidden></span></a>
+      <a id="profile-shortcut" class="profile-shortcut" href="#/profile" aria-label="Открыть профиль" hidden></a>
+      <details class="top-help" id="top-help"><summary aria-label="Подсказка">?</summary><div class="help-popup"><p id="screen-hint">Подписки Pushok в Telegram.</p><a href="__BASE_PATH__/vpn/legal/support" target="_blank" rel="noopener noreferrer">Помощь и поддержка</a></div></details>
+    </header>
+    <main id="screen" tabindex="-1">
+      <section id="entry" class="entry-card" aria-labelledby="entry-title">
+        <div class="loading-cat" aria-hidden="true"><img src="__BASE_PATH__/static/vpn/pushok-loading-cat.webp" width="850" height="638" alt=""></div>
+        <p class="eyebrow">PUSHOK VPN</p><h1 id="entry-title">Пушок готовит кабинет…</h1>
+        <p id="entry-status" role="status" aria-live="polite">Проверяем вход через Telegram.</p>
+        <button id="retry-login" type="button" class="primary" hidden>Повторить вход</button>
+        <a id="open-bot" class="button" hidden target="_blank" rel="noopener noreferrer">Открыть в Telegram</a>
+        <noscript><p>Включите JavaScript и откройте приложение в Telegram.</p></noscript>
+      </section>
+      <div id="workspace" hidden></div>
+    </main>
+    <footer class="legal-links" aria-label="Документы и поддержка"><a href="__BASE_PATH__/vpn/legal/terms" target="_blank" rel="noopener noreferrer">Условия продажи</a><a href="__BASE_PATH__/vpn/legal/privacy" target="_blank" rel="noopener noreferrer">Конфиденциальность</a><a href="__BASE_PATH__/vpn/legal/support" target="_blank" rel="noopener noreferrer">Поддержка</a></footer>
+  </div>
+  <nav id="bottom-nav" class="bottom-nav" aria-label="Основные разделы" hidden></nav>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <dialog id="sheet" aria-labelledby="sheet-title"><header class="sheet-heading"><h2 id="sheet-title"></h2><button id="close-sheet" type="button" class="icon-button" aria-label="Закрыть">×</button></header><div id="sheet-body"></div></dialog>
+</body>
+</html>

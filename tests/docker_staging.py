@@ -205,6 +205,20 @@ class Staging:
                      'flow_wireguard_device_versions','flow_wireguard_device_links',
                      'flow_wireguard_v2_versions','flow_wireguard_device_v2_versions','flow_wireguard_v3_versions','flow_wireguard_device_v3_versions',
                      'flow_auto_policy','flow_auto_grants','flow_guest_trials','flow_owner_extensions','flow_bridge_identities','flow_bridge_devices','flow_bridge_nonces','staff_role_assignments','staff_role_policies','shop_runtime_settings','staff_permission_limits','shop_payment_policy','shop_finance_entries','shop_finance_actions','server_routing_policy','server_routing_nodes','server_probe_history','shop_id_policy','shop_id_links','shop_id_requests','shop_id_sessions','mtproxy_web_requests'}
+        # The disposable upgrade fixture starts at v0.021. Keep the explicit
+        # allowlist current with tables introduced by later schema migrations;
+        # historical tables and values are still compared above.
+        allowed_new|={'sqlite_sequence','vpn_miniapp_profiles','vpn_miniapp_notice_reads',
+                     'vpn_miniapp_orders','vpn_miniapp_payment_incidents','vpn_miniapp_proofs',
+                     'wg_fleet_audit','wg_fleet_dns_records','wg_fleet_endpoint_alternates',
+                     'wg_fleet_endpoint_health','wg_fleet_endpoint_probe_tokens','wg_fleet_endpoint_probes',
+                     'wg_fleet_failures','wg_fleet_health','wg_fleet_moves','wg_fleet_nodes',
+                     'wg_fleet_operations','wg_fleet_placements','wg_fleet_policy','wg_fleet_probe_tokens',
+                     'wg_fleet_probes','wg_fleet_requests','wg_fleet_resilience_policy',
+                     'wg_fleet_revocations','wg_fleet_topology','wg_observer_hosts',
+                     'wg_observer_installations','wg_observer_jobs','vpn_miniapp_orders',
+                     'vpn_miniapp_payment_incidents','vpn_miniapp_profiles','vpn_miniapp_proofs',
+                     'vpn_miniapp_notice_reads'}
         allowed_new|=WG_FLEET_NEW_TABLES
         added=sorted(set(new)-set(old))
         check_new_wg_fleet_tables(current,added)
@@ -226,6 +240,10 @@ class Staging:
         for table in ('flow_bridge_identities','flow_bridge_devices','flow_bridge_nonces'):
             check(table not in added or current['counts'].get(table) == 0,
                   'Automatic identity bridge created users/devices during migration')
+        for table in ('vpn_miniapp_profiles','vpn_miniapp_notice_reads','vpn_miniapp_orders',
+                      'vpn_miniapp_payment_incidents','vpn_miniapp_proofs'):
+            check(table not in added or current['counts'].get(table) == 0,
+                  'VPN Mini App migration created user or payment data')
         check('flow_guest_trials' not in added or current['counts'].get('flow_guest_trials') == 0,
               'Unexpected guest trials during migration')
         check('flow_auto_grants' not in added or current['counts'].get('flow_auto_grants') == 0,

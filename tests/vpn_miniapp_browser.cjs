@@ -1,0 +1,247 @@
+// Standalone VPN Mini App browser regression. All people, orders, signatures
+// and payment callbacks below are synthetic; no Telegram or VPN service is called.
+const fs = require('node:fs');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const {chromium} = require('playwright');
+const root = path.resolve(__dirname, '..');
+const output = process.env.VPN_MINIAPP_UI_OUTPUT || '/tmp/pushok-vpn-miniapp-ui';
+fs.mkdirSync(output, {recursive: true});
+const origin = 'https://pushok.test';
+const rawLaunch = 'auth_date=1900000000&hash=synthetic_signature_only&user=%7B%22id%22%3A1234%7D';
+const referral = 'a'.repeat(24);
+const now = Math.floor(Date.now() / 1000);
+const plan = {id: 'month', name: 'Месяц', price: 140, stars: 140, days: 30, version: 4, device_limit: 4, enabled: true, free_activation_limit: 0, free_traffic_gb: 0, free_auto_renew: false, free_max_renewals: 0};
+const newCatalog = () => ({currency: 'XTR', payment_available: true, payment_policy_version: 3, protocols: [{id: 'wg', name: 'WireGuard', available: true}, {id: 'xui', name: 'VLESS', available: true}], plans: [{...plan}, {...plan, id: 'quarter', name: 'Три месяца', days: 90, price: 390, stars: 390}], support: 'Поддержка тестового сервиса', terms: 'Условия тестовой покупки'});
+const newReferrals = () => ({policy: {enabled: true, days: 7, min_stars: 50, min_rub: 100, version: 2}, can_share: true, can_bind: false, url: null, balance_days: 7, earned_days: 7, spent_days: 0, invited: 3, rewarded: 1, history: []});
+
+async function fixture(browser, options = {}) {
+  const base = options.rootPath ? '' : '/shop';
+  const page = await browser.newPage({viewport: {width: options.width || 390, height: 844}, reducedMotion: 'reduce'});
+  const state = {calls: [], errors: [], unexpected: [], staff: false, expired: false, flow: false, order: null, noticesRead: false,
+    profile: {id: 1, telegram_id: 1234, display_name: options.longName ? 'ОченьДлинноеИмяБезПробеловДляПроверкиМобильногоИнтерфейсаПушок' : 'Тестовый пользователь', avatar_url: '', phone_verified: false, allow_public: false},
+    referrals: newReferrals(), catalog: newCatalog(), subscriptions: options.empty ? [] : [{id: 'sub-test', protocol: 'wg', state: 'active', primary_key_state: 'active', expires: now + 864000, device_limit: 4}], leaders: options.empty ? [] : [{rank: 1, display_name: 'Участник теста', invited: 3, phone_verified: true}], releaseMe: null};
+  if (options.referral) { state.referrals.can_bind = true; state.referrals.can_share = false; state.referrals.balance_days = 0; state.subscriptions = []; }
+  if (options.subscriptions) state.subscriptions = options.subscriptions;
+  state.flow = Boolean(options.flowEnabled);
+  page.on('pageerror', error => state.errors.push(error.message));
+  await page.addInitScript(({launch, noTelegram}) => {
+    window.__invoiceCalls = []; window.__telegramLinks = []; window.__backVisible = false;
+    window.Telegram = {WebApp: {initData: noTelegram ? '' : launch, colorScheme: 'dark', safeAreaInset: {top: 20, bottom: 20}, contentSafeAreaInset: {top: 12, bottom: 0},
+      ready() {}, expand() {}, setHeaderColor() {}, setBackgroundColor() {}, onEvent() {}, isVersionAtLeast() {return true;},
+      BackButton: {show() {window.__backVisible = true;}, hide() {window.__backVisible = false;}, onClick(fn) {window.__back = fn;}},
+      openTelegramLink(url) {window.__telegramLinks.push(url);},
+      openInvoice(url, callback) {window.__invoiceCalls.push(url); window.__finishInvoice = callback;},
+      requestContact(callback) {callback(true);}, addToHomeScreen() {window.__shortcutAdded = true;}
+    }};
+  }, {launch: options.signedReferral ? rawLaunch + '&start_param=vpnref_' + referral : rawLaunch, noTelegram: options.noTelegram});
+  await page.route('**/*', async route => {
+    const req = route.request(), url = new URL(req.url()), p = options.rootPath ? '/shop' + url.pathname : url.pathname, method = req.method();
+    if (url.origin !== origin) { state.unexpected.push(url.href); return route.abort(); }
+    if (p === '/shop/vpn') return route.fulfill({contentType: 'text/html', body: fs.readFileSync(path.join(root, 'app/static/vpn-miniapp.html'), 'utf8').replaceAll('__BASE_PATH__', base)});
+    if (p.startsWith('/shop/static/')) {
+      if (p.endsWith('telegram-web-app.baa788a6f686.js')) return route.fulfill({contentType: 'text/javascript', body: ''});
+      const rel = p.slice('/shop/static/'.length), local = path.join(root, 'app/static', rel);
+      if (!local.startsWith(path.join(root, 'app/static') + path.sep) || !fs.existsSync(local)) { state.unexpected.push(p); return route.abort(); }
+      const types = {'.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.webp': 'image/webp', '.svg': 'image/svg+xml'};
+      return route.fulfill({contentType: types[path.extname(local)] || 'text/plain', body: fs.readFileSync(local)});
+    }
+    if (p.startsWith('/shop/vpn/legal/')) return route.fulfill({contentType: 'text/html', body: '<h1>Тестовый документ</h1>'});
+    const body = method === 'GET' ? null : req.postDataJSON(); state.calls.push({p, method, body});
+    if (p === '/shop/api/auth/vpn-miniapp') { state.expired = false; return route.fulfill({json: {ok: true}}); }
+    if (p === '/shop/api/auth/vpn-miniapp/logout') { state.expired = true; return route.fulfill({json: {ok: true}}); }
+    if (p === '/shop/api/admin/auth/login') { state.staff = true; return route.fulfill({json: {ok: true}}); }
+    if (p === '/shop/api/admin/auth/logout') { state.staff = false; return route.fulfill({json: {ok: true}}); }
+    const api = p.replace('/shop/api/vpn-miniapp', '');
+    if (api === '/config') return route.fulfill(options.configFailure ? {status: 503, json: {detail: 'Test configuration unavailable'}} : {json: {name: 'Pushok VPN', bot_url: 'https://t.me/pushok_vpn_test_bot', terms: 'Условия теста', support: 'Поддержка теста'}});
+    if (state.expired) return route.fulfill({status: 401, json: {detail: 'Сессия завершена'}});
+    if (api === '/me') {
+      if (state.delayMe) { const snapshot = {id: 1, telegram_id: 1234, subscriptions: state.subscriptions, orders: state.order ? [state.order] : [], referrals: state.referrals}; await new Promise(resolve => {state.releaseMe = resolve; state.onMeDelayed?.();}); return route.fulfill({json: snapshot}).catch(() => {}); }
+      return route.fulfill({json: {id: 1, telegram_id: 1234, subscriptions: state.subscriptions, orders: state.order ? [state.order] : [], referrals: state.referrals}});
+    }
+    if (api === '/catalog') return route.fulfill({json: state.catalog});
+    if (api === '/profile') { if (method === 'PATCH') Object.assign(state.profile, body); return route.fulfill({json: state.profile}); }
+    if (api === '/profile/verification/request') return route.fulfill({json: {ok: true, expires: now + 300}});
+    if (api === '/leaders') return route.fulfill({json: {month: '2026-11', items: state.leaders, own_count: 3}});
+    if (api === '/referrals') return route.fulfill({json: state.referrals});
+    if (api === '/referrals/code') { state.referrals.url = 'https://t.me/pushok_vpn_test_bot?start=vpnref_' + referral; return route.fulfill({json: state.referrals}); }
+    if (api === '/referrals/bind') { state.referrals.bound = {rewarded: false}; state.referrals.can_bind = false; return route.fulfill({json: state.referrals}); }
+    if (api === '/access/start') return route.fulfill({json: {ok: true}});
+    if (api === '/notifications') return route.fulfill({json: {items: options.empty ? [] : [{id: 'order:test', title: 'Тестовое событие', text: 'Заказ ожидает оплаты.', created: null, unread: !state.noticesRead, view: 'history'}], unread: options.empty || state.noticesRead ? 0 : 1}});
+    if (api === '/notifications/read') { state.noticesRead = true; return route.fulfill({json: {ok: true}}); }
+    if (api === '/orders' && method === 'POST') { state.order = {id: 'order-test', protocol: 'wg', plan_name: 'Месяц', days: 30, amount: 140, currency: 'XTR', method: 'stars', status: 'pending', payment_url: 'https://t.me/$fixture_invoice', created: now, progress: {message: 'Ожидаем оплату'}}; return route.fulfill({json: state.order}); }
+    if (api === '/orders/order-test') return route.fulfill({json: state.order});
+    if (api === '/subscriptions/sub-test/config') return route.fulfill({json: {protocol: 'wg', config: '[Interface]\nPrivateKey = synthetic_not_a_key\nAddress = 192.0.2.1/32'}});
+    if (api === '/subscriptions/sub-test/qr') return route.fulfill({contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQ1cAAAAASUVORK5CYII=', 'base64')});
+    if (api === '/subscriptions/sub-test/flow') {
+      if (options.flowFailure) return route.fulfill({status: 503, json: {detail: 'Flow временно недоступен'}});
+      if (method === 'PUT') state.flow = true;
+      return route.fulfill({json: {enabled: state.flow, version: 1, url: state.flow ? 'https://subscriptions.example/sub/synthetic_private_link' : null}});
+    }
+    if (api === '/management') return route.fulfill(state.staff ? {json: {actor: {role: 'owner', role_label: 'Владелец', email: 'staff@example.test'}, summary: {users: 5, active: 3, pending_orders: 1}, plans: state.catalog.plans, can_edit_plans: true}} : {status: 401, json: {detail: 'Войдите как сотрудник'}});
+    if (api.startsWith('/management/plans') && ['PUT', 'POST'].includes(method)) return route.fulfill({json: {...body, version: 5}});
+    state.unexpected.push(method + ' ' + p); return route.fulfill({status: 404, json: {detail: 'Unexpected test API'}});
+  });
+  await page.goto(origin + base + '/vpn' + (options.query || '') + (options.launchHash ? '#tgWebAppData=should_disappear' : ''));
+  if (options.configFailure) await page.getByText('Test configuration unavailable', {exact: true}).waitFor();
+  else if (options.noTelegram) await page.locator('#entry-status').filter({hasText: 'Откройте Mini App'}).waitFor();
+  else await page.locator('#workspace:not([hidden])').waitFor();
+  return {page, state, close: () => page.close()};
+}
+async function screen(page, route) {
+  await page.evaluate(value => {location.hash = '/' + value;}, route);
+  await page.locator('[data-screen="' + route + '"]').waitFor();
+  await page.waitForFunction(() => !document.querySelector('#workspace .loading-line'));
+}
+async function noOverflow(page, label) {
+  const result = await page.evaluate(() => ({width: innerWidth, doc: document.documentElement.scrollWidth, offenders: [...document.querySelectorAll('body *')].map(node => {const r = node.getBoundingClientRect(); return {tag: node.tagName, id: node.id, cls: typeof node.className === 'string' ? node.className : '', left: r.left, right: r.right, width: r.width};}).filter(r => r.width && (r.left < -1 || r.right > innerWidth + 1)).slice(0, 8)}));
+  assert.equal(result.doc <= result.width, true, label + ': ' + JSON.stringify(result));
+}
+
+(async () => {
+  const installedChromium = chromium.executablePath();
+  const executablePath = process.env.PLAYWRIGHT_EXECUTABLE_PATH || (fs.existsSync(installedChromium) ? installedChromium : undefined);
+  const browser = await chromium.launch({headless: true, args: ['--no-sandbox'], ...(executablePath ? {executablePath} : {})});
+  const checked = [];
+  try {
+    for (const width of [320, 390, 768]) {
+      const {page, state} = await fixture(browser, {width, longName: true, launchHash: true});
+      try {
+        await page.waitForFunction(() => !document.querySelector('#workspace .loading-line'));
+        assert.equal(new URL(page.url()).hash, '#/home');
+        assert.equal(await page.locator('#bottom-nav a').count(), 5);
+        assert.equal(await page.locator('.connect-button').isVisible(), true);
+        assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--safe-top')), '32px');
+        assert.equal(await page.locator('script[src*="/app.js"]').count(), 0);
+        await page.screenshot({path: path.join(output, 'vpn-home-' + width + '.png'), fullPage: true});
+        for (const route of ['home', 'plans', 'subscriptions', 'profile', 'leaders', 'referrals', 'payments', 'notifications', 'help', 'management']) {
+          await screen(page, route); await noOverflow(page, route + ' @ ' + width);
+          if (width === 390) await page.screenshot({path: path.join(output, 'vpn-' + route + '.png'), fullPage: true});
+        }
+        await screen(page, 'profile');
+        assert.equal(await page.locator('.profile-identity .verified-badge').count(), 0);
+        await page.getByLabel('Показывать мой профиль в рейтинге приглашений').check();
+        await page.getByRole('button', {name: 'Сохранить профиль', exact: true}).click();
+        await page.getByText('Профиль сохранён.', {exact: true}).waitFor(); assert.equal(state.profile.allow_public, true);
+        await screen(page, 'referrals'); await page.getByRole('button', {name: 'Создать ссылку'}).click(); await page.getByText('Поделиться в Telegram', {exact: true}).waitFor();
+        await screen(page, 'notifications'); await page.getByRole('button', {name: 'Прочитать все'}).click(); await page.getByText('Непрочитанных: 0', {exact: true}).waitFor();
+        assert.equal(await page.locator('.notice-card time').count(), 0);
+        await screen(page, 'management'); await page.getByLabel('Email сотрудника').fill('staff@example.test'); await page.getByLabel('Пароль', {exact: true}).fill('synthetic-password-only'); await page.getByRole('button', {name: 'Войти в управление'}).click();
+        await page.getByText('Владелец', {exact: true}).waitFor(); await page.getByRole('button', {name: 'Изменить тариф Месяц', exact: true}).click(); await page.getByLabel('Название', {exact: true}).fill('Обновлённый месяц'); await noOverflow(page, 'plan editor @ ' + width); await page.getByRole('button', {name: 'Сохранить тариф', exact: true}).click(); await page.getByText('Тариф сохранён', {exact: true}).waitFor();
+        assert.equal(state.calls.find(call => call.p.endsWith('/management/plans/month') && call.method === 'PUT').body.version, 4);
+        assert.deepEqual(state.errors, []); assert.deepEqual(state.unexpected, []); checked.push('screens-' + width);
+      } finally {await page.close();}
+    }
+    {
+      const {page, state} = await fixture(browser, {query: '?view=subscriptions'});
+      try {
+        await page.locator('[data-screen="subscriptions"]').waitFor();
+        assert.equal(state.calls.some(call => call.p.endsWith('/sub-test/flow')), false, 'Opening subscriptions does not fetch or create an import link');
+        await page.getByRole('button', {name: 'Открыть в Pushok Flow', exact: true}).click(); await page.getByRole('button', {name: 'Создать ссылку для Flow'}).click();
+        const link = page.getByRole('link', {name: 'Открыть Pushok Flow', exact: true}); await link.waitFor(); const href = new URL(await link.getAttribute('href'));
+        assert.equal(href.search, ''); assert.equal(href.pathname, '/shop/static/flow-import.html'); assert.ok(href.hash.includes('synthetic_private_link'));
+        await page.getByRole('button', {name: 'Закрыть', exact: true}).click(); await screen(page, 'plans'); await page.getByRole('button', {name: 'Продлить', exact: true}).first().click();
+        await page.getByLabel('Принимаю условия продажи и политику конфиденциальности').check(); await page.getByRole('button', {name: 'Перейти к оплате'}).click(); await page.getByRole('button', {name: 'Оплатить 140 ★'}).waitFor();
+        const checkout = state.calls.find(call => call.p.endsWith('/orders') && call.method === 'POST'); assert.equal(checkout.body.plan_version, 4); assert.equal(checkout.body.accept_terms, true); assert.equal(checkout.body.payment_policy_version, 3);
+        await page.getByRole('button', {name: 'Оплатить 140 ★'}).click(); await page.waitForFunction(() => window.__invoiceCalls.length === 1); await page.evaluate(() => window.__finishInvoice('cancelled'));
+        await page.getByRole('button', {name: 'Оплатить 140 ★'}).waitFor({state: 'visible'}); await page.waitForFunction(() => !document.querySelector('#sheet-body button.primary').disabled);
+        await page.getByRole('button', {name: 'Оплатить 140 ★'}).click(); await page.waitForFunction(() => window.__invoiceCalls.length === 2); await page.evaluate(() => window.__finishInvoice('paid'));
+        await page.getByText('Ожидает оплаты', {exact: true}).waitFor(); assert.equal(state.order.status, 'pending', 'Paid browser callback never credits access');
+        assert.equal(state.calls.filter(call => call.method === 'POST' && /paid|confirm|success/.test(call.p)).length, 0);
+        state.order.status = 'paid'; state.order.progress.message = 'Готовим доступ'; await page.getByRole('button', {name: 'Проверить статус'}).click(); await page.getByText('Оплачено · готовим доступ', {exact: true}).waitFor();
+        state.order.status = 'active'; state.order.progress.message = 'Готово'; await page.getByRole('button', {name: 'Проверить статус'}).click(); await page.getByRole('button', {name: 'Открыть подписки'}).waitFor();
+        await page.getByRole('button', {name: 'Открыть подписки'}).click();
+        await screen(page, 'profile'); await page.getByRole('button', {name: 'Подтвердить номер'}).click();
+        await page.waitForFunction(() => document.querySelector('#workspace').textContent.includes('Проверяем подтверждение'));
+        assert.equal(await page.locator('.profile-identity .verified-badge').count(), 0, 'Contact callback alone does not verify'); state.profile.phone_verified = true;
+        await page.getByRole('heading', {name: 'Номер подтверждён'}).waitFor();
+        await page.getByRole('button', {name: 'Выйти из Mini App', exact: true}).click(); await page.getByRole('button', {name: 'Выйти', exact: true}).click(); await page.locator('#entry-status').filter({hasText: 'Вы вышли'}).waitFor();
+        assert.equal(await page.locator('#workspace').textContent(), ''); assert.equal(await page.locator('#sheet-body').textContent(), ''); assert.equal(await page.locator('#profile-shortcut').textContent(), '');
+        const stores = await page.evaluate(() => JSON.stringify([Object.entries(localStorage), Object.entries(sessionStorage)])); assert.equal(stores.includes(rawLaunch), false); assert.equal(stores.includes('synthetic_private_link'), false);
+        assert.deepEqual(state.errors, []); assert.deepEqual(state.unexpected, []); checked.push('checkout-contact-flow-logout');
+      } finally {await page.close();}
+    }
+    {
+      const {page, state} = await fixture(browser, {rootPath: true, query: '?view=subscriptions', flowEnabled: true, width: 320});
+      try {
+        const skip = page.getByRole('link', {name: 'Перейти к содержимому'});
+        await skip.focus(); await page.keyboard.press('Enter');
+        assert.equal(await page.evaluate(() => document.activeElement.id), 'screen');
+        assert.equal(new URL(page.url()).hash, '#/subscriptions');
+        await page.getByRole('button', {name: 'Открыть в Pushok Flow', exact: true}).click();
+        const link = page.getByRole('link', {name: 'Открыть Pushok Flow', exact: true}); await link.waitFor();
+        const href = new URL(await link.getAttribute('href'));
+        assert.equal(href.pathname, '/static/flow-import.html'); assert.equal(href.search, ''); assert.ok(href.hash.includes('synthetic_private_link'));
+        assert.equal(state.calls.filter(call => call.p.endsWith('/sub-test/flow')).map(call => call.method).join(','), 'GET');
+        assert.equal(await page.locator('.legal-links a').first().getAttribute('href'), '/vpn/legal/terms');
+        await noOverflow(page, 'Flow on Shop subdomain @ 320');
+        assert.deepEqual(state.errors, []); assert.deepEqual(state.unexpected, []); checked.push('root-path-existing-flow-link');
+      } finally {await page.close();}
+    }
+    {
+      const {page, state} = await fixture(browser, {query: '?view=subscriptions', flowFailure: true, subscriptions: [
+        {id: 'sub-test', protocol: 'wg', state: 'active', expires: now + 86400},
+        {id: 'vmess-test', protocol: 'vmess', state: 'active', expires: now + 86400},
+        {id: 'expired', protocol: 'wg', state: 'active', expires: now - 60},
+        {id: 'pending', protocol: 'xui', state: 'pending', expires: now + 86400},
+        {id: 'rotating', protocol: 'wg', state: 'active', primary_key_state: 'rotating', expires: now + 86400},
+      ]});
+      try {
+        const cards = page.locator('#workspace article');
+        assert.equal(await cards.getByRole('button', {name: 'Открыть в Pushok Flow', exact: true}).count(), 1);
+        assert.equal(await cards.getByRole('button', {name: 'Настройки и QR-код', exact: true}).count(), 2);
+        assert.equal(await cards.nth(1).getByRole('button', {name: 'Настройки и QR-код', exact: true}).count(), 1);
+        await cards.first().getByRole('button', {name: 'Открыть в Pushok Flow', exact: true}).click();
+        const dialog = page.getByRole('dialog');
+        await dialog.getByText('Flow временно недоступен', {exact: true}).waitFor();
+        await dialog.getByRole('button', {name: 'Настройки и QR-код', exact: true}).click();
+        await dialog.getByLabel('Личные настройки подключения').waitFor();
+        await dialog.getByRole('button', {name: 'Показать QR-код', exact: true}).click();
+        await page.waitForFunction(() => document.querySelector('.config-qr')?.naturalWidth > 0);
+        assert.deepEqual(state.errors, []); assert.deepEqual(state.unexpected, []); checked.push('flow-unavailable-manual-fallback-and-access-states');
+      } finally {await page.close();}
+    }
+    for (const accept of [true, false]) {
+      const {page, state} = await fixture(browser, {referral: true, signedReferral: true});
+      try {
+        await page.locator('[data-screen="referrals"]').waitFor(); await page.getByRole('button', {name: 'Принять приглашение'}).waitFor();
+        assert.equal(state.calls.find(call => call.p.endsWith('/auth/vpn-miniapp')).body.defer_access, true);
+        assert.equal(state.calls.some(call => call.p.endsWith('/referrals/bind')), false);
+        if (accept) { await page.getByLabel('Принимаю условия реферальной программы').check(); await page.getByRole('button', {name: 'Принять приглашение'}).click(); await page.getByText('Приглашение принято', {exact: true}).waitFor(); }
+        else { await page.getByRole('button', {name: 'Продолжить без приглашения'}).click(); await page.locator('[data-screen="home"]').waitFor(); assert.equal(state.calls.filter(call => call.p.endsWith('/access/start')).length, 1); }
+        assert.equal(new URL(page.url()).searchParams.has('ref'), false);
+        await page.reload(); await page.locator('#workspace:not([hidden])').waitFor();
+        const logins = state.calls.filter(call => call.p.endsWith('/auth/vpn-miniapp')); assert.equal(logins.at(-1).body.defer_access, false, 'Completed referral choice survives same-launch reload');
+        assert.deepEqual(state.errors, []); assert.deepEqual(state.unexpected, []); checked.push(accept ? 'referral-accept' : 'referral-decline');
+      } finally {await page.close();}
+    }
+    {
+      const {page, state} = await fixture(browser, {empty: true, width: 320});
+      try {for (const route of ['home', 'subscriptions', 'payments', 'leaders', 'notifications']) {await screen(page, route); await noOverflow(page, 'empty ' + route); } assert.deepEqual(state.errors, []); assert.deepEqual(state.unexpected, []); checked.push('empty-states');} finally {await page.close();}
+    }
+    {
+      const {page, state} = await fixture(browser, {noTelegram: true, launchHash: true});
+      try {assert.equal(state.calls.some(call => call.p.endsWith('/auth/vpn-miniapp')), false); assert.equal(await page.locator('#workspace').isVisible(), false); assert.equal(await page.locator('.legal-links a').count(), 3); assert.equal(page.url().includes('tgWebAppData'), false); await page.screenshot({path: path.join(output, 'vpn-open-in-telegram.png'), fullPage: true}); assert.deepEqual(state.errors, []); checked.push('outside-telegram');} finally {await page.close();}
+    }
+    {
+      const {page, state} = await fixture(browser);
+      try {state.expired = true; await page.evaluate(() => {location.hash = '/management';}); await page.locator('#entry-status').filter({hasText: 'Сессия завершена'}).waitFor(); assert.equal(await page.locator('#workspace').textContent(), ''); assert.equal(await page.getByLabel('Email сотрудника').count(), 0); checked.push('expired-management');} finally {await page.close();}
+    }
+    {
+      const {page, state} = await fixture(browser, {configFailure: true, launchHash: true});
+      try {assert.equal(page.url().includes('tgWebAppData'), false, 'Launch credentials stripped even when public config fails'); assert.equal(state.calls.some(call => call.p.endsWith('/auth/vpn-miniapp')), false); assert.deepEqual(state.errors, []); checked.push('config-failure-url-cleanup');} finally {await page.close();}
+    }
+    {
+      const {page, state} = await fixture(browser);
+      try {
+        const delayed = new Promise(resolve => {state.onMeDelayed = resolve;}); state.delayMe = true;
+        await page.getByRole('button', {name: 'Обновить данные'}).click(); await delayed;
+        await screen(page, 'profile'); await page.getByRole('button', {name: 'Выйти из Mini App', exact: true}).click(); await page.getByRole('button', {name: 'Выйти', exact: true}).click();
+        await page.locator('#entry-status').filter({hasText: 'Вы вышли'}).waitFor(); state.releaseMe();
+        await page.waitForFunction(() => !document.getElementById('refresh').disabled);
+        assert.equal(await page.locator('#workspace').textContent(), ''); assert.equal(await page.locator('#workspace').isVisible(), false); assert.deepEqual(state.errors, []); checked.push('late-account-after-logout');
+      } finally {state.releaseMe?.(); await page.close();}
+    }
+  } finally {await browser.close();}
+  console.log(JSON.stringify({status: 'passed', checked, output, note: 'Synthetic browser fixtures; not a live Telegram payment or VPN traffic test.'}));
+})().catch(error => {console.error(error); process.exit(1);});

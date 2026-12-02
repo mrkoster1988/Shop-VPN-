@@ -123,13 +123,20 @@ def quote(data,user):
         return quote_locked(conn,data,user)[0]
 
 
-def make_order(data,user,method,email,*,order_id=None):
+def make_order(data,user,method,email,*,order_id=None,channel='shop'):
+    if channel not in ('shop', 'vpn'):
+        raise ValueError('Unknown sales channel')
+    def same_channel(conn, order):
+        dedicated = conn.execute('SELECT 1 FROM vpn_miniapp_orders WHERE order_id=?', (order['id'],)).fetchone()
+        if bool(dedicated) != (channel == 'vpn'):
+            raise HTTPException(409, 'Заказ оформлен в другом кабинете. Проверьте историю платежей.')
     code=normalize(data.promo_code)
     with db() as conn:
         conn.execute('BEGIN IMMEDIATE')
         if order_id is not None:
             old=conn.execute('SELECT * FROM orders WHERE id=?',(order_id,)).fetchone()
             if old:
+                same_channel(conn, old)
                 expected=(user['id'],data.protocol,data.plan,data.plan_version,method,data.quoted_amount,data.quote_currency)
                 if tuple(old[k] for k in ('user_id','protocol','plan','plan_version','method','amount','currency'))!=expected:
                     raise HTTPException(409,'Условия заказа изменились')
@@ -137,6 +144,7 @@ def make_order(data,user,method,email,*,order_id=None):
         if code:
             previous=conn.execute('SELECT o.* FROM coupon_uses u JOIN coupons c ON c.id=u.coupon_id JOIN orders o ON o.id=u.order_id WHERE u.user_id=? AND c.code=?',(user['id'],code)).fetchone()
             if previous:
+                same_channel(conn, previous)
                 order=dict(previous)
                 expected=(data.plan,data.protocol,data.plan_version,method,data.promo_version,data.quoted_amount,data.quote_currency)
                 actual=tuple(order[k] for k in ('plan','protocol','plan_version','method','promo_version','amount','currency'))
@@ -153,10 +161,18 @@ def make_order(data,user,method,email,*,order_id=None):
             if data.promo_version is not None:raise HTTPException(422,'Версия промокода указана без кода')
             now = int(time.time())
             retry_start = now - (int(platega.LINK_LIFETIME.total_seconds()) if method == 'platega' else 1800)
+            issuer = None
+            if channel == 'vpn':
+                from . import vpn_sales
+                issuer = vpn_sales.bot_id()
             previous = conn.execute("""SELECT * FROM orders WHERE user_id=? AND protocol=? AND plan=? AND method=?
                 AND plan_version=? AND promo_id IS NULL AND kind='purchase' AND status='pending'
-                AND (created>? OR (method='platega' AND payment_id IS NOT NULL)) ORDER BY created DESC,id LIMIT 1""",
-                (user['id'],data.protocol,data.plan,method,data.plan_version,retry_start)).fetchone()
+                AND (created>? OR (method='platega' AND payment_id IS NOT NULL))
+                AND EXISTS(SELECT 1 FROM vpn_miniapp_orders v WHERE v.order_id=orders.id)=?
+                AND (? IS NULL OR EXISTS(SELECT 1 FROM vpn_miniapp_orders v
+                    WHERE v.order_id=orders.id AND v.bot_id=?))
+                ORDER BY created DESC,id LIMIT 1""",
+                (user['id'],data.protocol,data.plan,method,data.plan_version,retry_start,int(channel=='vpn'),issuer,issuer)).fetchone()
             if previous:return dict(previous)
         runtime_settings.require_sale(conn,user,data.protocol)
         if method=='free':
@@ -181,5 +197,8 @@ def make_order(data,user,method,email,*,order_id=None):
         oid=order_id or str(uuid.uuid4());now=int(time.time())
         conn.execute('INSERT INTO orders(id,user_id,protocol,plan,days,amount,created,receipt_email,currency,method,plan_version,plan_name,device_limit,base_amount,discount,promo_id,promo_code,promo_version,promo_percent,status,free_traffic_gb,free_auto_renew,free_max_renewals) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (oid,user['id'],data.protocol,data.plan,result['days'],result['amount'],now,email,result['currency'],method,result['plan_version'],result['plan_name'],result['device_limit'],result['base_amount'],result['discount'],coupon['id'] if coupon else None,code,result['promo_version'],result['promo_percent'],'paid' if method=='free' else 'pending',result['free_traffic_gb'],result['free_auto_renew'],result['free_max_renewals']))
+        if channel == 'vpn':
+            from . import vpn_sales
+            conn.execute('INSERT INTO vpn_miniapp_orders(order_id,bot_id) VALUES (?,?)', (oid,vpn_sales.bot_id()))
         if coupon:conn.execute('INSERT INTO coupon_uses(coupon_id,user_id,order_id,created) VALUES (?,?,?,?)',(coupon['id'],user['id'],oid,now))
         return dict(conn.execute('SELECT * FROM orders WHERE id=?',(oid,)).fetchone())
