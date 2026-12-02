@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field, field_validator, ValidationError, model_v
 from starlette.applications import Starlette
 from starlette.routing import Mount
 from . import ads_bookings as bookings, ads_finance as finance
-from . import bank_review, platega
+from . import bank_review, platega, vpn_miniapp, vpn_portal, vpn_sales
 from . import wg_client_platform
 from . import support as support_cases
 from . import shop_settings, runtime_settings, payment_policy, shop_finance, platforms, protocols, bot_menu as menu_editor, payment_events
@@ -45,7 +45,8 @@ STATIC = Path(__file__).parent / 'static'
 # Content fingerprints prevent older cached CSS/JS from surviving a deployment.
 ASSET_VERSIONS = {name: hashlib.sha256((STATIC / name).read_bytes()).hexdigest()[:16]
                   for name in ('style.css', 'storefront.css', 'admin.js', 'app.js', 'flow-links.js',
-                               'wg-fleet.js', 'wg-fleet.css', 'observer-hosts.js', 'observer-hosts.css')}
+                               'wg-fleet.js', 'wg-fleet.css', 'observer-hosts.js', 'observer-hosts.css',
+                               'vpn-miniapp.css', 'vpn-miniapp.js')}
 OBSERVER_HOST_POLL = '/api/admin/wg-fleet/observer-hosts/poll'
 OBSERVER_HOST_BODY_LIMIT = 512 * 1024
 
@@ -79,6 +80,8 @@ async def lifespan(app):
         tasks.append(asyncio.create_task(server_routing.worker()))
         if c.BOT_TOKEN:
             tasks.append(asyncio.create_task(service.bot_loop()))
+        if vpn_miniapp.enabled():
+            tasks.append(asyncio.create_task(vpn_sales.worker()))
     yield
     for task in tasks:
         task.cancel()
@@ -155,7 +158,7 @@ async def safety(request, call_next):
             return JSONResponse({'detail': 'Слишком много запросов. Подождите минуту.'}, status_code=429,headers={'Retry-After':str(retry_after),'Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff'})
     response = await call_next(request)
     actor = getattr(request.state, 'admin_actor', None)
-    if actor and path.startswith('/api/admin/') and not path.startswith('/api/admin/auth/'):
+    if actor and (path.startswith('/api/admin/') or path.startswith('/api/vpn-miniapp/management')) and not path.startswith('/api/admin/auth/'):
         try: staff.audit(actor, request.method, path, response.status_code)
         except sqlite3.Error: logging.exception('Не удалось записать событие аудита администратора')
     response.headers['X-Content-Type-Options'] = 'nosniff'
@@ -346,6 +349,12 @@ def html_page(name, *, staff_cookie=False):
 @app.get('/')
 async def index():
     return html_page('index.html')
+
+@app.get('/vpn')
+@app.get('/vpn/')
+async def vpn_page():
+    vpn_miniapp.require_enabled()
+    return html_page('vpn-miniapp.html')
 
 @app.get('/admin')
 async def admin_page(request: Request):
@@ -542,10 +551,12 @@ async def admin_audit(limit: int = Query(default=200,ge=1,le=500)):
 async def catalog(request: Request):
     try:
         customer = current_user(request)
-        tg = bool(customer['telegram_id'])
     except HTTPException:
         customer = None
-        tg = False
+    return catalog_for_user(customer)
+
+def catalog_for_user(customer):
+    tg = bool(customer and customer['telegram_id'])
     plans = [{**p, 'price': 0 if p['is_free'] else (p['stars'] if tg else p['price']), 'stars': 0 if p['is_free'] else p['stars']} for p in all_rows('SELECT id,name,days,price,stars,is_free,version,device_limit,free_activation_limit,free_traffic_gb,free_auto_renew,free_max_renewals FROM plans WHERE enabled=1 ORDER BY position,id')]
     public_settings=shop_settings.public()
     options,sale_notice=runtime_settings.catalog_options(customer,providers.available)
@@ -802,7 +813,7 @@ app.include_router(cabinet_stars.router)
 app.include_router(cabinet_notices.router)
 
 @app.post('/api/auth/telegram')
-async def tg_login(data: TgAuth):
+async def tg_login(data: TgAuth, request: Request):
     tg = telegram_user(data.init_data)
     user = service.telegram_account(tg['id'])
     response = JSONResponse({'ok': True})
@@ -1785,6 +1796,175 @@ async def retry(oid: str):
         conn.execute("UPDATE orders SET next_attempt=0 WHERE id IN (?,?)", (first['id'],oid))
     return {'ok': True}
 
+app.include_router(vpn_miniapp.router)
+app.include_router(vpn_portal.router)
+
+# This namespace accepts only the dedicated Mini App session. The shared
+# business functions retain their normal ownership and price checks.
+@app.get('/api/vpn-miniapp/config')
+async def vpn_public_config():
+    vpn_miniapp.require_enabled()
+    return {'name': 'Pushok VPN', 'bot_username': vpn_miniapp.bot_username(),
+            'bot_url': 'https://t.me/' + vpn_miniapp.bot_username(),
+            **shop_settings.public(),
+            'privacy': os.getenv('VPN_MINIAPP_PRIVACY_TEXT', '').strip() or (
+                'Для входа используются Telegram ID, имя и доступная фотография профиля. '
+                'Данные заказов и подписок связаны с вашим аккаунтом Pushok. '
+                'Подтверждение телефона добровольное: номер проверяется при передаче контакта '
+                'боту, в профиле сохраняется только факт подтверждения. '
+                'Имя, аватар и число приглашений появляются в рейтинге только с вашего согласия. '
+                'По вопросам обработки данных и удаления аккаунта обратитесь в поддержку.')}
+
+
+@app.get('/api/vpn-miniapp/catalog')
+async def vpn_catalog(user=Depends(vpn_miniapp.current_user)):
+    result = catalog_for_user(user)
+    result.pop('appearance', None)
+    result.pop('pushok_id', None)
+    result.pop('mtproxy_login', None)
+    result['guest_access'] = False
+    result['bot_username'] = vpn_miniapp.bot_username()
+    result['payment_available'] = bool(result['payment_available'] and shop_settings.terms_configured())
+    return result
+
+
+@app.get('/vpn/legal/{document}')
+async def vpn_legal(document: Literal['terms', 'privacy', 'support']):
+    from html import escape
+    settings = await vpn_public_config()
+    title = {'terms': 'Условия продажи', 'privacy': 'Конфиденциальность', 'support': 'Поддержка'}[document]
+    base = escape(c.BASE_PATH, quote=True)
+    nav = ' · '.join(f'<a href="{base}/vpn/legal/{key}">{label}</a>' for key, label in
+                     [('terms', 'Условия'), ('privacy', 'Конфиденциальность'), ('support', 'Поддержка')])
+    return HTMLResponse(f'''<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>{title} · Pushok VPN</title>
+<link rel="stylesheet" href="{base}/static/vpn-miniapp.css"></head><body class="vpn-miniapp">
+<main class="app-frame"><p><a href="{base}/vpn">← Pushok VPN</a></p><h1>{title}</h1>
+<article class="card" style="white-space:pre-wrap;overflow-wrap:anywhere">{escape(settings[document])}</article>
+<footer class="legal-links">{nav}</footer></main></body></html>''', headers={'Cache-Control': 'no-store'})
+
+
+def vpn_order_view(order):
+    # Historical VPN purchases remain visible, but another bot's unpaid
+    # invoice is never offered as this bot's checkout.
+    return {**order, 'payment_url': order.get('payment_url') if vpn_sales.owns_invoice(order['id']) else None,
+            'instructions': ''}
+
+
+@app.get('/api/vpn-miniapp/me')
+async def vpn_account(user=Depends(vpn_miniapp.current_user)):
+    result = await me(user)
+    result['orders'] = [vpn_order_view(row) for row in result['orders']]
+    result['referrals'] = vpn_portal.referral_summary(user)
+    return result
+
+
+@app.post('/api/vpn-miniapp/orders')
+async def vpn_purchase(data: Purchase, user=Depends(vpn_miniapp.current_user)):
+    oid = await vpn_sales.checkout(data, user)
+    return vpn_order_view(await order_status(oid, user))
+
+
+@app.get('/api/vpn-miniapp/orders/{oid}')
+async def vpn_order_status(oid: str, user=Depends(vpn_miniapp.current_user)):
+    return vpn_order_view(await order_status(oid, user))
+
+
+@app.post('/api/vpn-miniapp/quote')
+async def vpn_quote(data: promos.Quote, user=Depends(vpn_miniapp.current_user)):
+    return promos.quote(data, user)
+
+
+@app.post('/api/vpn-miniapp/referrals/redeem')
+async def vpn_referral_redeem(data: referrals.Redeem, user=Depends(vpn_miniapp.current_user)):
+    return await referral_redeem(data, user)
+
+
+@app.post('/api/vpn-miniapp/access/start')
+async def vpn_start_access(user=Depends(vpn_miniapp.current_user)):
+    # Used after an explicit decision to continue without a pending invitation.
+    # The existing starter policy remains the only authority to grant access.
+    flow_auto_provision.after_login(user['id'])
+    return {'ok': True}
+
+
+@app.get('/api/vpn-miniapp/subscriptions/{sid}/config')
+async def vpn_config(sid: str, user=Depends(vpn_miniapp.current_user)):
+    return await config_file(sid, user)
+
+
+@app.get('/api/vpn-miniapp/subscriptions/{sid}/download')
+async def vpn_download(request: Request, sid: str, user=Depends(vpn_miniapp.current_user)):
+    return await download(request, sid, user)
+
+
+@app.get('/api/vpn-miniapp/subscriptions/{sid}/qr')
+async def vpn_qr(sid: str, user=Depends(vpn_miniapp.current_user)):
+    return await qr(sid, user)
+
+
+def vpn_subscription_protocol(sid, user):
+    row = one('SELECT protocol FROM subscriptions WHERE id=? AND user_id=?', (sid, user['id']))
+    if not row or row['protocol'] not in ('wg', 'xui'):
+        raise HTTPException(404, 'Ссылка для этой подписки недоступна')
+    return row['protocol']
+
+
+@app.get('/api/vpn-miniapp/subscriptions/{sid}/flow')
+async def vpn_flow(sid: str, user=Depends(vpn_miniapp.current_user)):
+    if vpn_subscription_protocol(sid, user) == 'wg':
+        return await flow_wireguard_link_status(sid, user)
+    return await subscription_link(sid, user)
+
+
+@app.put('/api/vpn-miniapp/subscriptions/{sid}/flow')
+async def vpn_flow_change(sid: str, data: FlowWireGuardLinkAction, user=Depends(vpn_miniapp.current_user)):
+    if vpn_subscription_protocol(sid, user) == 'wg':
+        return await flow_wireguard_link_change(sid, data, user)
+    return await update_subscription_link(sid, LinkUpdate(**data.model_dump()), user)
+
+
+def vpn_staff_authorize(request, path, method='GET'):
+    """Check the exact existing staff permission for the action being wrapped."""
+    request.scope.setdefault('state', {})
+    scope = dict(request.scope)
+    scope.update(path=c.BASE_PATH + path, raw_path=(c.BASE_PATH + path).encode(), method=method)
+    return staff.authorize(Request(scope))
+
+
+@app.get('/api/vpn-miniapp/management')
+async def vpn_management(request: Request, user=Depends(vpn_miniapp.current_user)):
+    actor = vpn_staff_authorize(request, '/api/admin/auth/me')
+    result = {'actor': {**actor, 'role_label': staff.ROLE_LABELS[actor['role']]},
+              'summary': None, 'plans': [], 'can_edit_plans': False}
+    try:
+        vpn_staff_authorize(request, '/api/admin/dashboard-summary')
+        result['summary'] = await dashboard_summary()
+    except HTTPException as exc:
+        if exc.status_code != 403:
+            raise
+    try:
+        vpn_staff_authorize(request, '/api/admin/plans')
+        result['plans'] = (await admin_plans())['plans']
+        vpn_staff_authorize(request, '/api/admin/plans/example', 'PUT')
+        result['can_edit_plans'] = True
+    except HTTPException as exc:
+        if exc.status_code != 403:
+            raise
+    return result
+
+
+@app.put('/api/vpn-miniapp/management/plans/{plan_id}')
+async def vpn_plan_update(plan_id: str, data: PlanUpdate, request: Request,
+                          user=Depends(vpn_miniapp.current_user)):
+    vpn_staff_authorize(request, '/api/admin/plans/' + plan_id, 'PUT')
+    return await update_plan(plan_id, data)
+
+
+@app.post('/api/vpn-miniapp/management/plans')
+async def vpn_plan_create(data: PlanCreate, request: Request, user=Depends(vpn_miniapp.current_user)):
+    vpn_staff_authorize(request, '/api/admin/plans', 'POST')
+    return await create_plan(data)
 app.include_router(bank_review.router)
 app.mount('/static', StaticFiles(directory=STATIC), name='static')
 

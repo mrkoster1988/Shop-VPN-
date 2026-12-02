@@ -37,6 +37,10 @@ def test_major_rename_is_one_specific_upgrade():
         auto.discover([rel("v2.001")], "v0.068")
 
 
+def test_v2045_is_the_next_release_after_v2044():
+    assert auto.discover([rel("v2.045")], "v2.044") == "v2.045"
+
+
 def test_prevents_skipped_migrations_and_invalid_releases():
     with pytest.raises(auto.edge.Rejected, match="Пропущена"):
         auto.discover([rel("v0.067")], "v0.063")
