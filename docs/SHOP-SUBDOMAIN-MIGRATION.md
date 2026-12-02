@@ -76,8 +76,12 @@ PUBLIC_URL=https://shop.pushok.shop
 
 ```bash
 cd /opt/pushok-shop
-docker compose -f compose.mtproxy-edge.yaml -p pushok-shop up -d --no-deps --build shop
-docker compose -f compose.mtproxy-edge.yaml -p pushok-shop ps
+shop_compose=(docker compose --project-name pushok-shop --env-file "$PWD/.env" -f "$PWD/compose.mtproxy-edge.yaml")
+if [[ -f compose.wg-ip.yaml ]]; then
+  shop_compose+=(-f "$PWD/compose.wg-ip.yaml")
+fi
+"${shop_compose[@]}" config --quiet && "${shop_compose[@]}" up -d --no-deps --build shop
+"${shop_compose[@]}" ps
 docker exec mtproxy-pushok-caddy-1 caddy validate --config /etc/caddy/Caddyfile
 docker exec mtproxy-pushok-caddy-1 caddy reload --config /etc/caddy/Caddyfile
 ```

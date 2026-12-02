@@ -13,9 +13,12 @@ Pushok ID — 127.0.0.1:18088. Ни один существующий серви
 cd /opt/pushok-shop
 git pull --ff-only
 python3 scripts/prepare_mtproxy_edge.py
-docker compose -f compose.mtproxy-edge.yaml -p pushok-shop config --quiet
-docker compose -f compose.mtproxy-edge.yaml -p pushok-shop up -d --build
-docker compose -f compose.mtproxy-edge.yaml -p pushok-shop ps
+shop_compose=(docker compose --project-name pushok-shop --env-file "$PWD/.env" -f "$PWD/compose.mtproxy-edge.yaml")
+if [[ -f compose.wg-ip.yaml ]]; then
+  shop_compose+=(-f "$PWD/compose.wg-ip.yaml")
+fi
+"${shop_compose[@]}" config --quiet && "${shop_compose[@]}" up -d --no-deps --build shop
+"${shop_compose[@]}" ps
 docker exec pushok-shop python -c "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=8).read().decode())"
 ```
 
@@ -27,7 +30,7 @@ docker exec pushok-shop python -c "import urllib.request;print(urllib.request.ur
 `pushok-shop:8000` в сети edge. Исходный `compose.yaml` здесь НЕ ИСПОЛЬЗОВАТЬ.
 
 Если первый запуск не удался, для осмотра безопасны:
-`docker compose -f compose.mtproxy-edge.yaml -p pushok-shop ps` и
+`"${shop_compose[@]}" ps` и
 `docker inspect --format '{{.State.Health.Status}}' pushok-shop`.
 Не удаляйте том `pushok_shop_data`: там база, подписки и шифрованные ключи.
 
