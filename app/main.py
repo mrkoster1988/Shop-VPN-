@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field, field_validator, ValidationError, model_v
 from starlette.applications import Starlette
 from starlette.routing import Mount
 from . import ads_bookings as bookings, ads_finance as finance
-from . import bank_review, platega, vpn_miniapp, vpn_portal, vpn_sales, flow_feed_links, vpn_flow_handoff
+from . import bank_review, platega, vpn_miniapp, vpn_portal, vpn_sales, vpn_flow_handoff
 from . import wg_client_platform
 from . import support as support_cases
 from . import shop_settings, runtime_settings, payment_policy, shop_finance, platforms, protocols, bot_menu as menu_editor, payment_events
@@ -1155,7 +1155,7 @@ class LinkUpdate(BaseModel):
 def link_metadata(row):
     if not row:return {'enabled':False,'follow_rotation':False,'version':0,'url':None}
     return {'enabled':bool(row['enabled']),'follow_rotation':bool(row['follow_rotation']),'version':row['version'],
-            'url':flow_feed_links.url(row, 'xui') if row['enabled'] else None}
+            'url':c.PUBLIC_URL+'/sub/'+c.decrypt(row['token_secret']) if row['enabled'] else None}
 
 @app.get('/api/subscriptions/{sid}/link')
 async def subscription_link(sid: str,user=Depends(current_user)):
@@ -1178,14 +1178,13 @@ async def update_subscription_link(sid: str,data: LinkUpdate,user=Depends(curren
             if data.action=='rotate' and (not before or not before['enabled']):raise HTTPException(409,'Сначала включите ссылку')
             if data.action=='disable' and not before:return link_metadata(None)
             new_token=data.action=='rotate' or (data.action=='enable' and (not before or not before['enabled']))
-            if new_token:
-                flow_feed_links.write_enabled(conn, sid, 'xui', follow_rotation=data.follow_rotation)
-            elif data.action == 'disable':
-                conn.execute('UPDATE subscription_links SET token_hash=NULL,token_secret=NULL,enabled=0,'
-                             'follow_rotation=?,version=version+1 WHERE subscription_id=?', (int(data.follow_rotation), sid))
-            else:
-                conn.execute('UPDATE subscription_links SET follow_rotation=?,version=version+1 WHERE subscription_id=?',
-                             (int(data.follow_rotation), sid))
+            token=secrets.token_urlsafe(32) if new_token else None
+            encrypted=c.encrypt(token) if new_token else (before['token_secret'] if before else None)
+            hashed=digest(token) if new_token else (before['token_hash'] if before else None)
+            enabled=data.action!='disable'
+            if not enabled:encrypted=hashed=None
+            conn.execute('INSERT INTO subscription_links(subscription_id,token_hash,token_secret,enabled,follow_rotation,version,created) VALUES (?,?,?,?,?,?,?) ON CONFLICT(subscription_id) DO UPDATE SET token_hash=excluded.token_hash,token_secret=excluded.token_secret,enabled=excluded.enabled,follow_rotation=excluded.follow_rotation,version=excluded.version',
+                (sid,hashed,encrypted,int(enabled),int(data.follow_rotation),data.version+1,int(time.time())))
             result=dict(conn.execute('SELECT * FROM subscription_links WHERE subscription_id=?',(sid,)).fetchone())
         return link_metadata(result)
 

@@ -33,22 +33,20 @@ def issue(client):
     return re.fullmatch(r'https://pushok\.shop/flow/connect#ticket=(pv1\.[A-Za-z0-9_-]{43})', data['url'])[1]
 
 
-@pytest.mark.parametrize('protocol,table,path', [('wg', 'flow_wireguard_links', '/flow/wireguard/'),
-                                                 ('xui', 'subscription_links', '/sub/')])
-def test_scope_and_repeat_without_rotation(client, monkeypatch, protocol, table, path):
-    start(client, monkeypatch, protocol)
+def test_scope_and_repeat_without_rotation(client, monkeypatch):
+    start(client, monkeypatch)
     init_db()  # Existing installations can run the migration again.
     ticket = issue(client)
-    assert not one(f'SELECT * FROM {table}')  # Preparing a button never issues a feed.
+    assert not one('SELECT * FROM flow_wireguard_links')  # Preparing a button never issues a feed.
     row = one('SELECT * FROM vpn_flow_handoffs')
     assert row['ticket_hash'] == digest(ticket) and ticket not in str(dict(row))
     result = client.post(REDEEM, json={'ticket': ticket})
     assert result.is_success and result.headers['cache-control'] == 'no-store'
     url = result.json()['subscription_url']
-    assert re.fullmatch(re.escape('https://testserver' + path) + '[A-Za-z0-9_-]{43}', url)
+    assert re.fullmatch(re.escape('https://testserver/flow/wireguard/') + '[A-Za-z0-9_-]{43}', url)
     assert client.post(REDEEM, json={'ticket': ticket}).status_code == 404
     assert client.post(REDEEM, json={'ticket': issue(client)}).json() == {'subscription_url': url}
-    assert one(f'SELECT version FROM {table}')['version'] == 1
+    assert one('SELECT version FROM flow_wireguard_links')['version'] == 1
 
 
 def test_only_live_owner_session_can_prepare(client, monkeypatch):
@@ -63,7 +61,7 @@ def test_only_live_owner_session_can_prepare(client, monkeypatch):
 
 
 @pytest.mark.parametrize('change', ["expires=1", "state='revoked'", "primary_key_state='rotating'", 'secret=NULL',
-                                    "protocol='vmess'", "protocol='xui',access_source='trial'"])
+                                    "protocol='vmess'", "protocol='xui'", "protocol='xui',access_source='trial'"])
 def test_rechecks_access_before_issuing_and_redeeming(client, monkeypatch, change):
     start(client, monkeypatch)
     ticket = issue(client)
@@ -123,11 +121,8 @@ def test_issuance_caps_recent_tickets_per_subscription_and_session(client, monke
     issued = [issue(client) for _ in range(handoff.PER_SUBSCRIPTION + 2)]
     assert one('SELECT count(*) AS n FROM vpn_flow_handoffs')['n'] == handoff.PER_SUBSCRIPTION
     assert client.post(REDEEM, json={'ticket': issued[0]}).status_code == 404
-    # Exercise the separate cap across subscriptions without issuing 65 HTTP requests.
-    monkeypatch.setattr(handoff, 'PER_SESSION', handoff.PER_SUBSCRIPTION + 1)
-    execute('''INSERT INTO subscriptions(id,user_id,protocol,state,expires,secret)
-        SELECT 'other',user_id,'xui',state,expires,? FROM subscriptions WHERE id='sub' ''', (c.encrypt('vless://test'),))
-    for _ in range(3):
-        assert client.post(ISSUE.replace('/sub/', '/other/')).is_success
+    # Exercise the independent session cap with the single WG subscription an account may own.
+    monkeypatch.setattr(handoff, 'PER_SESSION', 2)
+    newest = issue(client)
     assert one('SELECT count(*) AS n FROM vpn_flow_handoffs')['n'] == handoff.PER_SESSION
-    assert client.post(REDEEM, json={'ticket': issued[-1]}).is_success
+    assert client.post(REDEEM, json={'ticket': newest}).is_success

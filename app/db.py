@@ -57,7 +57,7 @@ def init_db():
           ticket_hash TEXT PRIMARY KEY, session_hash TEXT NOT NULL REFERENCES sessions(token) ON DELETE CASCADE,
           user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
           subscription_id TEXT NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,
-          protocol TEXT NOT NULL CHECK(protocol IN ('wg','xui')),link_version INTEGER NOT NULL, expires INTEGER NOT NULL);
+          link_version INTEGER NOT NULL, expires INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS vpn_flow_handoffs_expiry ON vpn_flow_handoffs(expires);
         CREATE INDEX IF NOT EXISTS vpn_flow_handoffs_session ON vpn_flow_handoffs(session_hash,subscription_id);
         CREATE TABLE IF NOT EXISTS tickets (

@@ -98,7 +98,12 @@
   const protocolName = id => catalog?.protocols?.find(item => item.id === id)?.name || ({wg: 'WireGuard', xui: 'VLESS', vmess: 'VMess'}[id] || 'VPN');
   const isActive = sub => sub.state === 'active' && Number(sub.expires) * 1000 > Date.now();
   const isReady = sub => isActive(sub) && (sub.primary_key_state || 'active') === 'active';
-  const supportsFlow = sub => sub.protocol === 'wg' || (sub.protocol === 'xui' && sub.access_source !== 'trial');
+  const supportsFlow = sub => sub.protocol === 'wg';
+  function clientGuidance(protocol) {
+    if (protocol === 'wg') return 'Подключение в Pushok Flow для Android.';
+    const manual = connectionDetailsEnabled() ? 'Настройки будут доступны в карточке подписки.' : 'Ручная выдача настроек в Mini App отключена.';
+    return 'Для ' + protocolName(protocol) + ' нужен отдельный VPN-клиент. ' + manual;
+  }
   const connectionDetailsEnabled = () => profile?.connection_details_enabled === true;
   function allowance(plan, unlimited = false) {
     return unlimited ? 'Без лимита дополнительных профилей' : 'Доп. профили: ' + (plan.device_limit ?? '—');
@@ -239,6 +244,7 @@
       const tabs = el('div', undefined, 'tabs'); tabs.setAttribute('aria-label', 'Способ подключения');
       protocols.forEach(item => { const tab = button(protocolName(item.id), () => { selectedProtocol = item.id; void render(); }); tab.setAttribute('aria-pressed', String(selectedProtocol === item.id)); tabs.append(tab); }); root.append(tabs);
     }
+    root.append(el('p', clientGuidance(selectedProtocol), 'field-help'));
     const list = el('div', undefined, 'plans-grid');
     for (const plan of catalog.plans || []) {
       if (plan.price === 0 && plan.free_traffic_gb > 0 && !['xui', 'vmess'].includes(selectedProtocol)) continue;
@@ -302,6 +308,9 @@
         if (connectionDetailsEnabled()) {
           actions.append(button(profile.qr_enabled ? 'Настройки и QR-код' : 'Настройки подключения',
             () => openConfig(sub), supportsFlow(sub) ? '' : 'primary'));
+        } else if (!supportsFlow(sub)) {
+          card.append(el('p', clientGuidance(sub.protocol), 'subscription-note'));
+          actions.append(routeLink('Помощь с подключением', 'help', 'support', 'button'));
         }
       }
       if (sub.state !== 'pending') actions.append(button(active ? 'Продлить подписку' : 'Возобновить подписку', () => { selectedProtocol = sub.protocol; navigate('plans'); }));
@@ -314,7 +323,7 @@
     if (!isReady(sub)) { toast('Обновите статус подписки.'); return; }
     if (connectionDetailsEnabled()) return openConfig(sub);
     const context = sheet('Подключение');
-    context.node.append(el('p', 'Для этой подписки подключение через Flow недоступно.'), routeLink('Помощь', 'help', 'support', 'button'));
+    context.node.append(el('p', clientGuidance(sub.protocol)), routeLink('Помощь', 'help', 'support', 'button'));
     watchConnection(context, sub);
   }
   function watchConnection(context, sub) {
@@ -418,7 +427,7 @@
     policy.append(el('summary', 'Условия продажи'), el('p', catalog.terms || publicConfig.terms || '', 'muted-block'));
     legal.append(external('Условия', base + '/vpn/legal/terms', ''), external('Конфиденциальность', base + '/vpn/legal/privacy', ''));
     const submit = el('button', plan.price === 0 ? 'Получить доступ' : 'Перейти к оплате', 'primary'); submit.type = 'submit';
-    form.append(el('div', plan.price === 0 ? 'Бесплатно' : money(plan.price, catalog.currency), 'invoice-price'), summary, policy, legal, terms.wrap, status, submit); root.append(form);
+    form.append(el('div', plan.price === 0 ? 'Бесплатно' : money(plan.price, catalog.currency), 'invoice-price'), summary, el('p', clientGuidance(protocol), 'field-help'), policy, legal, terms.wrap, status, submit); root.append(form);
     form.addEventListener('submit', event => {
       event.preventDefault(); if (!form.reportValidity()) return;
       void busy(submit, async () => {
@@ -644,7 +653,7 @@
   function renderHelp(root) {
     const help = el('div', undefined, 'help-list');
     for (const [title, text] of [
-      ['Как подключиться?', 'Нажмите «Подключить» на главной. Если подписок несколько, выберите нужную. Для совместимой подписки откроется Pushok Flow. При первом подключении Android может попросить разрешение на VPN.'],
+      ['Как подключиться?', 'Нажмите «Подключить» на главной. Если подписок несколько, выберите нужную. Для WireGuard откроется Pushok Flow. Для VLESS и VMess нужен отдельный совместимый VPN-клиент. При первом подключении Android может попросить разрешение на VPN.'],
       ['Как оплатить или продлить?', 'Выберите тариф и подтвердите условия продажи. Mini App откроет счёт Telegram Stars. После оплаты дождитесь подтверждения сервера и выдачи доступа. Существующая подписка продлевается по правилам выбранного тарифа.'],
       ['Оплата прошла, а доступа пока нет', 'Откройте заказ в «Истории оплат» и нажмите «Проверить статус». Если статус «Оплачено · готовим доступ» сохраняется, напишите в поддержку и приложите номер заказа. Повторная оплата для проверки не нужна.'],
       ['Почему не горит «Подключено»?', 'Mini App показывает состояние подписки. Фактическое VPN-соединение включается и проверяется в Pushok Flow или другом VPN-клиенте на устройстве.'],

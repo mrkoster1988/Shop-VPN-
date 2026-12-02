@@ -7,11 +7,12 @@ is serialized with subscription and token changes.
 import hashlib
 import json
 import re
+import secrets
 import time
 
 from fastapi import HTTPException
 
-from . import config as c, flow_wireguard_v2 as v2, flow_feed_links, servers
+from . import config as c, flow_wireguard_v2 as v2, servers
 from .db import db
 
 
@@ -150,18 +151,42 @@ def _require_owned_wg(conn, user_id: int, subscription_id: str, *, active: bool)
     return row
 
 
+def current_link(conn, sid):
+    return conn.execute('SELECT * FROM flow_wireguard_links WHERE subscription_id=?', (sid,)).fetchone()
+
+
+def issue_link_locked(conn, sid):
+    """The caller checks ownership, entitlement and the expected version in this transaction."""
+    from .security import digest
+    if not conn.in_transaction:
+        raise RuntimeError('Issuance requires a transaction')
+    raw = secrets.token_urlsafe(32)
+    conn.execute('''INSERT INTO flow_wireguard_links(subscription_id,token_hash,token_secret,enabled,version)
+        VALUES (?,?,?,1,1) ON CONFLICT(subscription_id) DO UPDATE SET
+        token_hash=excluded.token_hash,token_secret=excluded.token_secret,enabled=1,version=version+1''',
+        (sid, digest(raw), c.encrypt(raw)))
+
+
+def enabled_link_url(row):
+    from .security import digest
+    try:
+        raw = c.decrypt(row['token_secret'])
+        if not isinstance(raw, str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}', raw) or digest(raw) != row['token_hash']:
+            raise ValueError('Invalid link')
+    except Exception:
+        raise HTTPException(503, 'Ссылка временно недоступна') from None
+    return c.PUBLIC_URL.rstrip('/') + '/flow/wireguard/' + raw
+
+
 def link_for_user(user_id: int, subscription_id: str) -> dict:
     with db() as conn:
         _require_owned_wg(conn, user_id, subscription_id, active=False)
-        row = conn.execute(
-            'SELECT * FROM flow_wireguard_links WHERE subscription_id=?',
-            (subscription_id,),
-        ).fetchone()
+        row = current_link(conn, subscription_id)
     if row is None:
         return {'enabled': False, 'version': 0, 'url': None}
     if not row['enabled']:
         return {'enabled': False, 'version': row['version'], 'url': None}
-    return {'enabled': True, 'version': row['version'], 'url': flow_feed_links.url(row, 'wg')}
+    return {'enabled': True, 'version': row['version'], 'url': enabled_link_url(row)}
 
 
 def change_link(user_id: int, subscription_id: str, action: str,
@@ -173,8 +198,7 @@ def change_link(user_id: int, subscription_id: str, action: str,
     with db() as conn:
         conn.execute('BEGIN IMMEDIATE')
         _require_owned_wg(conn, user_id, subscription_id, active=action != 'disable')
-        row = conn.execute('SELECT * FROM flow_wireguard_links WHERE subscription_id=?',
-                           (subscription_id,)).fetchone()
+        row = current_link(conn, subscription_id)
         version = row['version'] if row else 0
         if action == 'enable' and row and row['enabled']:
             # Same CAS replay policy as additional-device links.
@@ -190,7 +214,7 @@ def change_link(user_id: int, subscription_id: str, action: str,
             elif action in ('enable', 'rotate'):
                 if action == 'rotate' and (row is None or not row['enabled']):
                     raise HTTPException(409, 'Сначала создайте ссылку')
-                flow_feed_links.write_enabled(conn, subscription_id, 'wg')
+                issue_link_locked(conn, subscription_id)
             else:
                 raise HTTPException(422, 'Неизвестное действие')
     return link_for_user(user_id, subscription_id)

@@ -243,6 +243,32 @@ async function noOverflow(page, label) {
         assert.deepEqual(state.errors, []); assert.deepEqual(state.unexpected, []); checked.push('flow-unavailable-manual-fallback-and-access-states');
       } finally {await page.close();}
     }
+    for (const manual of [true, false]) {
+      const {page, state} = await fixture(browser, {manual, subscriptions: [
+        {id: 'sub-test', protocol: 'xui', state: 'active', expires: now + 86400},
+      ]});
+      try {
+        await page.locator('.connect-button').click();
+        const dialog = page.getByRole('dialog');
+        if (manual) await dialog.getByLabel('Личные настройки подключения').waitFor();
+        else await dialog.getByText('Для VLESS нужен отдельный VPN-клиент.', {exact: false}).waitFor();
+        await dialog.getByRole('button', {name: 'Закрыть', exact: true}).click();
+        await screen(page, 'subscriptions');
+        const card = page.locator('.subscription-card');
+        assert.equal(await card.getByRole('button', {name: 'Подключить в Flow', exact: true}).count(), 0);
+        if (manual) await card.getByRole('button', {name: 'Настройки и QR-код'}).waitFor();
+        else await card.getByRole('link', {name: 'Помощь с подключением'}).waitFor();
+        await screen(page, 'plans');
+        await page.getByRole('button', {name: 'VLESS', exact: true}).click();
+        await page.getByText('Для VLESS нужен отдельный VPN-клиент.', {exact: false}).waitFor();
+        await page.getByRole('button', {name: 'Продлить', exact: true}).first().click();
+        await dialog.getByText('Для VLESS нужен отдельный VPN-клиент.', {exact: false}).waitFor();
+        assert.equal(state.calls.some(call => call.p.endsWith('/flow/connect')), false);
+        assert.deepEqual(await page.evaluate(() => window.__flowLinks), []);
+        assert.deepEqual(state.errors, []); assert.deepEqual(state.unexpected, []);
+        checked.push(manual ? 'vless-manual-client' : 'vless-help-only');
+      } finally {await page.close();}
+    }
     for (const accept of [true, false]) {
       const {page, state} = await fixture(browser, {referral: true, signedReferral: true});
       try {
