@@ -287,7 +287,7 @@ async function noOverflow(page, label) {
         await page.getByText('Настройки сохранены.', {exact: true}).waitFor();
         assert.equal(state.settings.verification_enabled, true, 'Saving visible settings preserves the existing server verification flag');
         await screen(page, 'profile');
-        assert.equal(await page.getByRole('button', {name: 'Подтвердить номер'}).count(), 0);
+        await page.getByRole('button', {name: 'Подтвердить номер'}).waitFor();
         await screen(page, 'subscriptions');
         await page.getByRole('button', {name: 'Настройки подключения', exact: true}).click();
         await page.getByRole('button', {name: 'Скопировать настройки'}).waitFor();
