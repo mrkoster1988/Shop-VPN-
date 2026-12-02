@@ -1,5 +1,5 @@
 # Isolated Shop deployment beside MTProxy's existing Caddy.
-# Run explicitly: docker compose -f compose.mtproxy-edge.yaml -p pushok-shop up -d --build
+# For installation and restart commands, including the local WG overlay, see docs/DEPLOY-MTPROXY-EDGE.md.
 # Never combine with compose.yaml (host network / port 8000).
 services:
   shop:
