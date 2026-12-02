@@ -18,6 +18,8 @@ permissions:
 jobs:
   panel-wizard-browser:
     runs-on: ubuntu-24.04
+    container:
+      image: mcr.microsoft.com/playwright:v1.62.1-noble@sha256:dcc5531e97840b9b5e794f2814476b21571c5124a3fca2267d73041f56e7580e
     timeout-minutes: 15
     steps:
       - name: Checkout source
@@ -25,10 +27,8 @@ jobs:
         with:
           ref: ${{ inputs.source_ref || github.sha }}
           persist-credentials: false
-      - name: Install pinned browser test runtime
-        run: |
-          npm install --prefix "$RUNNER_TEMP/panel-ui" --ignore-scripts --no-audit --no-fund playwright@1.62.1
-          "$RUNNER_TEMP/panel-ui/node_modules/.bin/playwright" install --with-deps chromium webkit
+      - name: Install matching Playwright client
+        run: npm install --prefix "$RUNNER_TEMP/panel-ui" --ignore-scripts --no-audit --no-fund playwright@1.62.1
       - name: Check panel wizard, credentials and updates on desktop and mobile
         env:
           NODE_PATH: ${{ runner.temp }}/panel-ui/node_modules
