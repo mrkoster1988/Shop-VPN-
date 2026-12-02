@@ -10,11 +10,22 @@ import urllib.request
 
 if __package__:
     from .release_numbers import NUMBER, display_version, version_key
+    from .update_source import check_version
 else:
     from release_numbers import NUMBER, display_version, version_key
+    from update_source import check_version
 
 HEADER = re.compile(r'^## (?:\[v?(' + NUMBER + r')\]|v?(' + NUMBER + r'))(?:\s+.*)?$')
 version = version_key
+
+
+def installation_tag(number):
+    tag = 'v' + number
+    major, minor, patch = version(tag)
+    # The existing edge timer lives outside Docker and resolves two-part Git tags.
+    if major == 2 and minor == 0 and 44 <= patch <= 999:
+        return f'v2.{patch:03d}'
+    return tag
 
 
 def sections(text):
@@ -46,7 +57,7 @@ def sections(text):
         number = match[1] or match[2]
         if not body:
             raise ValueError(f'Empty changelog entry: {number}')
-        entries.append(('v' + number, heading + '\n\n' + body))
+        entries.append((installation_tag(number), heading + '\n\n' + body))
     if not entries:
         raise ValueError('CHANGELOG.md contains no versions')
     keys = [version(tag) for tag, _ in entries]
@@ -66,7 +77,7 @@ def plan(text, releases):
     if baseline >= (2, 0, 0) and len(pending) > 1:
         raise ValueError('Publish each missing Shop version with its tested source before publishing the latest.')
     tag = pending[0][0]
-    if any(r.get('tag_name') == tag for r in releases):
+    if any(version(r.get('tag_name')) == version(tag) for r in releases):
         raise ValueError(f'{tag} already exists as a draft or prerelease; resolve it before publishing')
     title = tag if len(pending) == 1 else f'Сводный релиз: изменения с {pending[-1][0]} по {tag}'
     if len(pending) == 1 and version(tag) >= (2, 0, 44):
@@ -112,6 +123,8 @@ def main():
     if payload is None:
         print('No new changelog versions; nothing to publish.')
         return
+    if version(payload['tag_name']) >= (2, 0, 44):
+        check_version(Path('.'), payload['tag_name'])
     payload['target_commitish'] = sha
     if args.dry_run:
         print(json.dumps(payload, ensure_ascii=False, indent=2))

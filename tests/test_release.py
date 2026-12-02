@@ -62,6 +62,14 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'already exists'):
                 release.plan(CHANGELOG, [published('v1.010', **{flag: True})])
 
+    def test_canonical_changelog_preserves_old_host_discovery(self):
+        changelog = '## [2.0.45]\n- New release.\n## [2.044]\n- Previous release.'
+        result = release.plan(changelog, [published('v2.044')])
+        self.assertEqual((result['tag_name'], result['name']), ('v2.045', 'v2.0.45'))
+        self.assertIsNone(release.plan(changelog, [published('v2.045')]))
+        with self.assertRaisesRegex(ValueError, 'already exists'):
+            release.plan(changelog, [published('v2.044'), published('v2.0.45', draft=True)])
+
     def test_invalid_changelog_fails_closed(self):
         for text in ['# Empty', '## [1.01]\n- bad', '## [1.001]\n',
                      '## [1.001]\n- A\n## [1.001]\n- B',
