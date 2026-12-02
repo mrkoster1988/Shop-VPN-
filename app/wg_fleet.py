@@ -652,6 +652,8 @@ async def reconcile(max_jobs=20):
                 if bound and alternate and state['failover_evidence'] and confirmed_failure(conn,node['id'],now):
                     drain(conn, node['id'], node['version'], lost=True)
             _prepare_moves(conn, now)
+        # A newly scheduled emergency drain can become due after the scan began.
+        now = int(time.time())
         conn.execute("UPDATE wg_fleet_placements SET state='revoking',next_attempt=0 WHERE role='retiring' AND state IN ('active','pending') AND retire_after<=?", (now,))
         # A revoked technical device may still have an old migration placement.
         conn.execute("""UPDATE wg_fleet_placements SET state='revoking',next_attempt=0 WHERE device_id IN
