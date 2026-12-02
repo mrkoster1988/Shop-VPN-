@@ -4,7 +4,7 @@ import time
 from typing import Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, field_validator, ValidationError
-from . import protocols
+from . import payment_policy, protocols
 from .db import db
 
 PROTOCOLS=('xui','wg','vmess','hysteria2','tuic')
@@ -111,12 +111,12 @@ def update(group,data):
         return read(conn,group)
 
 
-def sales_decision(conn,user,protocol,policy=None):
+def sales_decision(conn,user,protocol,policy=None, *, telegram=False):
     """Правила новых платных заказов; существующий заказ не переоценивается."""
     p=policy if policy is not None else read(conn,'sales')
     if protocol not in p['enabled_protocols']:
         return False,'protocol_paused'
-    if user and user['telegram_id']:
+    if telegram or payment_policy.uses_stars(user):
         if not p['telegram_sales']:return False,'channel_paused'
     elif not p['web_sales']:
         return False,'channel_paused'
@@ -133,14 +133,14 @@ def require_sale(conn,user,protocol):
     if not allowed:raise HTTPException(409,p['closed_notice'])
 
 
-def catalog_options(user,available):
+def catalog_options(user,available, *, telegram=False):
     """Снимок коммерческой политики. Пробный доступ имеет свою отдельную политику."""
     with db() as conn:
         conn.execute('BEGIN')
         p=read(conn,'sales')
         result=[]
         for item in protocols.sales_options():
-            ok,reason=sales_decision(conn,user,item['id'],p)
+            ok,reason=sales_decision(conn,user,item['id'],p,telegram=telegram)
             # Избегаем внешних вызовов из транзакции; available читает локальный реестр.
             ready=available(item['id'],user['id'] if user else None)
             result.append({**item,'available':bool(ok and ready),'sales_allowed':ok,

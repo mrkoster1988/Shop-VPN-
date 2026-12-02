@@ -86,14 +86,23 @@ def update(data):
         return view(conn)
 
 
+def uses_stars(user):
+    if not user:
+        return False
+    # Legacy Shop and signed back-channel Telegram identities have no browser grant.
+    return bool(user.get('telegram_checkout') or (user['telegram_id'] and not user.get('browser_checkout')))
+
+
 def method_for(user,conn=None):
-    if user['telegram_id']:return 'stars'
+    if uses_stars(user):return 'stars'
     if conn is None:
         with db() as conn:return effective_mode(read(conn))
     return effective_mode(read(conn))
 
 
 def require_new(conn,user,method,expected_version=None):
+    if method == 'stars' and not user['telegram_id']:
+        raise HTTPException(401, 'Для оплаты звёздами войдите через Telegram.')
     if bank_review.enabled() and method != 'stars':
         raise HTTPException(409, bank_review.NOTICE)
     p=read(conn)
@@ -109,9 +118,9 @@ def require_new(conn,user,method,expected_version=None):
         raise HTTPException(503,DEFAULT_NOTICE)
 
 
-def catalog(user):
+def catalog(user, *, telegram=False):
     with db() as conn:
-        p=read(conn);method='stars' if user and user['telegram_id'] else effective_mode(p)
+        p=read(conn);method='stars' if telegram or uses_stars(user) else effective_mode(p)
         enabled=p['stars_enabled' if method=='stars' else 'web_enabled']
         if bank_review.enabled() and method != 'stars':enabled=False
         if method == 'platega' and not platega.configured():enabled=False

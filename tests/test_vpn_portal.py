@@ -36,6 +36,7 @@ def test_profile_requires_dedicated_session_and_never_accepts_verification_claim
                  photo_url='https://t.me/i/userpic/320/avatar.jpg', is_verified=True)
     profile = client.get('/api/vpn-miniapp/profile').json()
     assert profile['display_name'] == 'Анна Иванова'
+    assert profile['registered_at'] == user['created']
     assert profile['photo_url'] == 'https://t.me/i/userpic/320/avatar.jpg'
     assert profile['phone_verified'] is False
     assert profile['allow_public'] is False
@@ -129,7 +130,7 @@ def test_leaders_use_current_moscow_month_real_counts_and_opt_in(client, monkeyp
     assert result['items'][0]['display_name'] == 'Открытый профиль'
     assert result['items'][0]['invited'] == 2
     assert result['items'][0]['phone_verified'] is False
-    assert not {'telegram_id', 'user_id', 'phone', 'email'} & result['items'][0].keys()
+    assert not {'telegram_id', 'user_id', 'phone', 'email', 'registered_at'} & result['items'][0].keys()
     client.patch('/api/vpn-miniapp/profile', json={'allow_public': True})
     result = client.get('/api/vpn-miniapp/leaders').json()
     assert [item['invited'] for item in result['items']] == [2, 1]
@@ -196,18 +197,25 @@ def test_visibility_policy_permissions_and_pending_verification(client, monkeypa
     route = '/api/vpn-miniapp/management/settings'
     initial = {'version': 1, 'verification_enabled': True, 'connection_details_enabled': False,
                'qr_enabled': False}
+    admin_route = '/api/admin/vpn-miniapp/settings'
     assert client.put(route, json=initial).status_code == 401
+    assert client.get(admin_route).status_code == 401
     bootstrap(client)
-    assert client.get('/api/vpn-miniapp/management').json()['settings'] == initial
+    settings = client.get('/api/vpn-miniapp/management').json()['settings']
+    assert {key: settings[key] for key in initial} == initial
+    assert client.get(admin_route).json() == settings
     add_role(client, 'administrator')
     add_role(client, 'moderator')
     staff_login(client, 'moderator')
     assert client.get('/api/vpn-miniapp/management').json()['settings'] is None
     assert client.put(route, json=initial).status_code == 403
+    assert client.get(admin_route).status_code == 403
+    assert client.put(admin_route, json=initial).status_code == 403
     staff_login(client, 'administrator')
     assert client.post('/api/vpn-miniapp/profile/verification/request', json={}).status_code == 200
-    assert client.put(route, json={**initial, 'qr_enabled': True}).status_code == 422
-    changed = client.put(route, json={**initial, 'verification_enabled': False})
+    assert client.put(route, json={**initial, 'qr_enabled': 'true'}).status_code == 422
+    changed = client.put(admin_route, json={**initial, 'verification_enabled': False, 'qr_enabled': True})
+    assert client.get('/api/vpn-miniapp/management').json()['settings'] == changed.json()
     assert changed.status_code == 200 and changed.json()['version'] == 2
     assert client.put(route, json=initial).status_code == 409
     assert client.post('/api/vpn-miniapp/profile/verification/request', json={}).status_code == 404
@@ -222,3 +230,23 @@ def test_visibility_policy_permissions_and_pending_verification(client, monkeypa
     profile = client.get('/api/vpn-miniapp/profile').json()
     assert profile['phone_verified'] is False and profile['phone_verified_at'] is None
     assert one('SELECT phone_verified_at FROM vpn_miniapp_profiles WHERE user_id=?', (user['id'],))['phone_verified_at'] == 1
+
+
+
+def test_vpn_announcement_draft_publication_and_older_settings_clients(client, monkeypatch):
+    enter(client, monkeypatch)
+    with db() as conn:
+        original = vpn_portal.visibility(conn)
+    def save(settings):
+        return vpn_portal.update_visibility(vpn_portal.VisibilitySettings(**settings))
+    def public():
+        return client.get('/api/vpn-miniapp/profile').json()['vpn_announcement_text']
+    draft = save({**original, 'vpn_announcement_text': '  Обслуживание VPN  '})
+    assert draft['vpn_announcement_text'] == 'Обслуживание VPN'
+    assert public() == ''
+    published = save({**draft, 'vpn_announcement_enabled': True})
+    assert public() == 'Обслуживание VPN'
+    older_client = {k: v for k, v in published.items() if not k.startswith('vpn_announcement_')}
+    assert save(older_client) == published
+    hidden = save({**published, 'vpn_announcement_enabled': False})
+    assert public() == '' and hidden['vpn_announcement_text'] == draft['vpn_announcement_text']

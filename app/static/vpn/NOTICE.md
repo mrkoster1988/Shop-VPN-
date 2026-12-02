@@ -11,3 +11,7 @@ not modified by this copy.
 
 The vendored Telegram SDK retains its upstream license and integrity/source
 notice in `vendor/TELEGRAM-LICENSE` and `vendor/TELEGRAM-NOTICE.md`.
+
+The illustrated VPN tariff cards use the owner's original
+`api/web/flow-map.webp` and `api/web/flow-stars.webp` from
+`mrkoster1988/mtproxy-pushok@cdf34d3a8aca6b97de04326401a5e253ec1bcf5f`.

@@ -68,8 +68,14 @@ def test_checkout_uses_dedicated_invoice_and_server_verified_receipt(client, mon
     bootstrap(client)
     settings = client.get('/api/vpn-miniapp/management').json()['settings']
     route = '/api/vpn-miniapp/management/settings'
-    settings = client.put(route, json={**settings, 'connection_details_enabled': True}).json()
+    settings = client.put(route, json={**settings, 'qr_enabled': True}).json()
+    assert client.get(f'/api/vpn-miniapp/subscriptions/{sid}/qr').headers['content-type'] == 'image/png'
+    for action in ('config', 'download'):
+        assert client.get(f'/api/vpn-miniapp/subscriptions/{sid}/{action}').status_code == 404
+    assert client.get('/api/vpn-miniapp/subscriptions/not-owned/qr').status_code == 404
+    settings = client.put(route, json={**settings, 'qr_enabled': False, 'connection_details_enabled': True}).json()
     assert client.get(f'/api/vpn-miniapp/subscriptions/{sid}/qr').status_code == 404
+    assert client.get(f'/api/vpn-miniapp/subscriptions/{sid}/download').text == 'fixture-wireguard-config'
     assert client.put(route, json={**settings, 'qr_enabled': True}).status_code == 200
     assert client.get('/api/vpn-miniapp/subscriptions/' + sid + '/config').json()['config'] == 'fixture-wireguard-config'
     assert client.get('/api/vpn-miniapp/subscriptions/' + sid + '/download').text == 'fixture-wireguard-config'

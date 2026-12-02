@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from . import config as c
 from .db import db, insert_user
-from .security import digest, session, session_user
+from .security import browser_session, digest, session_user
 
 COOKIE='shop_id_request'
 REQUEST_TTL=300
@@ -295,7 +295,7 @@ def finish(data,request):
         conn.execute('DELETE FROM shop_id_requests WHERE request_hash=?',(row['request_hash'],))
         response=JSONResponse({'ok':True,'linked':True,'signed_in':row['mode']=='signin','wallet_status':'not_connected'})
         if row['mode']=='signin':
-            token_hash=session(response,uid,conn,ttl=SESSION_TTL)
+            token_hash=browser_session(response,uid,conn,ttl=SESSION_TTL)
             conn.execute('INSERT INTO shop_id_sessions(session_hash,user_id,config_hash) VALUES (?,?,?)',
                          (token_hash,uid,cfg['fingerprint']))
         _clear_cookie(response)

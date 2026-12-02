@@ -31,7 +31,7 @@ from . import support as support_cases
 from . import shop_settings, runtime_settings, payment_policy, shop_finance, platforms, protocols, bot_menu as menu_editor, payment_events
 from . import config as c, providers, service, servers, server_routing, trials, promos, referrals, diagnostics, order_progress, ads, ads_placements as placements
 from .db import init_db, db, one, execute, all_rows, insert_user
-from .security import current_user, admin, session, password_hash, password_valid, digest, telegram_user
+from .security import current_user, admin, session, browser_session, password_hash, password_valid, digest, telegram_user
 from .rate_limit import SlidingWindowRateLimiter
 from .request_body_limit import RequestBodyDisconnectGuard, RequestBodyLimitMiddleware
 from . import miniapp_vpn, cabinet_stars, cabinet_vpn, cabinet_notices, flow_guests
@@ -429,6 +429,17 @@ async def shop_settings_get(request: Request):
 async def shop_settings_update(data: shop_settings.SettingsUpdate, request: Request):
     return shop_settings.update(data)
 
+@app.get('/api/admin/vpn-miniapp/settings', dependencies=[Depends(admin)])
+async def admin_vpn_miniapp_settings():
+    with db() as conn:
+        return vpn_portal.visibility(conn)
+
+
+@app.put('/api/admin/vpn-miniapp/settings', dependencies=[Depends(admin)])
+async def admin_vpn_miniapp_settings_update(data: vpn_portal.VisibilitySettings):
+    return vpn_portal.update_visibility(data)
+
+
 # Эксплуатационные настройки: каждая секция имеет свою версию и отдельное право.
 @app.get('/api/admin/runtime/appearance',dependencies=[Depends(admin)])
 async def runtime_appearance_get():
@@ -555,15 +566,15 @@ async def catalog(request: Request):
         customer = current_user(request)
     except HTTPException:
         customer = None
-    return catalog_for_user(customer)
+    return catalog_for_user(customer, telegram=request.headers.get('X-Shop-Surface') == 'telegram')
 
-def catalog_for_user(customer):
-    tg = bool(customer and customer['telegram_id'])
+def catalog_for_user(customer, *, telegram=False):
+    payment = payment_policy.catalog(customer, telegram=telegram)
+    tg = payment['payment_mode'] == 'stars'
     plans = [{**p, 'price': 0 if p['is_free'] else (p['stars'] if tg else p['price']), 'stars': 0 if p['is_free'] else p['stars']} for p in all_rows('SELECT id,name,days,price,stars,is_free,version,device_limit,free_activation_limit,free_traffic_gb,free_auto_renew,free_max_renewals FROM plans WHERE enabled=1 ORDER BY position,id')]
     public_settings=shop_settings.public()
-    options,sale_notice=runtime_settings.catalog_options(customer,providers.available)
+    options,sale_notice=runtime_settings.catalog_options(customer,providers.available,telegram=telegram)
     appearance=runtime_settings.get('appearance')
-    payment=payment_policy.catalog(customer)
     with db() as conn:
         fleet_access=wg_fleet_management.fleet.enabled(conn)
     return {'plans': plans, 'currency': 'XTR' if tg else 'RUB', 'protocols': options,
@@ -715,7 +726,7 @@ async def login(data: Credentials):
         fresh = conn.execute('SELECT password FROM users WHERE id=?', (user['id'],)).fetchone()
         if not fresh or fresh['password'] != encoded:
             raise HTTPException(401, 'Неверный email или пароль')
-        session(response, user['id'], conn)
+        browser_session(response, user['id'], conn)
     flow_auto_provision.after_login(user['id'])
     return response
 
@@ -741,7 +752,8 @@ async def change_password(data: PasswordChange, request: Request, user=Depends(c
         conn.execute('UPDATE users SET password=? WHERE id=?', (encoded, user['id']))
         conn.execute('DELETE FROM sessions WHERE user_id=?', (user['id'],))
         conn.execute('DELETE FROM tickets WHERE user_id=?', (user['id'],))
-        session(response, user['id'], conn)
+        issue = browser_session if user.get('browser_checkout') and not user.get('telegram_checkout') else session
+        issue(response, user['id'], conn)
     return response
 
 @app.post('/api/auth/password-reset/request', status_code=202)
@@ -846,14 +858,22 @@ async def logout(request: Request):
 async def me(user=Depends(current_user)):
     from .flow_presence import GRANT_TERM_SQL, LAST_ORDER_EXPIRY_SQL, RESET_NAME_SQL, TARIFF_SQL
     subs = all_rows(f'''SELECT s.id,s.protocol,s.expires,s.state,s.device_limit,s.primary_key_state,s.access_source,
+        r.revoked_at,
         COALESCE({RESET_NAME_SQL},c.assigned_name,{TARIFF_SQL}) AS tariff_name,
-        {LAST_ORDER_EXPIRY_SQL} AS last_order_expires_at, {GRANT_TERM_SQL} AS grant_expires_at, (s.secret IS NOT NULL) AS has_profile,(s.rotation_error IS NOT NULL) AS primary_retrying,coalesce(l.enabled,0) AS link_enabled,coalesce(l.follow_rotation,0) AS link_follows_rotation FROM subscriptions s LEFT JOIN subscription_links l ON l.subscription_id=s.id LEFT JOIN vpn_renewal_choices c ON c.subscription_id=s.id WHERE s.user_id=?''', (user['id'],))
+        {LAST_ORDER_EXPIRY_SQL} AS last_order_expires_at, {GRANT_TERM_SQL} AS grant_expires_at, (s.secret IS NOT NULL) AS has_profile,(s.rotation_error IS NOT NULL) AS primary_retrying,coalesce(l.enabled,0) AS link_enabled,coalesce(l.follow_rotation,0) AS link_follows_rotation FROM subscriptions s LEFT JOIN subscription_links l ON l.subscription_id=s.id LEFT JOIN vpn_renewal_choices c ON c.subscription_id=s.id
+        LEFT JOIN admin_subscription_revocations r ON s.state='revoked' AND r.subscription_id=s.id
+            AND r.user_id=s.user_id AND r.protocol=s.protocol
+        WHERE s.user_id=?''', (user['id'],))
     orders = all_rows('SELECT id,protocol,plan,plan_name,days,amount,currency,method,status,created,payment_url,attempts,device_limit,kind,base_amount,discount,promo_code,promo_percent FROM orders WHERE user_id=? ORDER BY created DESC LIMIT 50', (user['id'],))
+    if payment_policy.uses_stars(user):
+        for row in orders:
+            if row['method'] in payment_policy.METHODS:
+                row['payment_url'] = None
     with db() as conn:
         if wg_fleet_management.fleet.enabled(conn):
             for item in subs+orders:
                 if item['protocol']=='wg':item['unlimited_devices']=True
-    return {'id': user['id'], 'email': user['email'], 'telegram_id': user['telegram_id'], 'can_change_password': bool(user['email'] and user['password']), 'pushok_id':pushok_identity.own_link(user['id']), 'subscriptions': subs, 'orders': [{**row,'progress':order_progress.public(row)} for row in orders], 'referrals':referrals.summary(user)}
+    return {'id': user['id'], 'email': user['email'], 'telegram_id': user['telegram_id'], 'can_change_password': bool(user['email'] and user['password']), 'pushok_id':pushok_identity.own_link(user['id']), 'subscriptions': subs, 'orders': [{**row,'plan_name':miniapp_vpn.order_plan_name(row),'progress':order_progress.public(row)} for row in orders], 'referrals':referrals.summary(user)}
 
 @app.post('/api/referrals/code')
 async def referral_code(user=Depends(current_user)):
@@ -937,10 +957,12 @@ async def order_status(order_id: str, user=Depends(current_user)):
     order = one('SELECT * FROM orders WHERE id=? AND user_id=?', (order_id, user['id']))
     if not order:
         raise HTTPException(404, 'Заказ не найден')
-    return {k: order[k] for k in ('id', 'protocol', 'plan_name', 'days', 'amount', 'currency', 'method', 'status', 'payment_url','device_limit','kind','base_amount','discount','promo_code','promo_percent')} | {
-        'progress': order_progress.public(order),
+    hide_web_payment = order['method'] in payment_policy.METHODS and payment_policy.uses_stars(user)
+    return {k: order[k] for k in ('id', 'protocol', 'days', 'amount', 'currency', 'method', 'status', 'device_limit','kind','base_amount','discount','promo_code','promo_percent')} | {
+        'plan_name': miniapp_vpn.order_plan_name(order),
+        'progress': order_progress.public(order), 'payment_url': None if hide_web_payment else order['payment_url'],
         'instructions': payment_policy.manual_instructions()
-        if order['method'] == 'manual' and order['status'] in ('pending','checkout') else ''}
+        if not hide_web_payment and order['method'] == 'manual' and order['status'] in ('pending','checkout') else ''}
 
 app.include_router(miniapp_vpn.router_for(Purchase,purchase_for_user,order_status))
 
@@ -1945,7 +1967,7 @@ async def vpn_management(request: Request, user=Depends(vpn_miniapp.current_user
     result = {'actor': {**actor, 'role_label': staff.ROLE_LABELS[actor['role']]},
               'summary': None, 'plans': [], 'can_edit_plans': False, 'settings': None}
     try:
-        vpn_staff_authorize(request, '/api/admin/shop-settings', 'PUT')
+        vpn_staff_authorize(request, '/api/admin/vpn-miniapp/settings', 'PUT')
         with db() as conn:
             result['settings'] = vpn_portal.visibility(conn)
     except HTTPException as exc:
@@ -1971,7 +1993,7 @@ async def vpn_management(request: Request, user=Depends(vpn_miniapp.current_user
 @app.put('/api/vpn-miniapp/management/settings')
 async def vpn_update_settings(data: vpn_portal.VisibilitySettings, request: Request,
                               user=Depends(vpn_miniapp.current_user)):
-    vpn_staff_authorize(request, '/api/admin/shop-settings', 'PUT')
+    vpn_staff_authorize(request, '/api/admin/vpn-miniapp/settings', 'PUT')
     return vpn_portal.update_visibility(data)
 
 

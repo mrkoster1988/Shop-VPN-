@@ -37,6 +37,12 @@ def session(response, user_id, conn=None, *, ttl=604800, cookie_name='session'):
                         secure=c.SECURE_COOKIE, samesite='lax', path=c.COOKIE_PATH)
     return values[0]
 
+def browser_session(response, user_id, conn, *, ttl=604800):
+    token = session(response, user_id, conn, ttl=ttl)
+    conn.execute('INSERT INTO shop_web_checkout_sessions(session_hash) VALUES (?)', (token,))
+    return token
+
+
 def session_user(conn,raw,now=None, *, vpn_scope=False):
     now = int(time.time()) if now is None else now
     token = digest(raw)
@@ -47,8 +53,9 @@ def session_user(conn,raw,now=None, *, vpn_scope=False):
         if not proof or proof['expires'] <= now:return None
     elif proof:
         return None
-    row=conn.execute("""SELECT u.*,b.config_hash AS id_config_hash FROM users u
-        JOIN sessions s ON s.user_id=u.id LEFT JOIN shop_id_sessions b ON b.session_hash=s.token
+    row=conn.execute("""SELECT u.*,b.config_hash AS id_config_hash,w.session_hash IS NOT NULL AS browser_checkout
+        FROM users u JOIN sessions s ON s.user_id=u.id LEFT JOIN shop_id_sessions b ON b.session_hash=s.token
+        LEFT JOIN shop_web_checkout_sessions w ON w.session_hash=s.token
         WHERE s.token=? AND s.expires>?""",(token,now)).fetchone()
     if not row:return None
     result=dict(row)
@@ -56,6 +63,8 @@ def session_user(conn,raw,now=None, *, vpn_scope=False):
     if fingerprint is not None:
         from . import pushok_identity
         if not pushok_identity.session_valid(conn,fingerprint):return None
+    if vpn_scope:
+        result['browser_checkout'] = False
     return result
 
 
@@ -64,6 +73,8 @@ def current_user(request: Request):
         conn.execute('BEGIN')
         user=session_user(conn,request.cookies.get('session',''))
     if not user:raise HTTPException(401,'Войдите в личный кабинет')
+    if request.headers.get('X-Shop-Surface') == 'telegram':
+        user['telegram_checkout'] = True
     return user
 
 
