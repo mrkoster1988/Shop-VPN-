@@ -1,4 +1,5 @@
 """Account/privacy boundaries for the dedicated VPN Mini App."""
+import asyncio
 import hashlib
 import hmac
 import json
@@ -273,3 +274,38 @@ def test_avatar_requires_vpn_session_and_uses_current_telegram_account(client, m
     client.cookies.clear()
     assert client.get(path).status_code == 401
     assert fetched == [7103, 7156]
+
+
+def test_parallel_avatar_requests_share_one_fetch_after_first_view_closes(monkeypatch):
+    monkeypatch.setenv('VPN_MINIAPP_BOT_TOKEN', TOKEN)
+    monkeypatch.setattr(vpn_portal, '_avatar_cache', vpn_portal.OrderedDict())
+    monkeypatch.setattr(vpn_portal, '_avatar_pending', {})
+
+    async def scenario():
+        started = asyncio.Event()
+        finish = asyncio.Event()
+        fetched = []
+
+        async def photo(telegram_id):
+            fetched.append(telegram_id)
+            started.set()
+            await finish.wait()
+            return b'fixture-webp'
+
+        monkeypatch.setattr(vpn_portal, '_telegram_profile_avatar', photo)
+        user = {'telegram_id': 7103}
+        first = asyncio.create_task(vpn_portal.avatar(user))
+        await started.wait()
+        second = asyncio.create_task(vpn_portal.avatar(user))
+        third = asyncio.create_task(vpn_portal.avatar(user))
+        await asyncio.sleep(0)
+        assert not second.done() and not third.done()
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        finish.set()
+        for response in await asyncio.gather(second, third):
+            assert response.status_code == 200 and response.body == b'fixture-webp'
+        assert (await vpn_portal.avatar(user)).body == b'fixture-webp'
+        assert fetched == [7103] and not vpn_portal._avatar_pending
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=3))
