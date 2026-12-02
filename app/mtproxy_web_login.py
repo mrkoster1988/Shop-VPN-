@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from . import config as c, flow_identity_bridge as bridge
 from .db import db
-from .security import digest, session, session_user
+from .security import browser_session, digest, session_user
 
 
 router = APIRouter(prefix='/api/auth/mtproxy')
@@ -90,6 +90,6 @@ def finish(data: Finish, request: Request):
         proof = bridge.verify(data.ticket, browser_challenge=challenge)
         uid = bridge.bind_identity_locked(conn, proof)
         conn.execute('DELETE FROM mtproxy_web_requests WHERE challenge=?', (challenge,))
-        session(response, uid, conn, ttl=3600)
+        browser_session(response, uid, conn, ttl=3600)
     response.delete_cookie(COOKIE, path=c.COOKIE_PATH, secure=True, httponly=True, samesite='strict')
     return response

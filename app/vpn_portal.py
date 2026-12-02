@@ -46,6 +46,10 @@ def install(conn):
           connection_details_enabled INTEGER NOT NULL, qr_enabled INTEGER NOT NULL,
           version INTEGER NOT NULL);
         INSERT OR IGNORE INTO vpn_miniapp_settings VALUES (1,1,0,0,1);
+        CREATE TABLE IF NOT EXISTS vpn_miniapp_announcement (
+          id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0,
+          message TEXT NOT NULL DEFAULT '');
+        INSERT OR IGNORE INTO vpn_miniapp_announcement (id) VALUES (1);
         CREATE INDEX IF NOT EXISTS vpn_miniapp_referral_month
           ON referral_bindings(inviter_id,created);
     """)
@@ -57,19 +61,18 @@ class VisibilitySettings(BaseModel):
     connection_details_enabled: bool = Field(strict=True)
     qr_enabled: bool = Field(strict=True)
     version: int = Field(strict=True, ge=1)
-
-    @model_validator(mode='after')
-    def require_details_for_qr(self):
-        if self.qr_enabled and not self.connection_details_enabled:
-            raise ValueError('Для QR-кода включите ручные настройки')
-        return self
+    vpn_announcement_enabled: bool | None = Field(default=None, strict=True)
+    vpn_announcement_text: str | None = Field(default=None, max_length=600, strict=True)
 
 
 def visibility(conn):
-    row = conn.execute('SELECT * FROM vpn_miniapp_settings WHERE id=1').fetchone()
+    row = conn.execute('''SELECT s.*, a.enabled AS announcement_enabled, a.message
+        FROM vpn_miniapp_settings s JOIN vpn_miniapp_announcement a ON a.id=s.id WHERE s.id=1''').fetchone()
     return {'verification_enabled': bool(row['verification_enabled']),
             'connection_details_enabled': bool(row['connection_details_enabled']),
-            'qr_enabled': bool(row['qr_enabled']), 'version': row['version']}
+            'qr_enabled': bool(row['qr_enabled']), 'version': row['version'],
+            'vpn_announcement_enabled': bool(row['announcement_enabled']),
+            'vpn_announcement_text': row['message']}
 
 
 def update_visibility(data):
@@ -78,10 +81,16 @@ def update_visibility(data):
         current = visibility(conn)
         if current['version'] != data.version:
             raise HTTPException(409, 'Настройки уже изменились. Обновите раздел.')
-        if current != data.model_dump():
+        updated = {**current, **data.model_dump(exclude_none=True)}
+        updated['vpn_announcement_text'] = updated['vpn_announcement_text'].strip()
+        if updated['vpn_announcement_enabled'] and not updated['vpn_announcement_text']:
+            raise HTTPException(422, 'Введите текст объявления для пользователей VPN')
+        if current != updated:
             conn.execute("""UPDATE vpn_miniapp_settings SET verification_enabled=?,
                 connection_details_enabled=?,qr_enabled=?,version=version+1 WHERE id=1""",
                 (data.verification_enabled, data.connection_details_enabled, data.qr_enabled))
+            conn.execute('UPDATE vpn_miniapp_announcement SET enabled=?, message=? WHERE id=1',
+                         (updated['vpn_announcement_enabled'], updated['vpn_announcement_text']))
             if not data.verification_enabled:
                 conn.execute("""UPDATE vpn_miniapp_profiles SET verification_expires=NULL,
                     verification_requested_at=NULL WHERE verification_expires IS NOT NULL""")
@@ -91,8 +100,8 @@ def update_visibility(data):
 def require_connection_details(*, qr=False):
     with db() as conn:
         settings = visibility(conn)
-    if not settings['connection_details_enabled'] or (qr and not settings['qr_enabled']):
-        raise HTTPException(404, 'Ручные настройки подключения недоступны')
+    if not settings['qr_enabled' if qr else 'connection_details_enabled']:
+        raise HTTPException(404, 'QR-код недоступен' if qr else 'Ручные настройки подключения недоступны')
 
 
 def add_subscription_activity(subscriptions, uid):
@@ -160,7 +169,7 @@ def profile_for(conn, user):
     settings = visibility(conn)
     verified_at = row['phone_verified_at'] if settings['verification_enabled'] else None
     return {
-        'id': user['id'], 'telegram_id': user['telegram_id'],
+        'id': user['id'], 'telegram_id': user['telegram_id'], 'registered_at': user['created'],
         'display_name': row['display_name'] or row['telegram_name'] or 'Пользователь',
         'username': row['username'], 'photo_url': row['photo_url'], 'avatar_url': row['photo_url'],
         'allow_public': bool(row['allow_public']), 'phone_verified': verified_at is not None,
@@ -168,6 +177,8 @@ def profile_for(conn, user):
         'verification_enabled': settings['verification_enabled'],
         'connection_details_enabled': settings['connection_details_enabled'],
         'qr_enabled': settings['qr_enabled'],
+        'vpn_announcement_enabled': settings['vpn_announcement_enabled'],
+        'vpn_announcement_text': settings['vpn_announcement_text'] if settings['vpn_announcement_enabled'] else '',
         'verification_expires': expires if expires and expires > time.time() else None,
     }
 

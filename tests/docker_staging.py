@@ -52,6 +52,17 @@ WG_FLEET_INITIAL_POLICY_DIGEST=hashlib.sha256(json.dumps(
 WG_FLEET_RESILIENCE_COLUMNS=['id','standby_separation']
 WG_FLEET_INITIAL_RESILIENCE_DIGEST=hashlib.sha256(json.dumps(
     [json.dumps((1,'any'),ensure_ascii=True)],sort_keys=True).encode()).hexdigest()
+VPN_ANNOUNCEMENT='vpn_miniapp_announcement'
+VPN_ANNOUNCEMENT_DEFAULT_DIGEST=hashlib.sha256(json.dumps([json.dumps((1,0,''))]).encode()).hexdigest()
+TRANSIENT_LOGIN_TABLES=('shop_id_requests','shop_id_sessions','mtproxy_web_requests','shop_web_checkout_sessions')
+
+
+def check_new_announcement(snapshot,added):
+    if VPN_ANNOUNCEMENT in added:
+        check(snapshot['counts'].get(VPN_ANNOUNCEMENT)==1 and
+              snapshot.get('table_columns',{}).get(VPN_ANNOUNCEMENT)==['id','enabled','message'] and
+              snapshot['table_digests'].get(VPN_ANNOUNCEMENT)==VPN_ANNOUNCEMENT_DEFAULT_DIGEST,
+              'Unexpected initial VPN announcement during migration')
 
 
 def check_new_wg_fleet_tables(snapshot,added):
@@ -220,9 +231,10 @@ class Staging:
                      'wg_observer_installations','wg_observer_jobs','vpn_miniapp_orders',
                      'vpn_miniapp_payment_incidents','vpn_miniapp_profiles','vpn_miniapp_proofs',
                      'vpn_miniapp_notice_reads'}
-        allowed_new|=WG_FLEET_NEW_TABLES
+        allowed_new|=WG_FLEET_NEW_TABLES|{VPN_ANNOUNCEMENT}
         added=sorted(set(new)-set(old))
         check_new_wg_fleet_tables(current,added)
+        check_new_announcement(current,added)
         for table in ('cabinet_vpn_limits','cabinet_vpn_notices','cabinet_vpn_invoices','wg_reset_batches','vpn_access_changes','vpn_renewal_choices','wg_client_platform','wg_observed_peers','wg_peer_owners','wg_daily_usage'):
             check(table not in added or current['counts'].get(table)==0,
                   'Unexpected VPN change or notification during migration')
@@ -274,8 +286,9 @@ class Staging:
               'Application data changed across snapshot/upgrade: changed='+','.join(sorted(changed))+
               '; missing='+','.join(missing)+'; added='+','.join(added))
         check(current['counts']['sessions']==(0 if cleared else 1) and current['counts']['tickets']==(0 if cleared else 1),'Session cleanup mismatch')
-        for table in ('shop_id_requests','shop_id_sessions','mtproxy_web_requests'):
-            check(current['counts'].get(table,0)==(0 if cleared else expected['counts'].get(table,0)),'Unexpected SSO session or request during migration')
+        for table in TRANSIENT_LOGIN_TABLES:
+            check(current['counts'].get(table,0)==(0 if cleared else expected['counts'].get(table,0)),
+                  'Unexpected login session or request during migration: '+table)
         if cleared:check(current['db_uid']==10001 and current['db_gid']==10001 and current['db_mode']==0o600 and current['directory_mode']==0o700,'Restored file permissions mismatch')
         return current
     def compare_restored(self,expected,restored):
@@ -284,16 +297,17 @@ class Staging:
         missing=sorted(set(old)-set(new));added=sorted(set(new)-set(old))
         allowed_new={'admin_audit','password_reset_tokens','staff_sessions','staff_users',
                      'store_settings','support_cases','support_messages','partner_events',
-                     'flow_wireguard_v2_versions','flow_wireguard_device_v2_versions','flow_wireguard_v3_versions','flow_wireguard_device_v3_versions'}|WG_FLEET_NEW_TABLES
+                     'flow_wireguard_v2_versions','flow_wireguard_device_v2_versions','flow_wireguard_v3_versions','flow_wireguard_device_v3_versions'}|WG_FLEET_NEW_TABLES|{VPN_ANNOUNCEMENT}
         check_new_wg_fleet_tables(restored,added)
+        check_new_announcement(restored,added)
         for table in ('flow_wireguard_v2_versions','flow_wireguard_device_v2_versions','flow_wireguard_v3_versions','flow_wireguard_device_v3_versions'):
             check(table not in added or restored['counts'].get(table)==0,
                   'Unexpected versioned WireGuard feed revisions during migration')
         check(not changed and not missing and set(added)<=allowed_new and restored['counts']['sessions']==0,
               'Backup restore mismatch: changed='+','.join(sorted(changed))+
               '; missing='+','.join(missing)+'; added='+','.join(added))
-        for table in ('shop_id_requests','shop_id_sessions','mtproxy_web_requests'):
-            check(restored['counts'].get(table,0)==0,'Restored a transient Pushok ID session')
+        for table in TRANSIENT_LOGIN_TABLES:
+            check(restored['counts'].get(table,0)==0,'Restored a transient login session: '+table)
         return restored
     def start_proxy(self,port,certificate,key):
         class Proxy(BaseHTTPRequestHandler):
@@ -379,7 +393,9 @@ class Staging:
         settings=self.data('settings')
         check(settings=={'support_text':'Disposable CI fixture','terms_configured':False},
               'Store settings were not initialized from the installation environment')
-        check({'ads_policy','ads_requests','ads_events','ads_payment_entries','ads_sites','ads_placements','ads_placement_actions','ads_bookings','ads_booking_actions','ads_expenses','ads_expense_actions'}<=set(self.snapshot()['tables']),'Missing advertising migration tables')
+        migrated_tables=set(self.snapshot()['tables'])
+        check({'ads_policy','ads_requests','ads_events','ads_payment_entries','ads_sites','ads_placements','ads_placement_actions','ads_bookings','ads_booking_actions','ads_expenses','ads_expense_actions'}<=migrated_tables,'Missing advertising migration tables')
+        check({VPN_ANNOUNCEMENT,'shop_web_checkout_sessions'}<=migrated_tables,'Missing VPN announcement or web checkout session migration')
         self.event('target_activated_data_preserved')
         login,headers=self.http('/api/auth/login',body={'email':'fixture1@example.invalid','password':self.fixture['password']})
         cookies=SimpleCookie();cookies.load(headers['Set-Cookie']);token=cookies['session'].value;self.secrets.append(token)

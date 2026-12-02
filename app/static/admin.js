@@ -500,7 +500,7 @@ async function api(path, {method = 'GET', data} = {}) {
   if (response.status === 409 && result.detail?.code === 'vpn_order_issuing') {
     throw new Error('Магазин выдаёт доступ по заказу № '+result.detail.order_id+'.');
   }
-  if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Проверьте введённые данные');
+  if (!response.ok) throw Object.assign(new Error(typeof result.detail === 'string' ? result.detail : 'Проверьте введённые данные'), {status: response.status});
   return result;
 }
 
@@ -582,6 +582,47 @@ $('shop-settings-form').onsubmit=async event=>{
   shopSettingsVersion=data.version;$('shop-settings-status').textContent='Настройки сохранены. Новые значения уже доступны покупателям и Telegram-боту.';
  }catch(error){$('shop-settings-status').textContent=error.message}
  finally{button.disabled=false}
+};
+const vpnSettingsForm = $('vpn-miniapp-settings-form');
+const vpnSettingsFlags = ['verification_enabled', 'connection_details_enabled', 'qr_enabled', 'vpn_announcement_enabled'];
+let vpnSettingsVersion = 0, vpnSettingsRequest = 0;
+async function loadVpnSettings() {
+ const request = ++vpnSettingsRequest, options = $('vpn-miniapp-options'), status = $('vpn-miniapp-settings-status');
+ options.disabled = true; vpnSettingsVersion = 0;
+ if (!canGroup('store_settings')) return;
+ status.textContent = 'Загружаем настройки…';
+ try {
+  const values = await api('vpn-miniapp/settings');
+  if (request !== vpnSettingsRequest) return;
+  for (const key of vpnSettingsFlags) vpnSettingsForm.elements[key].checked = values[key];
+  vpnSettingsForm.elements.vpn_announcement_text.value = values.vpn_announcement_text || '';
+  vpnSettingsVersion = values.version; options.disabled = false; status.textContent = '';
+ } catch(error) { if (request === vpnSettingsRequest) status.textContent = error.message; }
+}
+$('vpn-miniapp-settings').ontoggle = event => {
+ if (event.currentTarget.open) void loadVpnSettings();
+};
+vpnSettingsForm.onsubmit = async event => {
+ event.preventDefault();
+ if (!vpnSettingsVersion || !canGroup('store_settings')) return;
+ const options = $('vpn-miniapp-options'), status = $('vpn-miniapp-settings-status');
+ const fields = vpnSettingsForm.elements, message = fields.vpn_announcement_text.value.trim();
+ if (fields.vpn_announcement_enabled.checked && !message) {
+  status.textContent = 'Введите текст объявления.'; fields.vpn_announcement_text.focus(); return;
+ }
+ const data = {version: vpnSettingsVersion, vpn_announcement_text: message};
+ for (const key of vpnSettingsFlags) data[key] = fields[key].checked;
+ const request = ++vpnSettingsRequest;
+ options.disabled = true;
+ try {
+  const next = await api('vpn-miniapp/settings', {method: 'PUT', data});
+  if (request !== vpnSettingsRequest) return;
+  vpnSettingsVersion = next.version; status.textContent = 'Настройки VPN сохранены.';
+ } catch(error) {
+  if (request !== vpnSettingsRequest) return;
+  if (error.status === 409) vpnSettingsVersion = 0;
+  status.textContent = vpnSettingsVersion ? error.message : 'Настройки изменились. Закройте и снова откройте раздел VPN Mini App.';
+ } finally { if (request === vpnSettingsRequest) options.disabled = !vpnSettingsVersion; }
 };
 // Независимые версии формы: сохраняем только выбранный раздел.
 const RUNTIME_GROUPS={
@@ -1216,6 +1257,8 @@ $('exit').onclick = () => { void fetch(basePath+'/api/admin/auth/logout',{method
   diagnosticsRequest++;$('diagnostics-report').replaceChildren();$('diagnostics-error').textContent='';$('diagnostics-json').value='';
   botMenuRequest++;botMenuVersion=0;botMenuButtons=[];
   $('bot-menu-rows').replaceChildren();$('bot-menu-preview').replaceChildren();$('bot-menu-status').textContent='';$('bot-menu-panel').hidden=true;
+  vpnSettingsRequest++; vpnSettingsVersion = 0; vpnSettingsForm.reset();
+  $('vpn-miniapp-settings').open = false; $('vpn-miniapp-options').disabled = true; $('vpn-miniapp-settings-status').textContent = '';
   authEpoch++; token = ''; usersRequest++; usersPage = 1; usersQuery = '';
   ordersRequest++; ordersPage = 1; ordersFilters = {q:'', status:'', method:'', protocol:''};
   serverCache = []; editingServer = null; $('server-list').replaceChildren(); $('servers-notice').textContent = '';

@@ -99,7 +99,7 @@ LAST_ORDER_EXPIRY_SQL = """(SELECT o.target_expires FROM orders o
 
 
 GRANT_TERM_SQL = """(SELECT g.target_expires FROM flow_auto_grants g
-    WHERE g.subscription_id=s.id AND g.target_expires>0)"""
+    WHERE g.subscription_id=s.id AND g.user_id=s.user_id AND g.target_expires>0)"""
 
 
 async def snapshot(maintenance=False):

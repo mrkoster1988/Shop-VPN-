@@ -46,6 +46,7 @@ def test_cabinet_checkout_is_private_and_replay_safe(client,monkeypatch):
 
 def test_rank_gifts_stack_on_account_and_retry_once(client,monkeypatch):
     from app import providers
+    from test_vpn_only_miniapp import enable, login, signed
     secret='8b'*32
     monkeypatch.setattr(config,'SECURE_COOKIE',True)
     monkeypatch.setattr(config,'PUBLIC_URL','https://pushok.shop/shop')
@@ -73,6 +74,20 @@ def test_rank_gifts_stack_on_account_and_retry_once(client,monkeypatch):
     execute("UPDATE subscriptions SET expires=?,state='expired'",(start-86400,))
     assert claim(third,30).json()['expires']<=int(time.time())+30*86400
     assert len(calls)==3
+
+    # First visit to the VPN bot after a gift was claimed in the cabinet.
+    order = one("SELECT id,plan_name FROM orders WHERE method='hall_gift' LIMIT 1")
+    assert order['plan_name'] == 'Подарок Pushok Flow'
+    execute("UPDATE orders SET plan_name='Подарок за приглашения' WHERE id=?", (order['id'],))
+    enable(client, monkeypatch)
+    assert login(client, signed(identity['telegram_id'])).status_code == 200
+    account = client.get('/api/vpn-miniapp/me').json()
+    assert len(account['subscriptions']) == 1
+    assert len(account['orders']) == 3
+    assert all(item['plan_name'] == 'Подарок Pushok Flow' for item in account['orders'])
+    receipt = client.get('/api/vpn-miniapp/orders/' + order['id'])
+    assert receipt.status_code == 200
+    assert receipt.json()['plan_name'] == 'Подарок Pushok Flow'
 
 
 def test_personal_connection_checks_owner_and_expiry(client,monkeypatch):

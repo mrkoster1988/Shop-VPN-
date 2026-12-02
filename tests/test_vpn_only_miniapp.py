@@ -118,6 +118,39 @@ def test_only_own_observed_traffic_is_exposed_in_subscription_card(client, monke
     assert 'test-peer-' not in response.text
 
 
+def test_subscription_dates_come_from_matching_owner_and_confirmed_records(client, monkeypatch):
+    enable(client, monkeypatch)
+    assert login(client, signed()).status_code == 200
+    uid = vpn_user(client)['id']
+    with db() as conn:
+        other = conn.execute('INSERT INTO users(telegram_id,created) VALUES (?,?)', (999, 1)).lastrowid
+        conn.execute("INSERT INTO subscriptions(id,user_id,protocol,expires,state) VALUES ('mine',?,'wg',0,'revoked')", (uid,))
+        for owner, order_id, end in [(uid, 'own-order', 300), (other, 'other-order', 700)]:
+            conn.execute("""INSERT INTO orders(id,user_id,protocol,plan,days,amount,status,created,target_expires)
+                            VALUES (?,?,'wg','month',30,100,'active',1,?)""", (order_id, owner, end))
+        conn.execute("""INSERT INTO flow_auto_grants(user_id,subscription_id,target_expires,policy_version,state,created,next_attempt)
+                        VALUES (?,'mine',200,1,'superseded',1,1)""", (uid,))
+
+    def card():
+        response = client.get('/api/vpn-miniapp/me')
+        assert response.status_code == 200
+        item, = response.json()['subscriptions']
+        return item
+
+    legacy = card()
+    assert (legacy['revoked_at'], legacy['last_order_expires_at'], legacy['grant_expires_at']) == (None, 300, 200)
+    execute("""INSERT INTO admin_subscription_revocations(subscription_id,user_id,protocol,revoked_at)
+               VALUES ('mine',?,'wg',400)""", (uid,))
+    assert card()['revoked_at'] == 400
+    execute("UPDATE subscriptions SET state='active' WHERE id='mine'")
+    assert card()['revoked_at'] is None
+    execute("UPDATE subscriptions SET state='revoked' WHERE id='mine'")
+    execute("UPDATE admin_subscription_revocations SET user_id=? WHERE subscription_id='mine'", (other,))
+    execute("UPDATE flow_auto_grants SET user_id=? WHERE subscription_id='mine'", (other,))
+    mismatch = card()
+    assert mismatch['revoked_at'] is None and mismatch['grant_expires_at'] is None
+
+
 def test_reload_reordered_query_uppercase_hash_and_replay(client, monkeypatch):
     enable(client, monkeypatch)
     raw = signed()

@@ -26,6 +26,8 @@ def init_db():
           telegram_id INTEGER UNIQUE, created INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions (
           token TEXT PRIMARY KEY, user_id INTEGER REFERENCES users(id), expires INTEGER);
+        CREATE TABLE IF NOT EXISTS shop_web_checkout_sessions (
+          session_hash TEXT PRIMARY KEY REFERENCES sessions(token) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS shop_id_policy (
           id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
           allow_new_accounts INTEGER NOT NULL CHECK(allow_new_accounts IN (0,1)),

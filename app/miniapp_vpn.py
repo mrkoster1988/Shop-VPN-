@@ -13,6 +13,14 @@ from .cabinet_vpn import authorize
 from .db import all_rows, db
 
 DOMAIN = b'pushok-miniapp-vpn-checkout-v1:'
+GIFT_TITLE = 'Подарок Pushok Flow'
+
+
+def order_plan_name(order):
+    # Historical competition prizes and Hall of Fame awards share this method.
+    if order['method'] == 'hall_gift' and order['plan_name'] == 'Подарок за приглашения':
+        return GIFT_TITLE
+    return order['plan_name']
 
 
 class PlanChoice(BaseModel):
@@ -97,8 +105,8 @@ def router_for(purchase_model, purchase, order_status):
                 if sub and sub['state'] not in ('active','expired'):
                     raise HTTPException(409,'subscription_unavailable')
                 service.check_access_order(conn,uid,ending=True)
-                conn.execute("INSERT INTO orders(id,user_id,protocol,plan,plan_name,days,amount,base_amount,currency,method,status,created,kind,device_limit) VALUES (?,?,'wg','hall_gift','Подарок за приглашения',?,0,0,'BONUS','hall_gift','paid',?,'referral',?)",
-                             (oid,uid,data.days,int(time.time()),sub['device_limit'] if sub else 0))
+                conn.execute("INSERT INTO orders(id,user_id,protocol,plan,plan_name,days,amount,base_amount,currency,method,status,created,kind,device_limit) VALUES (?,?,'wg','hall_gift',?,?,0,0,'BONUS','hall_gift','paid',?,'referral',?)",
+                             (oid,uid,GIFT_TITLE,data.days,int(time.time()),sub['device_limit'] if sub else 0))
         await service.fulfill(oid)
         with db() as conn:
             order=conn.execute('SELECT status,target_expires FROM orders WHERE id=?',(oid,)).fetchone()

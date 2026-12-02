@@ -59,6 +59,7 @@ RULES={
     'support': [('GET',r'/support/tickets(?:/[^/]+)?'),('POST',r'/support/tickets/[^/]+/messages'),
                 ('PATCH',r'/support/tickets/[^/]+')],
     'store_settings': [('GET',r'/shop-settings'),('PUT',r'/shop-settings'),
+                       ('GET',r'/vpn-miniapp/settings'),('PUT',r'/vpn-miniapp/settings'),
                        ('GET',r'/runtime/appearance'),('PUT',r'/runtime/appearance')],
     'sales_controls': [('GET',r'/runtime/sales'),('PUT',r'/runtime/sales')],
     'notifications': [('GET',r'/runtime/notifications'),('PUT',r'/runtime/notifications')],

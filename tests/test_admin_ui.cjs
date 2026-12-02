@@ -1085,6 +1085,25 @@ test('sales settings use explicit full versioned payload and stop on stale versi
  assert.match(p.element('runtime-sales-status').textContent,/Обновите/);
  const n=p.requests.length;await p.run("saveRuntime('sales')");assert.equal(p.requests.length,n);
 });
+test('VPN visibility settings permit QR alone and reject a stale save from Shop', async () => {
+ const p=adminPage();
+ const form=p.element('vpn-miniapp-settings-form');
+ const original={verification_enabled:true,connection_details_enabled:false,qr_enabled:false,vpn_announcement_enabled:false,vpn_announcement_text:'',version:2};
+ form.elements=Object.fromEntries(Object.keys(original).map(key=>[key,p.element(key)]));
+ p.run("acceptStaffRole({role:'moderator',permissions:['moderation']})");
+ await p.run("loadVpnSettings()"); assert.equal(p.requests.length,0);
+ const loading=p.run("role='owner';loadVpnSettings()");
+ assert.equal(p.requests[0],'/shop/api/admin/vpn-miniapp/settings');
+ p.reply(original);await loading;
+ assert.equal(form.elements.verification_enabled.checked,true);
+ form.elements.qr_enabled.checked=true;
+ form.elements.vpn_announcement_text.value='Сохранённый черновик';
+ const saving=form.onsubmit({preventDefault(){}});
+ assert.deepEqual(p.bodies[1],{...original,qr_enabled:true,vpn_announcement_text:'Сохранённый черновик'});
+ p.replyAt(1,{detail:'Настройки изменились'},409);await saving;
+ assert.equal(p.element('vpn-miniapp-options').disabled,true);
+ await form.onsubmit({preventDefault(){}});assert.equal(p.requests.length,2);
+});
 test('runtime settings are hidden from unauthorized staff and late loads cannot reappear',async()=>{
  const p=adminPage();
  p.run("acceptStaffRole({role:'moderator',permissions:['moderation']});renderManagementNav()");

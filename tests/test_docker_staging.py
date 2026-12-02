@@ -49,13 +49,38 @@ def test_synthetic_fixture_snapshot_survives_real_backup(client,tmp_path):
     data.update(password='long-fixture-password',session='long-fixture-session',ticket='long-fixture-ticket',link='long-fixture-link');data['config']='vless://'+data['credential']+'@example.invalid:443'
     subprocess.run([sys.executable,'-c',code,'seed'],input=json.dumps(data).encode(),env=env,capture_output=True,check=True)
     snap=lambda path:json.loads(subprocess.run([sys.executable,'-c',code,'snapshot',str(path)],env=env,capture_output=True,check=True).stdout)
+    with sqlite3.connect(folder/'shop.db') as conn:
+        conn.execute('INSERT INTO shop_web_checkout_sessions SELECT token FROM sessions')
     before=snap(folder/'shop.db');archive=tmp_path/'fixture.pvb'
+    s.check_new_announcement(before,{s.VPN_ANNOUNCEMENT})
     b.create(folder/'shop.db',('ENCRYPTION_KEY='+key+'\n').encode(),archive,'long-fixture-backup-password')
     b.restore(archive,'long-fixture-backup-password',tmp_path/'restored');after=snap(tmp_path/'restored/shop.db')
     assert before['digest']==after['digest'] and before['counts']['sessions']==1 and after['counts']['sessions']==0
+    assert before['counts']['shop_web_checkout_sessions']==1 and after['counts']['shop_web_checkout_sessions']==0
     assert before['counts']['referral_rewards']==1 and before['counts']['trial_claims']==1 and before['counts']['coupon_uses']==1
 
 from test_shop import client
+
+
+@pytest.mark.parametrize('restore',[False,True])
+def test_upgrade_rejects_non_default_new_announcement_and_unexpected_checkout_sessions(monkeypatch,restore):
+    stage=s.Staging(type('Args',(),{})())
+    baseline={'table_digests':{'users':'same'},'counts':{'sessions':1,'tickets':1}}
+    table=s.VPN_ANNOUNCEMENT
+    current={'table_digests':{'users':'same',table:s.VPN_ANNOUNCEMENT_DEFAULT_DIGEST},
+             'table_columns':{table:['id','enabled','message']},
+             'counts':{'sessions':int(not restore),'tickets':int(not restore),table:1,'shop_web_checkout_sessions':0}}
+    monkeypatch.setattr(stage,'snapshot',lambda:current)
+    def compare():
+        return stage.compare_restored(baseline,current) if restore else stage.compare(baseline,cleared=False)
+    compare()
+    current['counts']['shop_web_checkout_sessions']=1
+    with pytest.raises(s.StageError,match='shop_web_checkout_sessions'):
+        compare()
+    current['counts']['shop_web_checkout_sessions']=0
+    current['table_digests'][table]='wrong'
+    with pytest.raises(s.StageError,match='initial VPN announcement'):
+        compare()
 
 
 def test_upgrade_allows_only_empty_new_key_table_and_preserves_existing_rows(monkeypatch):

@@ -13,14 +13,14 @@ const referral = 'a'.repeat(24);
 const testTicketUrl = 'https://pushok.shop/flow/connect#ticket=pv1.' + 'q'.repeat(43);
 const now = Math.floor(Date.now() / 1000);
 const plan = {id: 'month', name: 'Месяц', price: 140, stars: 140, days: 30, version: 4, device_limit: 4, enabled: true, free_activation_limit: 0, free_traffic_gb: 0, free_auto_renew: false, free_max_renewals: 0};
-const newCatalog = () => ({currency: 'XTR', payment_available: true, payment_policy_version: 3, protocols: [{id: 'wg', name: 'WireGuard', available: true}, {id: 'xui', name: 'VLESS', available: true}], plans: [{...plan}, {...plan, id: 'quarter', name: 'Три месяца', days: 90, price: 390, stars: 390}], support: 'Поддержка тестового сервиса', terms: 'Условия тестовой покупки'});
+const newCatalog = () => ({currency: 'XTR', sale_notice: 'Продажа этого подключения приостановлена.', payment_available: true, payment_policy_version: 3, protocols: [{id: 'wg', name: 'WireGuard', available: true}, {id: 'xui', name: 'VLESS', available: true}], plans: [{...plan}, {...plan, id: 'quarter', name: 'Три месяца', days: 90, price: 390, stars: 390}], support: 'Поддержка тестового сервиса', terms: 'Условия тестовой покупки'});
 const newReferrals = () => ({policy: {enabled: true, days: 7, min_stars: 50, min_rub: 100, version: 2}, can_share: true, can_bind: false, url: null, balance_days: 7, earned_days: 7, spent_days: 0, invited: 3, rewarded: 1, history: []});
 
 async function fixture(browser, options = {}) {
   const base = options.rootPath ? '' : '/shop';
   const page = await browser.newPage({viewport: {width: options.width || 390, height: 844}, reducedMotion: 'reduce'});
   const state = {calls: [], errors: [], unexpected: [], staff: false, expired: false, flow: false, order: null, noticesRead: false,
-    profile: {verification_enabled: true, connection_details_enabled: Boolean(options.manual), qr_enabled: Boolean(options.manual), id: 1, telegram_id: 1234, display_name: options.longName ? 'ОченьДлинноеИмяБезПробеловДляПроверкиМобильногоИнтерфейсаПушок' : 'Тестовый пользователь', avatar_url: '', phone_verified: false, allow_public: false},
+    profile: {verification_enabled: true, connection_details_enabled: Boolean(options.manual), qr_enabled: Boolean(options.manual), id: 1, telegram_id: 1234, registered_at: 1704067200, display_name: options.longName ? 'ОченьДлинноеИмяБезПробеловДляПроверкиМобильногоИнтерфейсаПушок' : 'Тестовый пользователь', avatar_url: '', phone_verified: false, allow_public: false},
     referrals: newReferrals(), catalog: newCatalog(), subscriptions: options.empty ? [] : [{id: 'sub-test', protocol: 'wg', state: 'active', primary_key_state: 'active', expires: now + 864000, device_limit: 4}], leaders: options.empty ? [] : [{rank: 1, display_name: 'Участник теста', invited: 3, phone_verified: true}], releaseMe: null};
   state.settings = {verification_enabled: true, connection_details_enabled: Boolean(options.manual),
     qr_enabled: Boolean(options.manual), version: 1};
@@ -113,6 +113,66 @@ async function noOverflow(page, label) {
   const checked = [];
   try {
     {
+      const {page, state} = await fixture(browser, {width: 320, query: '?view=subscriptions'});
+      try {
+        const picker = page.locator('.tariff-picker'), choices = picker.getByRole('radio');
+        await choices.first().waitFor();
+        assert.equal(await choices.count(), 2);
+        assert.equal(await picker.getByText(state.catalog.sale_notice).count(), 0);
+        assert.equal(await choices.first().isChecked(), true);
+        await choices.last().check();
+        assert.equal(await choices.first().isChecked(), false);
+        assert.equal(state.calls.filter(call => call.method === 'POST' && call.p.endsWith('/orders')).length, 0);
+        const assets = await picker.locator('.flow-tariff').evaluateAll(async cards => {
+          return Promise.all(cards.map(async card => {
+            const url = getComputedStyle(card).backgroundImage.match(/url\("(.*?)"\)/)[1];
+            const img = new Image(); img.src = url; await img.decode();
+            return [new URL(url).pathname.split('/').pop(), img.naturalWidth > 100];
+          }));
+        });
+        assert.deepEqual(assets, [['flow-map.webp', true], ['flow-stars.webp', true]]);
+        await noOverflow(page, 'Embedded Flow tariff choices @ 320');
+        await picker.getByRole('button', {name: 'Продлить', exact: true}).click();
+        const dialog = page.getByRole('dialog');
+        await dialog.getByText('Три месяца', {exact: true}).waitFor();
+        await dialog.getByText('390 ★', {exact: true}).waitFor();
+        await dialog.getByRole('button', {name: 'Закрыть', exact: true}).click();
+        await page.locator('.subscription-mail').click();
+        await page.locator('[data-screen="notifications"]').waitFor();
+        assert.deepEqual(state.errors, []); assert.deepEqual(state.unexpected, []);
+        checked.push('embedded-tariff-selection-art-and-personal-history');
+      } finally {await page.close();}
+    }
+    {
+      const {page} = await fixture(browser, {query: '?view=subscriptions', subscriptions: [
+        {id: 'premium', protocol: 'wg', state: 'active', expires: 253402214400, device_limit: 0}
+      ]});
+      try {
+        await page.locator('.subscription-card.premium').getByText('Бессрочно', {exact: true}).waitFor();
+        assert.equal(await page.locator('.tariff-picker').count(), 0);
+        assert.equal(await page.getByRole('button', {name: /Продлить|бонусные дни/}).count(), 0);
+        await screen(page, 'plans');
+        assert.equal(await page.getByRole('button', {name: 'WireGuard', exact: true}).count(), 0);
+        await page.getByText('Для VLESS нужен отдельный VPN-клиент.', {exact: false}).waitFor();
+        checked.push('permanent-access-excludes-paid-and-bonus-renewals');
+      } finally {await page.close();}
+    }
+    {
+      const {page} = await fixture(browser, {query: '?view=subscriptions', subscriptions: [
+        {id: 'revoked', protocol: 'wg', state: 'revoked', expires: now + 86400, revoked_at: now - 60},
+        {id: 'legacy-order', protocol: 'xui', state: 'expired', expires: 0, last_order_expires_at: now - 86400},
+        {id: 'legacy-grant', protocol: 'vmess', state: 'pending', expires: 0, grant_expires_at: now + 86400}
+      ]});
+      try {
+        const dates = page.locator('.subscription-terms');
+        await dates.first().waitFor();
+        assert.match(await dates.nth(0).innerText(), /Отозвана .+ мск/);
+        assert.match(await dates.nth(1).innerText(), /По последнему заказу до .+ мск/);
+        assert.match(await dates.nth(2).innerText(), /По записи автовыдачи до .+ мск/);
+        checked.push('subscription-terms-and-legacy-expiry-fallbacks');
+      } finally {await page.close();}
+    }
+    {
       const {page} = await fixture(browser, {width: 320, query: '?view=subscriptions', subscriptions: [
         {id: 'sub-test', protocol: 'wg', state: 'active', expires: now + 86400, tariff_name: 'Тариф семьи',
           device_limit: 0, last_seen: now - 20, received: 1024, sent: 0},
@@ -128,6 +188,10 @@ async function noOverflow(page, label) {
         await screen(page, 'plans');
         await page.locator('.plan.long-term').getByText('130 ★ за 30 дней').waitFor();
         await noOverflow(page, 'MTProxy tariff and subscription metrics @ 320');
+        await screen(page, 'home');
+        await page.locator('.connect-button').getByText('Подключить', {exact: true}).waitFor();
+        await page.locator('.connect-button').click();
+        assert.deepEqual(await page.evaluate(() => window.__flowLinks), [{url: testTicketUrl, active: true}]);
         checked.push('subscription-activity-and-tariffs');
       } finally {await page.close();}
     }
@@ -136,8 +200,14 @@ async function noOverflow(page, label) {
       try {
         await page.waitForFunction(() => !document.querySelector('#workspace .loading-line'));
         assert.equal(new URL(page.url()).hash, '#/home');
-        assert.equal(await page.locator('#bottom-nav a').count(), 5);
+        assert.deepEqual(await page.locator('#bottom-nav a').allTextContents(), ['Главная', 'Подписки', 'Тарифы', 'Профиль']);
+        assert.equal(await page.locator('.home-shortcuts').count(), 0);
+        await page.locator('.leader-rail .avatar.place-1 .verified-badge svg').waitFor();
+        assert.equal(await page.locator('.leader-rail .avatar-vpn').count(), 0);
         assert.equal(await page.locator('.connect-button').isVisible(), true);
+        assert.equal(await page.locator('.connect-button strong').evaluate(label => {
+          const text = document.createRange(); text.selectNodeContents(label); return text.getClientRects().length;
+        }), 1);
         assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--safe-top')), '32px');
         assert.equal(await page.locator('script[src*="/app.js"]').count(), 0);
         await page.screenshot({path: path.join(output, 'vpn-home-' + width + '.png'), fullPage: true});
@@ -147,16 +217,39 @@ async function noOverflow(page, label) {
         }
         await screen(page, 'profile');
         assert.equal(await page.locator('.profile-identity .verified-badge').count(), 0);
+        await page.getByText('С нами с 1 января 2024 г.').waitFor();
+        assert.equal(await page.getByRole('link', {name: 'Вход для сотрудников'}).count(), 0);
+        await page.getByText('Имя и приватность', {exact: true}).click();
         await page.getByLabel('Показывать мой профиль в рейтинге приглашений').check();
         await page.getByRole('button', {name: 'Сохранить профиль', exact: true}).click();
         await page.getByText('Профиль сохранён.', {exact: true}).waitFor(); assert.equal(state.profile.allow_public, true);
+        await screen(page, 'leaders');
+        await page.locator('.leader-podium .podium-person[data-rank="1"] .avatar.place-1').waitFor();
+        assert.equal(await page.locator('.leader-podium .verified-badge, .leader-podium .avatar-vpn').count(), 0);
+        await screen(page, 'help'); await page.getByText('Для сотрудников', {exact: true}).click();
+        await page.getByRole('link', {name: 'Вход для сотрудников'}).waitFor();
         await screen(page, 'referrals'); await page.getByRole('button', {name: 'Создать ссылку'}).click(); await page.getByText('Поделиться в Telegram', {exact: true}).waitFor();
         await screen(page, 'notifications'); await page.getByRole('button', {name: 'Прочитать все'}).click(); await page.getByText('Непрочитанных: 0', {exact: true}).waitFor();
         assert.equal(await page.locator('.notice-card time').count(), 0);
         await screen(page, 'management'); await page.getByLabel('Email сотрудника').fill('staff@example.test'); await page.getByLabel('Пароль', {exact: true}).fill('synthetic-password-only'); await page.getByRole('button', {name: 'Войти в управление'}).click();
         await page.getByText('Владелец', {exact: true}).waitFor(); await page.getByRole('button', {name: 'Изменить тариф Месяц', exact: true}).click(); await page.getByLabel('Название', {exact: true}).fill('Обновлённый месяц'); await noOverflow(page, 'plan editor @ ' + width); await page.getByRole('button', {name: 'Сохранить тариф', exact: true}).click(); await page.getByText('Тариф сохранён', {exact: true}).waitFor();
         assert.equal(state.calls.find(call => call.p.endsWith('/management/plans/month') && call.method === 'PUT').body.version, 4);
-        assert.equal(await page.getByLabel('Показывать QR-коды').isDisabled(), true);
+        await page.getByLabel('Показывать QR-коды').check();
+        await page.getByLabel('Показывать объявление в подписках').check();
+        await page.getByLabel('Текст объявления').fill('Сообщение для подписчиков');
+        await page.getByRole('button', {name: 'Сохранить настройки', exact: true}).click();
+        await page.getByText('Настройки сохранены.', {exact: true}).waitFor();
+        assert.equal(state.settings.vpn_announcement_text, 'Сообщение для подписчиков');
+        await screen(page, 'subscriptions');
+        await page.locator('.vpn-announcement').getByText('Сообщение для подписчиков', {exact: true}).waitFor();
+        await page.getByRole('button', {name: 'QR-код', exact: true}).click();
+        await page.waitForFunction(() => document.querySelector('.config-qr')?.naturalWidth > 0);
+        const dialog = page.getByRole('dialog');
+        assert.equal(await dialog.locator('textarea, a[download]').count(), 0);
+        assert.equal(state.calls.filter(call => /\/subscriptions\/[^/]+\/(config|download)$/.test(call.p)).length, 0);
+        await page.locator('#close-sheet').click();
+        await screen(page, 'management');
+        await page.getByLabel('Показывать QR-коды').uncheck();
         await page.getByLabel('Верификация профиля').uncheck();
         await page.getByLabel('Показывать ручные настройки подключения').check();
         await page.getByRole('button', {name: 'Сохранить настройки', exact: true}).click();
@@ -225,11 +318,14 @@ async function noOverflow(page, label) {
         {id: 'vmess-test', protocol: 'vmess', state: 'active', expires: now + 86400},
         {id: 'expired', protocol: 'wg', state: 'active', expires: now - 60},
         {id: 'pending', protocol: 'xui', state: 'pending', expires: now + 86400},
+        {id: 'no-profile', protocol: 'wg', state: 'active', has_profile: 0, expires: now + 86400},
         {id: 'rotating', protocol: 'wg', state: 'active', primary_key_state: 'rotating', expires: now + 86400},
       ]});
       try {
         const cards = page.locator('#workspace article');
         assert.equal(await cards.getByRole('button', {name: 'Подключить в Flow', exact: true}).count(), 1);
+        assert.equal(await cards.nth(2).locator('.avatar-vpn[data-signal="offline"]').count(), 1);
+        assert.equal(await cards.nth(3).locator('.avatar-vpn').count(), 0);
         assert.equal(await cards.getByRole('button', {name: 'Настройки и QR-код', exact: true}).count(), 2);
         assert.equal(await cards.nth(1).getByRole('button', {name: 'Настройки и QR-код', exact: true}).count(), 1);
         await cards.first().getByRole('button', {name: 'Подключить в Flow', exact: true}).click();

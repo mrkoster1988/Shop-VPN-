@@ -22,10 +22,12 @@ async function api(path, data, method) {
   const loginRead = path==='/api/guest/browser' || path==='/api/me' || path==='/api/catalog' || path.startsWith('/api/auth/');
   const controller = loginRead ? new AbortController() : null;
   const timer = controller && setTimeout(()=>controller.abort(), 15000);
+  const headers = data ? {'Content-Type':'application/json'} : {};
+  if (telegramApp?.initData) headers['X-Shop-Surface'] = 'telegram';
   let response, result;
   try {
     response = await fetch(basePath + path, {method:method || (data ? 'POST':'GET'), credentials:'same-origin',
-      signal:controller?.signal, headers:data ? {'Content-Type':'application/json'} : {}, body:data ? JSON.stringify(data) : undefined});
+      signal:controller?.signal, headers, body:data ? JSON.stringify(data) : undefined});
     result = await response.json();
   } catch(error) {
     if(controller?.signal.aborted)throw new Error('Сервер долго отвечает. Проверьте соединение и повторите.');

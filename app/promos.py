@@ -82,7 +82,8 @@ def quote_locked(conn,data,user):
     if not raw:raise HTTPException(409,'Тариф больше недоступен')
     plan=dict(raw)
     if plan['version']!=data.plan_version:raise HTTPException(409,'Условия тарифа изменились. Рассчитайте стоимость заново.')
-    base=0 if plan['is_free'] else (plan['stars'] if user['telegram_id'] else plan['price']);code=normalize(data.promo_code)
+    stars = payment_policy.uses_stars(user)
+    base=0 if plan['is_free'] else (plan['stars'] if stars else plan['price']);code=normalize(data.promo_code)
     if base == 0 and code:raise HTTPException(422,'К бесплатному тарифу промокод не применяется')
     coupon=None;discount=0
     if code:
@@ -107,7 +108,7 @@ def quote_locked(conn,data,user):
         'free_traffic_gb':plan['free_traffic_gb'] if plan['is_free'] else 0,
         'free_auto_renew':int(plan['free_auto_renew']) if plan['is_free'] else 0,
         'free_max_renewals':plan['free_max_renewals'] if plan['is_free'] else 0,
-        'plan_version':plan['version'],'protocol':data.protocol,'currency':'XTR' if user['telegram_id'] else 'RUB',
+        'plan_version':plan['version'],'protocol':data.protocol,'currency':'XTR' if stars else 'RUB',
         'base_amount':base,'amount':amount,'discount':base-amount,'promo_code':code,
         'promo_version':coupon['version'] if coupon else None,'promo_percent':coupon['percent'] if coupon else None}
     return result,coupon
@@ -165,14 +166,14 @@ def make_order(data,user,method,email,*,order_id=None,channel='shop'):
             if channel == 'vpn':
                 from . import vpn_sales
                 issuer = vpn_sales.bot_id()
-            previous = conn.execute("""SELECT * FROM orders WHERE user_id=? AND protocol=? AND plan=? AND method=?
+            previous = conn.execute("""SELECT * FROM orders WHERE user_id=? AND protocol=? AND plan=? AND method=? AND currency=?
                 AND plan_version=? AND promo_id IS NULL AND kind='purchase' AND status='pending'
                 AND (created>? OR (method='platega' AND payment_id IS NOT NULL))
                 AND EXISTS(SELECT 1 FROM vpn_miniapp_orders v WHERE v.order_id=orders.id)=?
                 AND (? IS NULL OR EXISTS(SELECT 1 FROM vpn_miniapp_orders v
                     WHERE v.order_id=orders.id AND v.bot_id=?))
                 ORDER BY created DESC,id LIMIT 1""",
-                (user['id'],data.protocol,data.plan,method,data.plan_version,retry_start,int(channel=='vpn'),issuer,issuer)).fetchone()
+                (user['id'],data.protocol,data.plan,method,result['currency'],data.plan_version,retry_start,int(channel=='vpn'),issuer,issuer)).fetchone()
             if previous:return dict(previous)
         runtime_settings.require_sale(conn,user,data.protocol)
         if method=='free':
