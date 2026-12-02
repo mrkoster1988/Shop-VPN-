@@ -188,3 +188,37 @@ def test_notifications_are_account_scoped_and_new_states_become_unread(client, m
     assert second['items'][0]['title'] == 'Оплачено · готовим VPN'
     assert second['items'][0]['created'] is None
     assert client.post('/api/vpn-miniapp/notifications/read', json={'ids': ['invalid']}).status_code == 422
+
+
+def test_visibility_policy_permissions_and_pending_verification(client, monkeypatch):
+    from test_staff_roles import bootstrap, add_role, login as staff_login
+    user = enter(client, monkeypatch)
+    route = '/api/vpn-miniapp/management/settings'
+    initial = {'version': 1, 'verification_enabled': True, 'connection_details_enabled': False,
+               'qr_enabled': False}
+    assert client.put(route, json=initial).status_code == 401
+    bootstrap(client)
+    assert client.get('/api/vpn-miniapp/management').json()['settings'] == initial
+    add_role(client, 'administrator')
+    add_role(client, 'moderator')
+    staff_login(client, 'moderator')
+    assert client.get('/api/vpn-miniapp/management').json()['settings'] is None
+    assert client.put(route, json=initial).status_code == 403
+    staff_login(client, 'administrator')
+    assert client.post('/api/vpn-miniapp/profile/verification/request', json={}).status_code == 200
+    assert client.put(route, json={**initial, 'qr_enabled': True}).status_code == 422
+    changed = client.put(route, json={**initial, 'verification_enabled': False})
+    assert changed.status_code == 200 and changed.json()['version'] == 2
+    assert client.put(route, json=initial).status_code == 409
+    assert client.post('/api/vpn-miniapp/profile/verification/request', json={}).status_code == 404
+    profile = client.get('/api/vpn-miniapp/profile').json()
+    assert profile['verification_enabled'] is False and profile['verification_expires'] is None
+    assert client.put(route, json={**changed.json(), 'verification_enabled': True}).status_code == 200
+    assert not vpn_portal.verify_contact(1001, {'user_id': 1001, 'phone_number': '79991234567'},
+                                         message_date=int(time.time()))
+    execute('UPDATE vpn_miniapp_profiles SET phone_verified_at=1 WHERE user_id=?', (user['id'],))
+    assert client.get('/api/vpn-miniapp/profile').json()['phone_verified'] is True
+    assert client.put(route, json={**initial, 'version': 3, 'verification_enabled': False}).status_code == 200
+    profile = client.get('/api/vpn-miniapp/profile').json()
+    assert profile['phone_verified'] is False and profile['phone_verified_at'] is None
+    assert one('SELECT phone_verified_at FROM vpn_miniapp_profiles WHERE user_id=?', (user['id'],))['phone_verified_at'] == 1

@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field, field_validator, ValidationError, model_v
 from starlette.applications import Starlette
 from starlette.routing import Mount
 from . import ads_bookings as bookings, ads_finance as finance
-from . import bank_review, platega, vpn_miniapp, vpn_portal, vpn_sales
+from . import bank_review, platega, vpn_miniapp, vpn_portal, vpn_sales, vpn_flow_handoff
 from . import wg_client_platform
 from . import support as support_cases
 from . import shop_settings, runtime_settings, payment_policy, shop_finance, platforms, protocols, bot_menu as menu_editor, payment_events
@@ -104,6 +104,8 @@ app.include_router(wg_fleet_endpoint_probes.router)
 app.include_router(flow_connectivity.router)
 @app.exception_handler(RequestValidationError)
 async def safe_validation(request, exc):
+    if request.url.path.removeprefix(c.BASE_PATH) == '/api/flow/miniapp/redeem':
+        return JSONResponse({'detail':'Некорректный билет подключения.'},status_code=422)
     if request.url.path.removeprefix(c.BASE_PATH).startswith('/api/partner/'):
         return JSONResponse({'detail':'Проверьте подпись и данные события партнёра.'},status_code=422)
     if request.url.path.removeprefix(c.BASE_PATH).startswith(('/api/admin/servers','/api/admin/wg-fleet')):
@@ -1797,6 +1799,7 @@ async def retry(oid: str):
     return {'ok': True}
 
 app.include_router(vpn_miniapp.router)
+app.include_router(vpn_flow_handoff.router)
 app.include_router(vpn_portal.router)
 
 # This namespace accepts only the dedicated Mini App session. The shared
@@ -1854,6 +1857,7 @@ def vpn_order_view(order):
 @app.get('/api/vpn-miniapp/me')
 async def vpn_account(user=Depends(vpn_miniapp.current_user)):
     result = await me(user)
+    vpn_portal.add_subscription_activity(result['subscriptions'], user['id'])
     result['orders'] = [vpn_order_view(row) for row in result['orders']]
     result['referrals'] = vpn_portal.referral_summary(user)
     return result
@@ -1890,16 +1894,19 @@ async def vpn_start_access(user=Depends(vpn_miniapp.current_user)):
 
 @app.get('/api/vpn-miniapp/subscriptions/{sid}/config')
 async def vpn_config(sid: str, user=Depends(vpn_miniapp.current_user)):
+    vpn_portal.require_connection_details()
     return await config_file(sid, user)
 
 
 @app.get('/api/vpn-miniapp/subscriptions/{sid}/download')
 async def vpn_download(request: Request, sid: str, user=Depends(vpn_miniapp.current_user)):
+    vpn_portal.require_connection_details()
     return await download(request, sid, user)
 
 
 @app.get('/api/vpn-miniapp/subscriptions/{sid}/qr')
 async def vpn_qr(sid: str, user=Depends(vpn_miniapp.current_user)):
+    vpn_portal.require_connection_details(qr=True)
     return await qr(sid, user)
 
 
@@ -1936,7 +1943,14 @@ def vpn_staff_authorize(request, path, method='GET'):
 async def vpn_management(request: Request, user=Depends(vpn_miniapp.current_user)):
     actor = vpn_staff_authorize(request, '/api/admin/auth/me')
     result = {'actor': {**actor, 'role_label': staff.ROLE_LABELS[actor['role']]},
-              'summary': None, 'plans': [], 'can_edit_plans': False}
+              'summary': None, 'plans': [], 'can_edit_plans': False, 'settings': None}
+    try:
+        vpn_staff_authorize(request, '/api/admin/shop-settings', 'PUT')
+        with db() as conn:
+            result['settings'] = vpn_portal.visibility(conn)
+    except HTTPException as exc:
+        if exc.status_code != 403:
+            raise
     try:
         vpn_staff_authorize(request, '/api/admin/dashboard-summary')
         result['summary'] = await dashboard_summary()
@@ -1952,6 +1966,13 @@ async def vpn_management(request: Request, user=Depends(vpn_miniapp.current_user
         if exc.status_code != 403:
             raise
     return result
+
+
+@app.put('/api/vpn-miniapp/management/settings')
+async def vpn_update_settings(data: vpn_portal.VisibilitySettings, request: Request,
+                              user=Depends(vpn_miniapp.current_user)):
+    vpn_staff_authorize(request, '/api/admin/shop-settings', 'PUT')
+    return vpn_portal.update_visibility(data)
 
 
 @app.put('/api/vpn-miniapp/management/plans/{plan_id}')

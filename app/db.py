@@ -53,6 +53,13 @@ def init_db():
           proof_hash TEXT PRIMARY KEY, session_hash TEXT NOT NULL, expires INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS vpn_miniapp_proof_expiry ON vpn_miniapp_proofs(expires);
         CREATE INDEX IF NOT EXISTS vpn_miniapp_session ON vpn_miniapp_proofs(session_hash);
+        CREATE TABLE IF NOT EXISTS vpn_flow_handoffs (
+          ticket_hash TEXT PRIMARY KEY, session_hash TEXT NOT NULL REFERENCES sessions(token) ON DELETE CASCADE,
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          subscription_id TEXT NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,
+          link_version INTEGER NOT NULL, expires INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS vpn_flow_handoffs_expiry ON vpn_flow_handoffs(expires);
+        CREATE INDEX IF NOT EXISTS vpn_flow_handoffs_session ON vpn_flow_handoffs(session_hash,subscription_id);
         CREATE TABLE IF NOT EXISTS tickets (
           token TEXT PRIMARY KEY, user_id INTEGER REFERENCES users(id), expires INTEGER);
         CREATE TABLE IF NOT EXISTS password_reset_tokens (
