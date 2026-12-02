@@ -250,3 +250,26 @@ def test_vpn_announcement_draft_publication_and_older_settings_clients(client, m
     assert save(older_client) == published
     hidden = save({**published, 'vpn_announcement_enabled': False})
     assert public() == '' and hidden['vpn_announcement_text'] == draft['vpn_announcement_text']
+
+
+def test_avatar_requires_vpn_session_and_uses_current_telegram_account(client, monkeypatch):
+    fetched = []
+
+    async def photo(telegram_id):
+        fetched.append(telegram_id)
+        return b'fixture-webp' if telegram_id == 7103 else None
+
+    monkeypatch.setattr(vpn_portal, '_avatar_cache', vpn_portal.OrderedDict())
+    monkeypatch.setattr(vpn_portal, '_telegram_profile_avatar', photo)
+    path = '/api/vpn-miniapp/profile/avatar'
+    enter(client, monkeypatch, telegram_id=7103)
+    response = client.get(path)
+    assert response.status_code == 200 and response.content == b'fixture-webp'
+    assert response.headers['content-type'] == 'image/webp'
+    assert response.headers['cache-control'] == 'no-store'
+    assert client.get(path).status_code == 200 and fetched == [7103]
+    enter(client, monkeypatch, query='other', telegram_id=7156)
+    assert client.get(path).status_code == 404 and fetched == [7103, 7156]
+    client.cookies.clear()
+    assert client.get(path).status_code == 401
+    assert fetched == [7103, 7156]

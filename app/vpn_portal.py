@@ -4,7 +4,9 @@ Only signed Telegram profile data is imported. Phone verification is completed b
 the dedicated bot after an explicit, short-lived request in the Mini App. Public
 leaderboard participation is opt-in and never discloses Telegram IDs or phones.
 """
+from collections import OrderedDict
 import hashlib
+from io import BytesIO
 import re
 import time
 import unicodedata
@@ -12,7 +14,10 @@ from datetime import datetime
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import Response
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from . import order_progress, premium, referrals, service
@@ -187,6 +192,75 @@ def profile_for(conn, user):
 def profile(user=Depends(current_user)):
     with db() as conn:
         return profile_for(conn, user)
+
+
+AVATAR_BYTES_LIMIT = 256 * 1024
+_avatar_cache = OrderedDict()
+_avatar_pending = set()
+
+
+async def _telegram_profile_avatar(telegram_id):
+    from . import vpn_miniapp, vpn_sales
+
+    async with httpx.AsyncClient(timeout=4, follow_redirects=False) as client:
+        result = await vpn_sales.call('getUserProfilePhotos', {'user_id': telegram_id, 'limit': 1}, client=client)
+        photos = result.get('photos') if isinstance(result, dict) else None
+        if not isinstance(photos, list) or not photos or not isinstance(photos[0], list) or not photos[0]:
+            return None
+        photo = photos[0][0]
+        if not isinstance(photo, dict) or not isinstance(photo.get('file_id'), str):
+            return None
+        info = await vpn_sales.call('getFile', {'file_id': photo['file_id']}, client=client)
+        path = info.get('file_path', '') if isinstance(info, dict) else ''
+        if not isinstance(path, str) or not re.fullmatch(r'photos/[A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp)', path):
+            return None
+        url = 'https://api.telegram.org/file/bot' + vpn_miniapp.token() + '/' + path
+        raw = bytearray()
+        async with client.stream('GET', url) as response:
+            response.raise_for_status()
+            async for chunk in response.aiter_bytes(chunk_size=8192):
+                if len(raw) + len(chunk) > AVATAR_BYTES_LIMIT:
+                    return None
+                raw.extend(chunk)
+
+    with Image.open(BytesIO(raw), formats=('JPEG', 'PNG', 'WEBP')) as photo:
+        if photo.width * photo.height > 640 * 640:
+            return None
+        image = ImageOps.fit(photo.convert('RGB'), (128, 128))
+        output = BytesIO()
+        image.save(output, 'WEBP', quality=82)
+        return output.getvalue()
+
+
+@router.get('/profile/avatar')
+async def avatar(user=Depends(current_user)):
+    from . import vpn_miniapp
+
+    # Only the current account may request a photo. Never expose a Telegram
+    # credential, file URL, or upstream error to the browser or logs.
+    key = (hashlib.sha256(vpn_miniapp.token().encode()).digest(), user['telegram_id'])
+    cached = _avatar_cache.get(key)
+    if cached and cached[0] > time.monotonic():
+        _avatar_cache.move_to_end(key)
+        image = cached[1]
+    elif key in _avatar_pending or len(_avatar_pending) >= 8:
+        image = None
+    else:
+        _avatar_pending.add(key)
+        try:
+            image = await _telegram_profile_avatar(user['telegram_id'])
+        except (httpx.HTTPError, RuntimeError, ValueError, TypeError, KeyError, OSError, Image.DecompressionBombError):
+            image = None
+        finally:
+            _avatar_pending.discard(key)
+        _avatar_cache[key] = (time.monotonic() + (900 if image else 60), image)
+        _avatar_cache.move_to_end(key)
+        while len(_avatar_cache) > 256:
+            _avatar_cache.popitem(last=False)
+
+    if image is None:
+        return Response(status_code=404)
+    return Response(image, media_type='image/webp')
 
 
 class ProfileUpdate(BaseModel):
