@@ -843,7 +843,6 @@
     if (data.settings) {
       const settings = data.settings;
       const section = el('section', undefined, 'panel form');
-      const verification = check('Верификация профиля', settings.verification_enabled);
       const details = check('Показывать ручные настройки подключения', settings.connection_details_enabled);
       const qr = check('Показывать QR-коды', settings.qr_enabled);
       const announcement = check('Показывать объявление в подписках', settings.vpn_announcement_enabled);
@@ -854,7 +853,7 @@
         let next;
         try {
           next = await api('/management/settings', {method: 'PUT', session: false, data: {
-            verification_enabled: verification.input.checked, connection_details_enabled: details.input.checked,
+            verification_enabled: settings.verification_enabled === true, connection_details_enabled: details.input.checked,
             qr_enabled: qr.input.checked, vpn_announcement_enabled: announcement.input.checked,
             vpn_announcement_text: message.value.trim(), version: settings.version
           }});
@@ -866,7 +865,7 @@
         settings.version = next.version;
         if (await refreshAccount() && valid()) state.textContent = 'Настройки сохранены.';
       }, state), 'primary');
-      section.append(el('h2', 'Настройки Mini App'), verification.wrap, details.wrap, qr.wrap, announcement.wrap, label, save, state);
+      section.append(el('h2', 'Настройки Mini App'), details.wrap, qr.wrap, announcement.wrap, label, save, state);
       root.append(section);
     }
     const plans = el('section', undefined, 'panel'), head = el('div', undefined, 'panel-heading'); head.append(el('h2', 'Тарифы'));
