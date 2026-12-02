@@ -4,6 +4,7 @@ Only signed Telegram profile data is imported. Phone verification is completed b
 the dedicated bot after an explicit, short-lived request in the Mini App. Public
 leaderboard participation is opt-in and never discloses Telegram IDs or phones.
 """
+import asyncio
 from collections import OrderedDict
 import hashlib
 from io import BytesIO
@@ -196,7 +197,7 @@ def profile(user=Depends(current_user)):
 
 AVATAR_BYTES_LIMIT = 256 * 1024
 _avatar_cache = OrderedDict()
-_avatar_pending = set()
+_avatar_pending = {}
 
 
 async def _telegram_profile_avatar(telegram_id):
@@ -232,31 +233,42 @@ async def _telegram_profile_avatar(telegram_id):
         return output.getvalue()
 
 
+async def _load_avatar(key, telegram_id):
+    try:
+        try:
+            image = await _telegram_profile_avatar(telegram_id)
+        except (httpx.HTTPError, RuntimeError, ValueError, TypeError, KeyError, OSError, Image.DecompressionBombError):
+            image = None
+        _avatar_cache[key] = (time.monotonic() + (900 if image else 60), image)
+        _avatar_cache.move_to_end(key)
+        while len(_avatar_cache) > 256:
+            _avatar_cache.popitem(last=False)
+        return image
+    finally:
+        _avatar_pending.pop(key, None)
+
+
 @router.get('/profile/avatar')
 async def avatar(user=Depends(current_user)):
     from . import vpn_miniapp
 
     # Only the current account may request a photo. Never expose a Telegram
     # credential, file URL, or upstream error to the browser or logs.
-    key = (hashlib.sha256(vpn_miniapp.token().encode()).digest(), user['telegram_id'])
+    telegram_id = user['telegram_id']
+    key = (hashlib.sha256(vpn_miniapp.token().encode()).digest(), telegram_id)
     cached = _avatar_cache.get(key)
     if cached and cached[0] > time.monotonic():
         _avatar_cache.move_to_end(key)
         image = cached[1]
-    elif key in _avatar_pending or len(_avatar_pending) >= 8:
-        image = None
     else:
-        _avatar_pending.add(key)
-        try:
-            image = await _telegram_profile_avatar(user['telegram_id'])
-        except (httpx.HTTPError, RuntimeError, ValueError, TypeError, KeyError, OSError, Image.DecompressionBombError):
-            image = None
-        finally:
-            _avatar_pending.discard(key)
-        _avatar_cache[key] = (time.monotonic() + (900 if image else 60), image)
-        _avatar_cache.move_to_end(key)
-        while len(_avatar_cache) > 256:
-            _avatar_cache.popitem(last=False)
+        pending = _avatar_pending.get(key)
+        if pending is None:
+            if len(_avatar_pending) >= 8:
+                return Response(status_code=503)
+            pending = _avatar_pending[key] = asyncio.create_task(_load_avatar(key, telegram_id))
+        # Home, profile and subscription cards can ask for the same photo
+        # together. Closing one of those views must not cancel the shared load.
+        image = await asyncio.shield(pending)
 
     if image is None:
         return Response(status_code=404)
