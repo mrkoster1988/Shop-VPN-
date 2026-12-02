@@ -281,10 +281,11 @@ async function noOverflow(page, label) {
         await page.locator('#close-sheet').click();
         await screen(page, 'management');
         await page.getByLabel('Показывать QR-коды').uncheck();
-        await page.getByLabel('Верификация профиля').uncheck();
+        assert.equal(await page.getByLabel('Верификация профиля').count(), 0, 'Verification is not configurable in user-facing settings');
         await page.getByLabel('Показывать ручные настройки подключения').check();
         await page.getByRole('button', {name: 'Сохранить настройки', exact: true}).click();
         await page.getByText('Настройки сохранены.', {exact: true}).waitFor();
+        assert.equal(state.settings.verification_enabled, true, 'Saving visible settings preserves the existing server verification flag');
         await screen(page, 'profile');
         assert.equal(await page.getByRole('button', {name: 'Подтвердить номер'}).count(), 0);
         await screen(page, 'subscriptions');
