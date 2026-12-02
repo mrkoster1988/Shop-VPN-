@@ -3,13 +3,14 @@ import os
 from uuid import UUID
 import httpx
 from fastapi import HTTPException
+from scripts.release_numbers import NUMBER
 from pydantic import BaseModel, Field
 
 
 class Plan(BaseModel):
     model_config = {'extra':'forbid'}
     request_id: UUID
-    tag: str = Field(pattern=r'^v(?:0|[1-9][0-9]{0,5})\.[0-9]{3}$', max_length=12)
+    tag: str = Field(pattern='^v'+NUMBER+'$', max_length=21)
 
 
 class Apply(Plan):

@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import json
 import re
+from scripts.release_numbers import version_key
 import secrets
 import sqlite3
 import time
@@ -100,7 +101,7 @@ def _digest(value):
 
 
 def _release(value):
-    if not isinstance(value, str) or re.fullmatch(r'v(0|[1-9][0-9]{0,5})\.[0-9]{3}', value) is None:
+    if version_key(value) is None:
         _reject('invalid', 422)
     return value
 

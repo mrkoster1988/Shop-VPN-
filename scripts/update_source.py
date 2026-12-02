@@ -11,7 +11,10 @@ import urllib.request
 
 REPO = 'mrkoster1988/Shop-VPN-'
 API = 'https://api.github.com/repos/' + REPO
-TAG = re.compile(r'v(0|[1-9][0-9]{0,5})\.([0-9]{3})')
+if __package__:
+    from .release_numbers import TAG, version_key
+else:
+    from release_numbers import TAG, version_key
 SHA = re.compile(r'[a-f0-9]{40}')
 MAX_EXPANDED = 72 * 1024 * 1024  # Включая заголовки tar/PAX, не только файлы.
 
@@ -30,10 +33,10 @@ class BoundedReader:
 
 
 def version(tag):
-    match = TAG.fullmatch(tag) if isinstance(tag, str) else None
-    if not match:
+    parsed = version_key(tag)
+    if parsed is None:
         raise ValueError('invalid_version')
-    return tuple(map(int, match.groups()))
+    return parsed
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

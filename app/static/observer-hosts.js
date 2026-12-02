@@ -27,7 +27,7 @@ window.pushokObserverHosts = (() => {
   const id=value=>typeof value==='string'&&/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(value);
   const uuid=value=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
   const positive=value=>Number.isSafeInteger(value)&&value>0;
-  const release=value=>typeof value==='string'&&/^v(?:0|[1-9][0-9]{0,5})\.[0-9]{3}$/.test(value);
+  const release=value=>typeof value==='string'&&/^v(?:0|[1-9][0-9]{0,5})\.(?:[0-9]{3}|(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5}))$/.test(value);
   const fingerprint=value=>typeof value==='string'&&/^[0-9a-f]{64}$/.test(value);
   const safeText=(value,fallback='—')=>typeof value==='string'&&value.length<=160&&!/[\x00-\x1f\x7f]/.test(value)?value:fallback;
   const hostValid=row=>row&&uuid(row.id)&&positive(row.version)&&positive(row.generation)&&['active','revoked'].includes(row.status)&&Array.isArray(row.installations)&&Array.isArray(row.jobs);

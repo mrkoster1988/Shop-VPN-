@@ -260,3 +260,11 @@ def test_concurrent_manual_check_returns_busy(clock, client):
     updates._claim(False,NOW)
     result = client.post('/api/admin/updates/check', headers=admin_headers())
     assert result.status_code == 409
+
+
+def test_legacy_and_numeric_versions_and_invalid_cache(clock):
+    assert updates.version('v2.043') == updates.version('v2.0.43')
+    assert updates.version('v2.0.9') < updates.version('v2.0.10')
+    for value in ('{', '[]', '{"tag":"v2.0.010"}'):
+        execute("UPDATE update_checker SET release_json=? WHERE id=1", (value,))
+        assert updates.status()['error_code'] == 'invalid_release'

@@ -11,8 +11,13 @@ const updatesErrors = {network_error:'Нет связи с GitHub. Повтор�
 function updatesDate(value) {
   return value ? new Date(value * 1000).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК' : 'ещё не выполнялась';
 }
+function releaseLabel(tag) {
+  if (!tag) return '—';
+  const legacy = /^v([0-9]+)\.([0-9]{3})$/.exec(tag);
+  return legacy ? 'v'+legacy[1]+'.0.'+Number(legacy[2]) : tag;
+}
 function updateLinks(tag) {
-  if (typeof tag !== 'string' || !/^v(?:0|[1-9][0-9]{0,5})\.[0-9]{3}$/.test(tag)) return null;
+  if (typeof tag !== 'string' || !/^v(?:0|[1-9][0-9]{0,5})\.(?:[0-9]{3}|(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5}))$/.test(tag)) return null;
   const root = 'https://github.com/mrkoster1988/Shop-VPN-';
   return {release:root+'/releases/tag/'+tag, guide:root+'/blob/'+tag+'/docs/UPGRADE.md'};
 }
@@ -38,8 +43,8 @@ function renderUpdates(data) {
   const labels = {not_checked:'Ещё не проверено',current:'Установлена последняя версия',available:'Доступно обновление',
     ahead:'Установленная версия новее релиза',check_failed:'Не удалось проверить',stale:'Нужна свежая проверка',unknown_version:'Версия не определена'};
   $('updates-badge').textContent = data.checking ? 'Проверяем…' : labels[data.state] || 'Статус неизвестен';
-  $('updates-current').textContent = data.current_version;
-  $('updates-latest').textContent = data.release?.tag || '—';
+  $('updates-current').textContent = releaseLabel(data.current_version);
+  $('updates-latest').textContent = releaseLabel(data.release?.tag);
   $('updates-status').textContent = data.checking ? 'Проверяем опубликованный стабильный релиз…' :
     data.error_code ? updatesErrors[data.error_code] || updatesErrors.check_error : labels[data.state] || '';
   const zone = data.settings.timezone;
@@ -123,7 +128,7 @@ $('updates-schedule').onsubmit = event => {
 $('updates-open').onclick = () => {
   const data = updatesCache, links = updateLinks(data?.release?.tag);
   if (role !== 'owner' || updatesBusy || !data?.can_open_guide || !links) return;
-  $('updates-dialog-title').textContent = 'Обновление до '+data.release.tag;
+  $('updates-dialog-title').textContent = 'Обновление до '+releaseLabel(data.release.tag);
   $('updates-guide-link').href = links.guide;
   renderHostUpdate(hostUpdate);
   $('updates-dialog').showModal();
@@ -157,7 +162,7 @@ function renderHostUpdate(data){
  $('updates-action-note').textContent=enabled?'Сначала проверьте план, затем подтвердите установку.':'При включённом таймере установка начнётся автоматически после выхода стабильного релиза.';
  $('host-update-status').textContent=!data?.reachable?'Связь со службой не подтверждена. Принятая операция может продолжаться.':job?
    (hostStates[job.state]||'Неизвестное состояние')+(job.phase?' · '+(hostPhases[job.phase]||'Проверка состояния'):''):'Служба подключена. Обновление не запущено.';
- $('host-update-detail').textContent=job?'Версия: '+job.tag+' · операция '+job.id+'.'+
+ $('host-update-detail').textContent=job?'Версия: '+releaseLabel(job.tag)+' · операция '+job.id+'.'+
    (job.activation_started?' Активация началась: возврат старой базы заблокирован.':'')+
    (['interrupted','recovery_required'].includes(job.state)?' Используйте status службы на VPS; автоматического повтора нет.':''):'';
  $('host-update-plan').disabled=hostUpdateBusy || !data?.reachable || active || !updatesCache?.can_open_guide;
@@ -165,7 +170,7 @@ function renderHostUpdate(data){
  const ready=hostCanApply();$('host-update-confirm').hidden=!ready;
  $('host-update-apply').disabled=!ready || !$('host-update-ack').checked;
  $('host-update-review').textContent=job?.kind==='plan'&&job.state==='ready'?
-  job.previous+' → '+job.tag+' · коммит '+job.commit+' · план до '+updatesDate(job.expires)+'.'+(ready?'':' План сейчас недоступен для установки; подготовьте новый.'):
+  releaseLabel(job.previous)+' → '+releaseLabel(job.tag)+' · коммит '+job.commit+' · план до '+updatesDate(job.expires)+'.'+(ready?'':' План сейчас недоступен для установки; подготовьте новый.'):
   job ? (hostStates[job.state]||'Проверяем состояние') : '';
  scheduleHostPoll();
 }

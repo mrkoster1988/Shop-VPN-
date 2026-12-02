@@ -942,7 +942,7 @@ test('updates ignore old reads overtaken by a manual check',async()=>{
  const manual=page.run("$('updates-check').onclick()");
  page.replyAt(1,updatesStatus());await manual;
  page.replyAt(0,updatesStatus({state:'not_checked',release:null,can_open_guide:false}));await old;
- assert.equal(page.element('updates-latest').textContent,'v0.056');
+ assert.equal(page.element('updates-latest').textContent,'v0.0.56');
 });
 test('updates hide data after logout and reject late responses and other roles',async()=>{
  const page=adminPage(),req=page.run("role='owner';refreshUpdates()");

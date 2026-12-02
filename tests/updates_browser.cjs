@@ -58,7 +58,7 @@ fs.mkdirSync(output,{recursive:true});
  await page.locator('#updates-dialog-close').click();networkFailed=true;await page.locator('#updates-check').click();
  await page.waitForFunction(()=>document.getElementById('updates-status').textContent.includes('Нет связи'));
  assert.equal(await page.locator('#updates-open').isVisible(),false);
- assert.equal(await page.locator('#updates-latest').textContent(),'v0.056');
+ assert.equal(await page.locator('#updates-latest').textContent(),'v0.0.56');
  hostState={enabled:true,reachable:true,job:null};status={...status,state:'available',error_code:null,stale:false,can_open_guide:true,installer:hostState};
  await page.evaluate(()=>refreshUpdates());await page.locator('#updates-open').click();
  assert.equal(await page.locator('#updates-manual').isVisible(),false);

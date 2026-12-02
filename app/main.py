@@ -312,9 +312,11 @@ async def health():
 @app.get('/api/version')
 async def public_version():
     """Check the *deployed* Shop build, never infer runtime from GitHub Releases."""
+    from scripts.release_numbers import display_version
     return JSONResponse(
         {'version': diagnostics.VERSION, 'flow_binding': 'account'},
-        headers={'Cache-Control':'no-store', 'Pragma':'no-cache',
+        headers={'X-Pushok-Version': display_version(diagnostics.VERSION),
+                 'Cache-Control':'no-store', 'Pragma':'no-cache',
                  'X-Robots-Tag':'noindex, nofollow'},
     )
 

@@ -8,14 +8,13 @@ import subprocess
 import urllib.error
 import urllib.request
 
-VERSION = r'(0|[1-9][0-9]*)\.([0-9]{3})'
-TAG = re.compile(r'v' + VERSION + r'$')
-HEADER = re.compile(r'^## (?:\[v?(' + VERSION + r')\]|v?(' + VERSION + r'))(?:\s+.*)?$')
+if __package__:
+    from .release_numbers import NUMBER, display_version, version_key
+else:
+    from release_numbers import NUMBER, display_version, version_key
 
-
-def version(value):
-    match = TAG.fullmatch(value)
-    return tuple(map(int, match.groups())) if match else None
+HEADER = re.compile(r'^## (?:\[v?(' + NUMBER + r')\]|v?(' + NUMBER + r'))(?:\s+.*)?$')
+version = version_key
 
 
 def sections(text):
@@ -44,7 +43,7 @@ def sections(text):
         match = HEADER.fullmatch(heading)
         if not match:
             raise ValueError(f'Invalid changelog heading: {heading}')
-        number = match[1] or match[4]
+        number = match[1] or match[2]
         if not body:
             raise ValueError(f'Empty changelog entry: {number}')
         entries.append(('v' + number, heading + '\n\n' + body))
@@ -60,16 +59,18 @@ def plan(text, releases):
     entries = sections(text)
     published = [version(r.get('tag_name', '')) for r in releases
                  if not r.get('draft') and not r.get('prerelease')]
-    baseline = max((v for v in published if v is not None), default=(-1, -1))
+    baseline = max((v for v in published if v is not None), default=(-1, -1, -1))
     pending = [(tag, body) for tag, body in entries if version(tag) > baseline]
     if not pending:
         return None
-    if baseline >= (2, 0) and len(pending) > 1:
+    if baseline >= (2, 0, 0) and len(pending) > 1:
         raise ValueError('Publish each missing Shop version with its tested source before publishing the latest.')
     tag = pending[0][0]
     if any(r.get('tag_name') == tag for r in releases):
         raise ValueError(f'{tag} already exists as a draft or prerelease; resolve it before publishing')
     title = tag if len(pending) == 1 else f'Сводный релиз: изменения с {pending[-1][0]} по {tag}'
+    if len(pending) == 1 and version(tag) >= (2, 0, 44):
+        title = 'v' + display_version(tag)
     return {'tag_name': tag, 'name': title,
             'body': '\n\n'.join(body for _, body in pending),
             'draft': False, 'prerelease': False, 'make_latest': 'true'}

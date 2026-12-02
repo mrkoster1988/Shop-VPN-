@@ -57,7 +57,7 @@ def setup(root, port, *, plan=False):
         i.atomic_text(state / 'config.json', json.dumps({'port':port,'token':token,'work':str(work)}))
         i.atomic_text(state / 'backup-password', secrets.token_urlsafe(48) + '\n')
         i.atomic_text(state / 'env.before', original)
-        for name in ('host_updater.py','update_source.py'):
+        for name in ('release_numbers.py','update_source.py','host_updater.py'):
             i.atomic_text(state / name, Path(__file__).with_name(name).read_text())
         unit = '\n'.join(['[Unit]','Description=Pushok host updater','After=docker.service network-online.target',
             'Requires=docker.service','[Service]','Type=simple','User=root','UMask=0077',
