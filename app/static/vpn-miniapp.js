@@ -296,7 +296,6 @@
       if (!embedded) selectedProtocol = protocol;
       box.replaceChildren();
       if (embedded) box.append(el('h2', 'Тарифы VPN'));
-      if (catalog.sale_notice) box.append(el('p', catalog.sale_notice, 'muted-block'));
       if (available.length > 1) {
         const tabs = el('div', undefined, 'tabs'); tabs.setAttribute('aria-label', 'Способ подключения');
         for (const item of available) {

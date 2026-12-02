@@ -13,7 +13,7 @@ const referral = 'a'.repeat(24);
 const testTicketUrl = 'https://pushok.shop/flow/connect#ticket=pv1.' + 'q'.repeat(43);
 const now = Math.floor(Date.now() / 1000);
 const plan = {id: 'month', name: 'Месяц', price: 140, stars: 140, days: 30, version: 4, device_limit: 4, enabled: true, free_activation_limit: 0, free_traffic_gb: 0, free_auto_renew: false, free_max_renewals: 0};
-const newCatalog = () => ({currency: 'XTR', payment_available: true, payment_policy_version: 3, protocols: [{id: 'wg', name: 'WireGuard', available: true}, {id: 'xui', name: 'VLESS', available: true}], plans: [{...plan}, {...plan, id: 'quarter', name: 'Три месяца', days: 90, price: 390, stars: 390}], support: 'Поддержка тестового сервиса', terms: 'Условия тестовой покупки'});
+const newCatalog = () => ({currency: 'XTR', sale_notice: 'Продажа этого подключения приостановлена.', payment_available: true, payment_policy_version: 3, protocols: [{id: 'wg', name: 'WireGuard', available: true}, {id: 'xui', name: 'VLESS', available: true}], plans: [{...plan}, {...plan, id: 'quarter', name: 'Три месяца', days: 90, price: 390, stars: 390}], support: 'Поддержка тестового сервиса', terms: 'Условия тестовой покупки'});
 const newReferrals = () => ({policy: {enabled: true, days: 7, min_stars: 50, min_rub: 100, version: 2}, can_share: true, can_bind: false, url: null, balance_days: 7, earned_days: 7, spent_days: 0, invited: 3, rewarded: 1, history: []});
 
 async function fixture(browser, options = {}) {
@@ -118,6 +118,7 @@ async function noOverflow(page, label) {
         const picker = page.locator('.tariff-picker'), choices = picker.getByRole('radio');
         await choices.first().waitFor();
         assert.equal(await choices.count(), 2);
+        assert.equal(await picker.getByText(state.catalog.sale_notice).count(), 0);
         assert.equal(await choices.first().isChecked(), true);
         await choices.last().check();
         assert.equal(await choices.first().isChecked(), false);
