@@ -14,3 +14,10 @@ def version_key(tag):
         major, sequence = numbers
         return major, 0, sequence
     return numbers
+
+
+def display_version(tag):
+    value = version_key(tag)
+    if value is None:
+        raise ValueError('invalid_version')
+    return '.'.join(map(str, value))

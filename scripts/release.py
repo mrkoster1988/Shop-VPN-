@@ -9,9 +9,9 @@ import urllib.error
 import urllib.request
 
 if __package__:
-    from .release_numbers import NUMBER, version_key
+    from .release_numbers import NUMBER, display_version, version_key
 else:
-    from release_numbers import NUMBER, version_key
+    from release_numbers import NUMBER, display_version, version_key
 
 HEADER = re.compile(r'^## (?:\[v?(' + NUMBER + r')\]|v?(' + NUMBER + r'))(?:\s+.*)?$')
 version = version_key
@@ -69,6 +69,8 @@ def plan(text, releases):
     if any(r.get('tag_name') == tag for r in releases):
         raise ValueError(f'{tag} already exists as a draft or prerelease; resolve it before publishing')
     title = tag if len(pending) == 1 else f'Сводный релиз: изменения с {pending[-1][0]} по {tag}'
+    if len(pending) == 1 and version(tag) >= (2, 0, 44):
+        title = 'v' + display_version(tag)
     return {'tag_name': tag, 'name': title,
             'body': '\n\n'.join(body for _, body in pending),
             'draft': False, 'prerelease': False, 'make_latest': 'true'}
