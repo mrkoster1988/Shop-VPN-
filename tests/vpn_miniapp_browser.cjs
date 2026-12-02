@@ -65,6 +65,8 @@ async function fixture(browser, options = {}) {
     }
     if (api === '/catalog') return route.fulfill({json: state.catalog});
     if (api === '/profile') { if (method === 'PATCH') Object.assign(state.profile, body); return route.fulfill({json: state.profile}); }
+    if (api === '/profile/avatar') return options.noAvatar ? route.fulfill({status: 404}) : route.fulfill({
+      contentType: 'image/webp', body: fs.readFileSync(path.join(root, 'app/static/vpn/pushok-pencil.webp'))});
     if (api === '/profile/verification/request') return route.fulfill({json: {ok: true, expires: now + 300}});
     if (api === '/leaders') return route.fulfill({json: {month: '2026-11', items: state.leaders, own_count: 3}});
     if (api === '/referrals') return route.fulfill({json: state.referrals});
@@ -115,6 +117,13 @@ async function noOverflow(page, label) {
     {
       const {page, state} = await fixture(browser, {width: 320, query: '?view=subscriptions'});
       try {
+        await page.locator('.subscription-card').waitFor();
+        assert.equal(await page.locator('.tariff-picker').count(), 0);
+        assert.equal(await page.locator('#app-documents').isVisible(), false);
+        assert.equal(await page.getByRole('link', {name: 'Скачать Pushok Flow для Android'}).count(), 1);
+        assert.equal(await page.getByRole('button', {name: 'iPhone — в разработке'}).isDisabled(), true);
+        await page.getByRole('button', {name: 'Продлить подписку', exact: true}).click();
+        await page.locator('[data-screen="plans"]').waitFor();
         const picker = page.locator('.tariff-picker'), choices = picker.getByRole('radio');
         await choices.first().waitFor();
         assert.equal(await choices.count(), 2);
@@ -131,16 +140,21 @@ async function noOverflow(page, label) {
           }));
         });
         assert.deepEqual(assets, [['flow-map.webp', true], ['flow-stars.webp', true]]);
-        await noOverflow(page, 'Embedded Flow tariff choices @ 320');
+        await noOverflow(page, 'Flow tariff choices @ 320');
         await picker.getByRole('button', {name: 'Продлить', exact: true}).click();
+        const until = new Date((state.subscriptions[0].expires + 90 * 86400) * 1000)
+          .toLocaleDateString('ru-RU', {timeZone: 'Europe/Moscow', day: 'numeric', month: 'long', year: 'numeric'});
+        await picker.getByText('После продления до ' + until, {exact: true}).waitFor();
         const dialog = page.getByRole('dialog');
+        await dialog.getByText(until, {exact: true}).waitFor();
         await dialog.getByText('Три месяца', {exact: true}).waitFor();
         await dialog.getByText('390 ★', {exact: true}).waitFor();
         await dialog.getByRole('button', {name: 'Закрыть', exact: true}).click();
+        await screen(page, 'subscriptions');
         await page.locator('.subscription-mail').click();
         await page.locator('[data-screen="notifications"]').waitFor();
         assert.deepEqual(state.errors, []); assert.deepEqual(state.unexpected, []);
-        checked.push('embedded-tariff-selection-art-and-personal-history');
+        checked.push('subscription-downloads-renewal-date-and-personal-history');
       } finally {await page.close();}
     }
     {
@@ -195,6 +209,16 @@ async function noOverflow(page, label) {
         checked.push('subscription-activity-and-tariffs');
       } finally {await page.close();}
     }
+    {
+      const {page} = await fixture(browser, {noAvatar: true});
+      try {
+        await page.locator('#profile-shortcut .avatar-face').getByText('ТП', {exact: true}).waitFor();
+        assert.equal(await page.locator('#profile-shortcut .avatar img').count(), 0);
+        await screen(page, 'profile');
+        await page.locator('.profile-identity .avatar-face').getByText('ТП', {exact: true}).waitFor();
+        checked.push('avatar-fallback');
+      } finally {await page.close();}
+    }
     for (const width of [320, 390, 768]) {
       const {page, state} = await fixture(browser, {width, longName: true, launchHash: true});
       try {
@@ -202,8 +226,15 @@ async function noOverflow(page, label) {
         assert.equal(new URL(page.url()).hash, '#/home');
         assert.deepEqual(await page.locator('#bottom-nav a').allTextContents(), ['Главная', 'Подписки', 'Тарифы', 'Профиль']);
         assert.equal(await page.locator('.home-shortcuts').count(), 0);
-        await page.locator('.leader-rail .avatar.place-1 .verified-badge svg').waitFor();
-        assert.equal(await page.locator('.leader-rail .avatar-vpn').count(), 0);
+        assert.equal(await page.locator('.home-leaders').count(), 0);
+        assert.equal(state.calls.filter(call => call.p.endsWith('/leaders')).length, 0);
+        for (const selector of ['#profile-shortcut .avatar img', '.profile-identity .avatar img']) {
+          if (selector.startsWith('.profile')) await screen(page, 'profile');
+          const image = page.locator(selector); await image.waitFor();
+          const box = await image.boundingBox();
+          assert.deepEqual([box.width, box.height], [48, 48]);
+        }
+        await screen(page, 'home');
         assert.equal(await page.locator('.connect-button').isVisible(), true);
         assert.equal(await page.locator('.connect-button strong').evaluate(label => {
           const text = document.createRange(); text.selectNodeContents(label); return text.getClientRects().length;
@@ -300,7 +331,7 @@ async function noOverflow(page, label) {
         await skip.focus(); await page.keyboard.press('Enter');
         assert.equal(await page.evaluate(() => document.activeElement.id), 'screen');
         assert.equal(new URL(page.url()).hash, '#/home');
-        const install = page.getByRole('link', {name: 'Установить или обновить Flow'});
+        const install = page.getByRole('link', {name: 'Скачать Pushok Flow для Android'});
         assert.equal(await install.getAttribute('href'), 'https://pushok.shop/api/v1/vpn/flow.apk');
         await page.locator('.connect-button').click();
         assert.deepEqual(await page.evaluate(() => window.__flowLinks), [{url: testTicketUrl, active: true}]);

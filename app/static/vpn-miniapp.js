@@ -72,10 +72,17 @@
     const verified = showVerification && profile?.verification_enabled === true && person?.phone_verified === true;
     const label = name + (verified ? ' · номер подтверждён' : '');
     node.setAttribute('role', 'img'); node.setAttribute('aria-label', label);
-    const url = safeUrl(person?.avatar_url || person?.photo_url);
-    if (url) {
-      const image = el('img'); image.alt = ''; image.width = 48; image.height = 48; image.referrerPolicy = 'no-referrer'; image.decoding = 'async'; image.src = url;
-      image.addEventListener('error', () => face.replaceChildren(document.createTextNode(initial)), {once: true}); face.replaceChildren(image);
+    const photoUrl = safeUrl(person?.avatar_url || person?.photo_url);
+    const src = person === profile ? apiBase + '/profile/avatar' : photoUrl;
+    if (src) {
+      const image = el('img'); image.alt = ''; image.width = 48; image.height = 48;
+      image.referrerPolicy = 'no-referrer'; image.decoding = 'async';
+      image.hidden = true;
+      image.onload = () => { face.replaceChildren(image); image.hidden = false; };
+      image.onerror = () => {
+        if (src !== photoUrl && photoUrl && image.src !== photoUrl) image.src = photoUrl;
+      };
+      image.src = src;
     }
     if (verified) {
       const badge = el('span', undefined, 'verified-badge');
@@ -164,6 +171,7 @@
     clearFlowButtons(); generation++; ready = false; me = profile = catalog = staff = null; leadersCache = noticeCache = null; referralIntents.clear();
     for (const controller of pendingControllers) controller.abort(); pendingControllers.clear(); closeSheet();
     $('workspace').replaceChildren(); $('workspace').hidden = true; $('bottom-nav').hidden = true;
+    $('app-documents').hidden = false;
     for (const id of ['refresh', 'profile-shortcut', 'notification-shortcut']) $(id).hidden = true;
     $('profile-shortcut').replaceChildren(); $('entry').hidden = false; $('entry').dataset.failed = 'true';
     $('entry-title').textContent = 'Вход в Pushok VPN'; $('entry-status').textContent = message; $('retry-login').hidden = false;
@@ -204,6 +212,7 @@
     const current = ++renderId, epoch = generation, valid = () => current === renderId && epoch === generation && ready;
     const title = routes[route][0]; $('page-label').textContent = route === 'home' ? 'puShok' : title; $('brand-caption').hidden = route !== 'home';
     document.querySelector('.brand').classList.toggle('subpage', route !== 'home'); $('screen-hint').textContent = routes[route][1];
+    $('app-documents').hidden = route === 'subscriptions';
     $('profile-shortcut').hidden = route !== 'home'; $('notification-shortcut').hidden = route !== 'home';
     document.title = title + ' · Pushok VPN';
     const section = location.hash === '#/notifications/subscriptions' ? 'subscriptions' :
@@ -217,7 +226,7 @@
   }
 
   async function readLeaders() { if (leadersCache && Date.now() - leadersCache.at < 30000) return leadersCache.data; const data = await api('/leaders'); leadersCache = {at: Date.now(), data}; return data; }
-  async function renderHome(root, valid) {
+  function renderHome(root) {
     root.className = 'home-grid';
     const invitation = el('section', undefined, 'panel invite-overview'), inviteCopy = el('div'), inviteTitle = el('h2', 'Приглашайте друзей'); inviteTitle.prepend(icon('users'));
     inviteCopy.append(inviteTitle, el('p', me.referrals?.balance_days ? me.referrals.balance_days + ' бонусных дней' : 'Делитесь Pushok с близкими'));
@@ -234,24 +243,13 @@
       : button('', () => target ? openConnection(target) : navigate(active.length || pending ? 'subscriptions' : 'plans'), 'connect-button');
     const label = target ? 'Подключить' : active.length ? 'Выбрать подписку' : pending ? 'Мои подписки' : 'Выбрать тариф';
     connect.append(icon(active.length ? 'power' : 'server'), el('strong', label)); action.append(connect);
-    if (flow.length) action.append(flowInstallLink());
     const status = el('div', undefined, 'connect-info');
     let access = pending ? 'Доступ готовится' : 'Активных подписок пока нет';
     if (target) access = target.expires >= 253402214400 ? 'Premium · бессрочно' : 'Подписка до ' + date(target.expires, true);
     else if (active.length) access = 'Активных подписок: ' + active.length;
     status.append(el('span', null, 'status-dot' + (active.length ? ' active' : '')), el('span', access));
-    hero.append(copy, mascot, action, status); root.append(hero, invitation);
-    const leaders = el('section', undefined, 'panel home-leaders'), head = el('div', undefined, 'panel-heading'); head.append(el('h2', 'Лидеры месяца'), routeLink('Все', 'leaders')); leaders.append(head, loading()); root.append(leaders);
-    try {
-      const data = await readLeaders(); if (!valid()) return; const rail = el('div', undefined, 'leader-rail');
-      for (const [index, person] of (data.items || []).slice(0, 10).entries()) {
-        const rank = person.rank || index + 1, portrait = avatar(person, rank);
-        const label = rank + '-е место · ' + portrait.getAttribute('aria-label');
-        portrait.setAttribute('aria-label', label); portrait.title = label; rail.append(portrait);
-      }
-      if (!rail.childElementCount) rail.append(el('p', 'Первые места пока свободны', 'muted'));
-      leaders.replaceChildren(head, rail);
-    } catch { if (valid()) leaders.replaceChildren(head, el('p', 'Рейтинг временно недоступен.', 'muted')); }
+    hero.append(copy, mascot, action, status, flowDownloadActions());
+    root.append(hero, invitation);
   }
   const premiumAccess = sub => isActive(sub) && sub.expires === 253402214400;
 
@@ -276,26 +274,20 @@
   }
 
   function renderPlans(root) {
-    renderOffers(root, selectedProtocol, false);
-  }
-  function renderOffers(root, preferred, embedded) {
     const protocols = (catalog.protocols || []).filter(item => item.available && item.sales_allowed !== false);
     const available = protocols.filter(item => !me.subscriptions.some(sub => sub.protocol === item.id && premiumAccess(sub)));
     if (!available.length) {
-      if (!embedded || !protocols.length) {
-        const premium = protocols.length > 0;
-        root.append(empty(premium ? 'У вас бессрочная подписка' : 'Тарифы пока недоступны',
+      const premium = protocols.length > 0;
+      root.append(empty(premium ? 'У вас бессрочная подписка' : 'Тарифы пока недоступны',
           premium ? 'Продлевать доступ не требуется.' : catalog.sale_notice || 'Проверьте позже или напишите в поддержку.',
           'server', premium ? routeLink('Мои подписки', 'subscriptions', 'server', 'button') : routeLink('Поддержка', 'help', 'support', 'button')));
-      }
       return;
     }
     const box = el('section', undefined, 'panel tariff-picker');
     root.append(box);
     function show(protocol) {
-      if (!embedded) selectedProtocol = protocol;
+      selectedProtocol = protocol;
       box.replaceChildren();
-      if (embedded) box.append(el('h2', 'Тарифы VPN'));
       if (available.length > 1) {
         const tabs = el('div', undefined, 'tabs'); tabs.setAttribute('aria-label', 'Способ подключения');
         for (const item of available) {
@@ -317,7 +309,8 @@
       const choices = el('fieldset', undefined, 'plans-grid tariff-options'), group = 'vpn-plan-' + crypto.randomUUID();
       choices.append(el('legend', 'Срок подписки', 'visually-hidden'));
       const existing = me.subscriptions.filter(sub => sub.protocol === protocol);
-      const actionLabel = existing.some(isActive) ? 'Продлить' : existing.length ? 'Возобновить подписку' : 'Оформить подписку';
+      const base = renewalBase(protocol);
+      const actionLabel = base ? 'Продлить' : existing.length ? 'Возобновить подписку' : 'Оформить подписку';
       const buy = button('', () => { if (selected) openCheckout(selected, protocol); }, 'primary tariff-checkout');
       function update() {
         buy.disabled = !selected;
@@ -328,9 +321,11 @@
         const radio = el('input'); radio.type = 'radio'; radio.name = group; radio.value = plan.id;
         radio.checked = selected === plan; radio.disabled = !canChoose(plan);
         radio.addEventListener('change', () => { if (radio.checked) { selected = plan; update(); } });
+        const until = estimateAccessUntil(base, plan.days);
         const copy = el('span', undefined, 'plan-copy');
         copy.append(el('strong', plan.name), el('b', plan.price === 0 ? 'Бесплатно' : money(plan.price, catalog.currency), 'plan-price'),
-          el('small', plan.days + ' дн.'));
+          el('small', plan.days + ' дн.'),
+          el('small', (base ? 'После продления до ' : 'Доступ до ') + date(until), 'plan-until'));
         if (plan.days > 30 && plan.price > 0) {
           const monthly = (plan.price * 30 / plan.days).toLocaleString('ru-RU', {maximumFractionDigits: 2});
           copy.append(el('small', monthly + (catalog.currency === 'XTR' ? ' ★' : ' ₽') + ' за 30 дней', 'plan-monthly'));
@@ -343,7 +338,7 @@
       update(); box.append(choices, buy);
       if (catalog.payment_available === false) box.append(el('p', catalog.payment_notice || 'Оплата временно недоступна.', 'field-help'));
     }
-    show((available.find(item => item.id === preferred) || available.find(item => item.id === 'wg') || available[0]).id);
+    show((available.find(item => item.id === selectedProtocol) || available.find(item => item.id === 'wg') || available[0]).id);
   }
 
   function renderSubscriptions(root) {
@@ -393,7 +388,7 @@
           actions.append(routeLink('Помощь с подключением', 'help', 'support', 'button'));
         }
       }
-      if (me.subscriptions.length > 1 && !premium && state !== 'pending') {
+      if (!premium && state !== 'pending') {
         actions.append(button(active ? 'Продлить подписку' : 'Возобновить подписку', () => { selectedProtocol = sub.protocol; navigate('plans'); }));
       }
       if (!premium && active && sub.access_source !== 'trial' && me.referrals?.balance_days > 0) {
@@ -402,9 +397,7 @@
       if (actions.childElementCount) card.append(actions);
       root.append(card);
     }
-    if (me.subscriptions.some(sub => isReady(sub) && supportsFlow(sub))) root.append(flowInstallLink());
-    const renew = me.subscriptions.find(sub => sub.state !== 'pending' && !premiumAccess(sub));
-    if (renew || !me.subscriptions.length) renderOffers(root, renew?.protocol || selectedProtocol, true);
+    root.append(flowDownloadActions());
   }
   function openConnection(sub) {
     if (!isReady(sub)) { toast('Обновите статус подписки.'); return; }
@@ -462,8 +455,34 @@
     flowButtons.clear();
   }
 
-  function flowInstallLink() {
-    return external('Установить или обновить Flow', 'https://pushok.shop/api/v1/vpn/flow.apk', 'flow-install-link');
+  function flowDownloadActions() {
+    const row = el('div', undefined, 'flow-download-actions');
+    const android = external('', 'https://pushok.shop/api/v1/vpn/flow.apk', 'button flow-download-android');
+    android.setAttribute('aria-label', 'Скачать Pushok Flow для Android');
+    android.append(icon('download'), el('span', 'Скачать Pushok Flow'), el('small', 'Android'));
+    android.addEventListener('click', event => {
+      if (tg?.downloadFile && tg.isVersionAtLeast?.('8.0')) {
+        try {
+          tg.downloadFile({url: android.href, file_name: 'Pushok-Flow.apk'});
+          event.preventDefault();
+          return;
+        } catch { /* Continue with the Telegram browser or the link. */ }
+      }
+      if (tg?.openLink) { event.preventDefault(); tg.openLink(android.href); }
+    });
+    const iphone = button('', null, 'flow-download-iphone');
+    iphone.disabled = true;
+    iphone.setAttribute('aria-label', 'iPhone — в разработке');
+    iphone.append(el('span', 'iPhone'), el('small', 'В разработке'));
+    row.append(android, iphone);
+    return row;
+  }
+
+  function renewalBase(protocol) {
+    return me.subscriptions.find(sub => sub.protocol === protocol && isActive(sub))?.expires || 0;
+  }
+  function estimateAccessUntil(expires, days) {
+    return Math.max(expires, Math.floor(Date.now() / 1000)) + days * 86400;
   }
 
   function flowButton(sub, label, style) {
@@ -529,7 +548,7 @@
     const form = el('form', undefined, 'form'), terms = check('Принимаю условия продажи и политику конфиденциальности'), status = feedback();
     terms.input.required = true;
     const summary = el('dl', undefined, 'meta-list');
-    for (const [label, value] of [['Тариф', plan.name], ['Срок', plan.days + ' дней'], ['Подключение', protocolName(protocol)], ['Доп. профили', protocol === 'wg' && catalog.wireguard_account_access ? 'Без лимита' : (plan.device_limit ?? '—')]]) summary.append(el('dt', label), el('dd', value));
+    for (const [label, value] of [['Тариф', plan.name], ['Срок', plan.days + ' дней'], ['Ориентировочно до', date(estimateAccessUntil(renewalBase(protocol), plan.days))], ['Подключение', protocolName(protocol)], ['Доп. профили', protocol === 'wg' && catalog.wireguard_account_access ? 'Без лимита' : (plan.device_limit ?? '—')]]) summary.append(el('dt', label), el('dd', value));
     const policy = el('details'), legal = el('div', undefined, 'actions');
     policy.append(el('summary', 'Условия продажи'), el('p', catalog.terms || publicConfig.terms || '', 'muted-block'));
     legal.append(external('Условия', base + '/vpn/legal/terms', ''), external('Конфиденциальность', base + '/vpn/legal/privacy', ''));
@@ -790,7 +809,7 @@
       ['Как работают приглашения?', 'Создайте свою ссылку в разделе «Приглашения». Друг принимает её до первого заказа или пробного доступа. После подходящей оплаты бонус начисляется по действующим условиям программы.'],
       ...(profile?.verification_enabled ? [['Как подтвердить профиль?', 'В профиле нажмите «Подтвердить номер» и передайте свой контакт через Telegram. Синяя отметка появляется после проверки ботом.']] : [])
     ]) { const details = el('details'); details.append(el('summary', title), el('p', text)); help.append(details); }
-    root.append(help, flowInstallLink());
+    root.append(help, flowDownloadActions());
     const support = el('section', undefined, 'panel stack'); support.append(el('h2', 'Связаться с поддержкой'), el('p', catalog?.support || publicConfig.support || 'Откройте страницу поддержки.', 'muted-block'), external('Открыть поддержку', base + '/vpn/legal/support', 'button primary'));
     root.append(support);
     if (!staff) {
