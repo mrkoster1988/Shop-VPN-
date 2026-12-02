@@ -160,7 +160,7 @@ def test_required_inner_families_are_independent_and_never_inferred_from_outer(c
     with db() as conn:
         before = tuple(conn.execute('SELECT * FROM wg_fleet_health').fetchone())
         failure_before = tuple(conn.execute('SELECT * FROM wg_fleet_failures').fetchone())
-    observe(endpoint, register_probe=False, sequence=3, inner_ipv6=failed6)
+    observe(endpoint, register_probe=False, sequence=3, now=failed6['finished_at'], inner_ipv6=failed6)
     assert feed(client)['profiles'][0]['endpoint_candidates'] == []
     with db() as conn:
         assert tuple(conn.execute('SELECT * FROM wg_fleet_health').fetchone()) == before
