@@ -19,6 +19,14 @@
     management: ['Управление', 'Доступ к настройкам определяется вашей учётной записью сотрудника.']
   };
   const orderNames = {pending: 'Ожидает оплаты', checkout: 'Оплата не завершена', paid: 'Оплачено · готовим доступ', active: 'Доступ выдан', canceled: 'Отменён'};
+  const paymentMethods = new Map([
+    ['platega', 'Platega'], ['stars', 'Telegram Stars'], ['manual', 'Ручная оплата'],
+    ['sbp', 'СБП'], ['yookassa', 'ЮKassa']
+  ]);
+  const webPlategaStatuses = new Map([
+    ['pending', 'Ожидает подключения'], ['paused', 'Приём платежей приостановлен'],
+    ['configured', 'Настроено в магазине']
+  ]);
   let tg, me, profile, catalog, publicConfig = {}, staff = null;
   let ready = false, generation = 0, renderId = 0, sheetId = 0, accountReadId = 0, authBusy = false;
   let route = 'home', selectedProtocol = '', toastTimer, pollTimer, connectionExpiry, connectionId = null;
@@ -189,6 +197,8 @@
     if (connectionId && profile && (profile.connection_details_enabled !== values[2].connection_details_enabled ||
         profile.qr_enabled !== values[2].qr_enabled)) closeSheet();
     [me, catalog, profile] = values;
+    const webStatus = $('web-platega-status');
+    if (webStatus) webStatus.textContent = webPlategaStatusText();
     $('profile-shortcut').replaceChildren(avatar(profile));
     if (connectionId && !me.subscriptions.some(sub => sub.id === connectionId && isReady(sub))) closeSheet();
     return true;
@@ -283,6 +293,17 @@
     return 'Дата окончания не сохранена';
   }
 
+  function webPlategaStatusText() {
+    return webPlategaStatuses.get(catalog.web_platega_status) || 'Статус уточняется';
+  }
+  function webPlategaInfo() {
+    const panel = el('aside', undefined, 'panel');
+    const status = el('p', webPlategaStatusText());
+    status.id = 'web-platega-status';
+    panel.append(el('h2', 'СБП через Platega в веб-магазине'), status);
+    return panel;
+  }
+
   function renderPlans(root) {
     const protocols = (catalog.protocols || []).filter(item => item.available && item.sales_allowed !== false);
     const available = protocols.filter(item => !me.subscriptions.some(sub => sub.protocol === item.id && premiumAccess(sub)));
@@ -290,11 +311,11 @@
       const premium = protocols.length > 0;
       root.append(empty(premium ? 'У вас бессрочная подписка' : 'Тарифы пока недоступны',
           premium ? 'Продлевать доступ не требуется.' : catalog.sale_notice || 'Проверьте позже или напишите в поддержку.',
-          'server', premium ? routeLink('Мои подписки', 'subscriptions', 'server', 'button') : routeLink('Поддержка', 'help', 'support', 'button')));
+          'server', premium ? routeLink('Мои подписки', 'subscriptions', 'server', 'button') : routeLink('Поддержка', 'help', 'support', 'button')), webPlategaInfo());
       return;
     }
     const box = el('section', undefined, 'panel tariff-picker');
-    root.append(box);
+    root.append(box, webPlategaInfo());
     function show(protocol) {
       selectedProtocol = protocol;
       box.replaceChildren();
@@ -582,12 +603,17 @@
     try { const order = await api('/orders/' + encodeURIComponent(id)); if (alive(context)) renderOrder(context, order); }
     catch (error) { if (alive(context)) failed(root, error, () => openOrder(id)); }
   }
+  function appendOrderMethod(container, order) {
+    const name = paymentMethods.get(order.method);
+    if (name) container.append(el('p', name, 'field-help'));
+  }
   function renderOrder(context, order, polls = 0) {
     if (!alive(context)) return;
     clearTimeout(pollTimer); pendingOrder = order.id; const root = context.node;
     $('sheet-title').textContent = order.status === 'active' ? 'Подписка готова' : 'Ваш заказ';
     const status = feedback(), details = el('div', undefined, 'stack');
     details.append(el('h3', order.plan_name || protocolName(order.protocol)), el('div', order.kind === 'referral' ? order.days + ' бонусных дней' : money(order.amount, order.currency), 'invoice-price'), el('span', orderNames[order.status] || 'Статус уточняется', 'badge ' + order.status));
+    appendOrderMethod(details, order);
     if (order.progress?.message) details.append(el('p', order.progress.message, 'progress-line'));
     details.append(el('p', 'Заказ ' + order.id, 'order-id'));
     const refresh = button('Проверить статус', node => busy(node, () => refreshOrder(context, order.id, polls), status)); refresh.prepend(icon('refresh'));
@@ -634,14 +660,16 @@
     }).finally(() => { invoiceOpen = false; });
   }
   function renderPayments(root) {
-    if (!me.orders.length) { root.append(empty('Оплат пока нет', 'Здесь появятся заказы, их суммы и подтверждённые статусы.', 'history', routeLink('Выбрать тариф', 'plans', 'star', 'button primary'))); return; }
+    if (!me.orders.length) root.append(empty('Оплат пока нет', 'Здесь появятся заказы, их суммы и подтверждённые статусы.', 'history', routeLink('Выбрать тариф', 'plans', 'star', 'button primary')));
     for (const order of me.orders) {
       const card = el('article', undefined, 'panel'), head = el('div', undefined, 'order-head'), copy = el('div');
       copy.append(el('strong', order.plan_name || protocolName(order.protocol)), el('p', order.kind === 'referral' ? order.days + ' бонусных дней' : money(order.amount, order.currency)));
+      appendOrderMethod(copy, order);
       head.append(copy, el('span', orderNames[order.status] || 'Обрабатывается', 'badge ' + order.status));
       const footer = el('div', undefined, 'order-footer'); footer.append(el('time', date(order.created, true)), button(['pending', 'checkout'].includes(order.status) && order.method === 'stars' ? 'Оплатить' : 'Подробнее', () => openOrder(order.id)));
       card.append(head); if (order.progress?.message) card.append(el('p', order.progress.message)); card.append(footer); root.append(card);
     }
+    root.append(webPlategaInfo());
   }
   async function copyText(value, input) {
     try { await navigator.clipboard.writeText(value); toast('Скопировано'); }
