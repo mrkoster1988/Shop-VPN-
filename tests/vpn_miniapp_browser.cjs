@@ -128,6 +128,47 @@ async function helpDocuments(page, base = '/shop') {
   const checked = [];
   try {
     {
+      const {page, state} = await fixture(browser, {manual: true});
+      const resume = () => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      try {
+        const [sub] = state.subscriptions;
+        await page.getByRole('button', {name: 'Подключить', exact: true}).click();
+        state.subscriptions = [{...sub, state: 'revoked'}];
+        await resume();
+        await page.getByRole('button', {name: 'Выбрать тариф', exact: true}).waitFor({timeout: 3000});
+
+        await screen(page, 'subscriptions');
+        await page.getByText('Отозвана', {exact: true}).waitFor();
+        // A slow foreground response for the revoked state may arrive after access is restored.
+        state.delayMe = true;
+        const delayed = new Promise(resolve => { state.onMeDelayed = resolve; });
+        await resume(); await delayed;
+        state.delayMe = false; state.subscriptions = [sub];
+        await resume();
+        const connect = page.getByRole('button', {name: 'Подключить в Flow', exact: true});
+        await connect.waitFor({timeout: 3000});
+        const olderRead = page.waitForResponse(response => response.url().endsWith('/vpn-miniapp/me'));
+        state.releaseMe(); await olderRead;
+        await connect.click({timeout: 3000});
+        assert.deepEqual(await page.evaluate(() => window.__flowLinks),
+          Array(2).fill({url: testTicketUrl, active: true}));
+        assert.equal(state.calls.filter(call => call.p.endsWith('/api/auth/vpn-miniapp')).length, 1);
+
+        await page.getByRole('button', {name: 'Настройки и QR-код', exact: true}).click();
+        const copyConfig = page.getByRole('button', {name: 'Скопировать настройки'});
+        await copyConfig.focus();
+        state.subscriptions = [{...sub, tariff_name: 'Новый тариф'}];
+        await resume();
+        const tariff = page.locator('.subscription-terms').getByText('Новый тариф', {exact: true});
+        await tariff.waitFor({state: 'attached', timeout: 3000});
+        assert.equal(await copyConfig.evaluate(node => document.activeElement === node), true);
+        await page.locator('#close-sheet').click();
+        await tariff.waitFor();
+        assert.deepEqual(state.errors, []); assert.deepEqual(state.unexpected, []);
+        checked.push('resume-revoked-restored-and-open-settings');
+      } finally {state.releaseMe?.(); await page.close();}
+    }
+    {
       const {page, state} = await fixture(browser, {width: 320, query: '?view=subscriptions'});
       try {
         await page.locator('.subscription-card').waitFor();
