@@ -19,7 +19,7 @@ const newReferrals = () => ({policy: {enabled: true, days: 7, min_stars: 50, min
 async function fixture(browser, options = {}) {
   const base = options.rootPath ? '' : '/shop';
   const page = await browser.newPage({viewport: {width: options.width || 390, height: 844}, reducedMotion: 'reduce'});
-  const state = {calls: [], errors: [], unexpected: [], staff: false, expired: false, flow: false, order: null, noticesRead: false,
+  const state = {calls: [], errors: [], unexpected: [], staff: false, expired: false, flow: false, order: options.order || null, noticesRead: false,
     profile: {verification_enabled: true, connection_details_enabled: Boolean(options.manual), qr_enabled: Boolean(options.manual), id: 1, telegram_id: 1234, registered_at: 1704067200, display_name: options.longName ? 'ОченьДлинноеИмяБезПробеловДляПроверкиМобильногоИнтерфейсаПушок' : 'Тестовый пользователь', avatar_url: '', phone_verified: false, allow_public: false},
     referrals: newReferrals(), catalog: newCatalog(), subscriptions: options.empty ? [] : [{id: 'sub-test', protocol: 'wg', state: 'active', primary_key_state: 'active', expires: now + 864000, device_limit: 4}], leaders: options.empty ? [] : [{rank: 1, display_name: 'Участник теста', invited: 3, phone_verified: true}], releaseMe: null};
   state.settings = {verification_enabled: true, connection_details_enabled: Boolean(options.manual),
@@ -76,7 +76,11 @@ async function fixture(browser, options = {}) {
     if (api === '/notifications') return route.fulfill({json: {items: options.empty ? [] : [{id: 'order:test', title: 'Тестовое событие', text: 'Заказ ожидает оплаты.', created: null, unread: !state.noticesRead, view: 'history'}], unread: options.empty || state.noticesRead ? 0 : 1}});
     if (api === '/notifications/read') { state.noticesRead = true; return route.fulfill({json: {ok: true}}); }
     if (api === '/orders' && method === 'POST') { state.order = {id: 'order-test', protocol: 'wg', plan_name: 'Месяц', days: 30, amount: 140, currency: 'XTR', method: 'stars', status: 'pending', payment_url: 'https://t.me/$fixture_invoice', created: now, progress: {message: 'Ожидаем оплату'}}; return route.fulfill({json: state.order}); }
-    if (api === '/orders/order-test') return route.fulfill({json: state.order});
+    if (api === '/orders/order-test') {
+      const snapshot = structuredClone(state.order);
+      if (state.delayOrder) await new Promise(resolve => { state.releaseOrder = resolve; state.onOrderDelayed(); });
+      return route.fulfill({json: snapshot});
+    }
     if (api === '/subscriptions/sub-test/config') return route.fulfill({json: {protocol: 'wg', config: '[Interface]\nPrivateKey = synthetic_not_a_key\nAddress = 192.0.2.1/32'}});
     if (api === '/subscriptions/sub-test/qr') return route.fulfill({contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQ1cAAAAASUVORK5CYII=', 'base64')});
     if (api === '/subscriptions/sub-test/flow/connect' && method === 'POST') {
@@ -127,6 +131,77 @@ async function helpDocuments(page, base = '/shop') {
   const browser = await chromium.launch({headless: true, args: ['--no-sandbox'], ...(executablePath ? {executablePath} : {})});
   const checked = [];
   try {
+    {
+      const {page, state} = await fixture(browser, {order: {
+        id: 'order-test', protocol: 'wg', plan_name: 'Месяц', amount: 140, currency: 'XTR', method: 'stars',
+        status: 'pending', payment_url: 'https://t.me/$fixture_invoice', created: now
+      }});
+      try {
+        await screen(page, 'payments');
+        await page.getByRole('button', {name: 'Оплатить', exact: true}).click();
+        await page.getByRole('button', {name: 'Проверить статус'}).waitFor();
+        // First delay an old order response, then the account refresh for a paid order.
+        for (const [hold, status, label] of [['Order', 'paid', 'Оплачено · готовим доступ'], ['Me', 'active', 'Доступ выдан']]) {
+          state['delay' + hold] = true;
+          const blocked = new Promise(resolve => { state['on' + hold + 'Delayed'] = resolve; });
+          const manual = await page.getByRole('button', {name: 'Проверить статус'}).elementHandle();
+          await manual.click(); await blocked;
+          state['delay' + hold] = false;
+          state.order.status = status;
+          try {
+            await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+            await page.getByText(label, {exact: true}).waitFor({timeout: 3000});
+          } finally { state['release' + hold](); }
+          // The old manual handler re-enables its own detached button after completing.
+          await page.waitForFunction(node => !node.disabled, manual);
+          assert.equal(await page.getByText(label, {exact: true}).isVisible(), true);
+        }
+        await page.getByRole('button', {name: 'Открыть подписки'}).waitFor();
+        assert.deepEqual(state.errors, []); assert.deepEqual(state.unexpected, []);
+        checked.push('overlapping-order-reads-preserve-confirmed-status');
+      } finally { state.releaseOrder?.(); state.releaseMe?.(); await page.close(); }
+    }
+    {
+      const {page, state} = await fixture(browser, {manual: true});
+      const resume = () => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      try {
+        const [sub] = state.subscriptions;
+        await page.getByRole('button', {name: 'Подключить', exact: true}).click();
+        state.subscriptions = [{...sub, state: 'revoked'}];
+        await resume();
+        await page.getByRole('button', {name: 'Выбрать тариф', exact: true}).waitFor({timeout: 3000});
+
+        await screen(page, 'subscriptions');
+        await page.getByText('Отозвана', {exact: true}).waitFor();
+        // A slow foreground response for the revoked state may arrive after access is restored.
+        state.delayMe = true;
+        const delayed = new Promise(resolve => { state.onMeDelayed = resolve; });
+        await resume(); await delayed;
+        state.delayMe = false; state.subscriptions = [sub];
+        await resume();
+        const connect = page.getByRole('button', {name: 'Подключить в Flow', exact: true});
+        await connect.waitFor({timeout: 3000});
+        const olderRead = page.waitForResponse(response => response.url().endsWith('/vpn-miniapp/me'));
+        state.releaseMe(); await olderRead;
+        await connect.click({timeout: 3000});
+        assert.deepEqual(await page.evaluate(() => window.__flowLinks),
+          Array(2).fill({url: testTicketUrl, active: true}));
+        assert.equal(state.calls.filter(call => call.p.endsWith('/api/auth/vpn-miniapp')).length, 1);
+
+        await page.getByRole('button', {name: 'Настройки и QR-код', exact: true}).click();
+        const copyConfig = page.getByRole('button', {name: 'Скопировать настройки'});
+        await copyConfig.focus();
+        state.subscriptions = [{...sub, tariff_name: 'Новый тариф'}];
+        await resume();
+        const tariff = page.locator('.subscription-terms').getByText('Новый тариф', {exact: true});
+        await tariff.waitFor({state: 'attached', timeout: 3000});
+        assert.equal(await copyConfig.evaluate(node => document.activeElement === node), true);
+        await page.locator('#close-sheet').click();
+        await tariff.waitFor();
+        assert.deepEqual(state.errors, []); assert.deepEqual(state.unexpected, []);
+        checked.push('resume-revoked-restored-and-open-settings');
+      } finally {state.releaseMe?.(); await page.close();}
+    }
     {
       const {page, state} = await fixture(browser, {width: 320, query: '?view=subscriptions'});
       try {

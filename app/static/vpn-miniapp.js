@@ -20,9 +20,10 @@
   };
   const orderNames = {pending: 'Ожидает оплаты', checkout: 'Оплата не завершена', paid: 'Оплачено · готовим доступ', active: 'Доступ выдан', canceled: 'Отменён'};
   let tg, me, profile, catalog, publicConfig = {}, staff = null;
-  let ready = false, generation = 0, renderId = 0, sheetId = 0, authBusy = false;
+  let ready = false, generation = 0, renderId = 0, sheetId = 0, accountReadId = 0, authBusy = false;
   let route = 'home', selectedProtocol = '', toastTimer, pollTimer, connectionExpiry, connectionId = null;
   let leadersCache = null, noticeCache = null, pendingOrder = null, verificationBusy = false, invoiceOpen = false;
+  let orderReadId = 0, acceptedOrderReadId = 0;
   const referralIntents = new Map();
   const pendingControllers = new Set();
   const flowButtons = new Set();
@@ -180,9 +181,9 @@
     $('page-label').textContent = 'puShok'; $('brand-caption').hidden = false; syncBack();
   }
   async function refreshAccount() {
-    const epoch = generation;
+    const epoch = generation, readId = ++accountReadId;
     const values = await Promise.all([api('/me'), api('/catalog'), api('/profile')]);
-    if (epoch !== generation) return false;
+    if (epoch !== generation || readId !== accountReadId) return false;
     if (me && me.id !== values[0].id) { lock('Аккаунт изменился. Заново откройте Mini App.'); return false; }
     if (profile && (profile.verification_enabled !== values[2].verification_enabled)) leadersCache = null;
     if (connectionId && profile && (profile.connection_details_enabled !== values[2].connection_details_enabled ||
@@ -191,6 +192,11 @@
     $('profile-shortcut').replaceChildren(avatar(profile));
     if (connectionId && !me.subscriptions.some(sub => sub.id === connectionId && isReady(sub))) closeSheet();
     return true;
+  }
+  async function refreshVisibleAccess() {
+    const current = renderId;
+    if (await refreshAccount() && current === renderId && !document.hidden &&
+        (route === 'home' || route === 'subscriptions')) await render({resume: true});
   }
   function navigate(name) { if (!routes[name]) name = 'home'; if (route === name && location.hash === '#/' + name) void render(); else location.hash = '/' + name; }
   function syncBack() {
@@ -205,9 +211,11 @@
       const link = routeLink(label, target, name); link.dataset.route = target; nav.append(link);
     }
   }
-  async function render() {
+  async function render({resume = false} = {}) {
     if (!ready) return;
-    clearFlowButtons(); closeSheet(); $('top-help').open = false;
+    const restoreFocus = !resume || $('workspace').contains(document.activeElement);
+    clearFlowButtons();
+    if (!resume) { closeSheet(); $('top-help').open = false; }
     const requested = location.hash.replace(/^#\/?/, '').split('/')[0]; route = Object.hasOwn(routes, requested) ? requested : 'home';
     const current = ++renderId, epoch = generation, valid = () => current === renderId && epoch === generation && ready;
     const title = routes[route][0]; $('page-label').textContent = route === 'home' ? 'puShok' : title; $('brand-caption').hidden = route !== 'home';
@@ -220,7 +228,9 @@
     for (const link of $('bottom-nav').children) { if (link.dataset.route === section) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current'); }
     const root = el('section', undefined, 'stack'); root.dataset.screen = route;
     if (route !== 'home') root.append(el('h1', title, 'screen-reader-only'));
-    $('workspace').replaceChildren(root); syncBack(); window.scrollTo({top: 0, behavior: 'instant'}); $('screen').focus({preventScroll: true});
+    $('workspace').replaceChildren(root); syncBack();
+    if (!resume) window.scrollTo({top: 0, behavior: 'instant'});
+    if (restoreFocus) $('screen').focus({preventScroll: true});
     const renderers = {home: renderHome, plans: renderPlans, subscriptions: renderSubscriptions, profile: renderProfile, referrals: renderReferrals, leaders: renderLeaders, payments: renderPayments, notifications: renderNotifications, help: renderHelp, management: renderManagement};
     try { await renderers[route](root, valid); } catch (error) { if (valid()) failed(root, error, render); }
   }
@@ -602,11 +612,16 @@
       }, 5000);
     } else if (polls >= 36 && order.status !== 'active') status.textContent = 'Заказ сохранён в истории оплат. Нажмите «Проверить статус» позже.';
   }
-  async function refreshOrder(context, id, polls = 0) {
+  async function refreshOrder(context, id, polls = 0, resume = false) {
+    const readId = ++orderReadId;
     const next = await api('/orders/' + encodeURIComponent(id));
-    if (!alive(context)) return;
-    if (next.status === 'active' || next.status === 'paid') await refreshAccount();
-    if (alive(context)) renderOrder(context, next, polls);
+    if (!alive(context) || readId < acceptedOrderReadId) return;
+    acceptedOrderReadId = readId;
+    try {
+      if (resume || next.status === 'active' || next.status === 'paid') await refreshVisibleAccess();
+    } finally {
+      if (alive(context) && readId === acceptedOrderReadId) renderOrder(context, next, polls);
+    }
   }
   function payInvoice(url) {
     const normalized = typeof url === 'string' ? url.replace('https://t.me/invoice/', 'https://t.me/$') : '';
@@ -981,9 +996,12 @@
   document.addEventListener('visibilitychange', () => {
     if (!ready) return;
     if (document.hidden) { for (const control of flowButtons) control.clear(); return; }
-    for (const control of flowButtons) void control.prepare();
-    if (pendingOrder && $('sheet').open) void refreshOrder({id: sheetId, epoch: generation, node: $('sheet-body')}, pendingOrder).catch(() => {});
-    else void refreshAccount().catch(() => {});
+    const refresh = pendingOrder && $('sheet').open
+      ? refreshOrder({id: sheetId, epoch: generation, node: $('sheet-body')}, pendingOrder, 0, true)
+      : refreshVisibleAccess();
+    void refresh.catch(() => {}).finally(() => {
+      for (const control of flowButtons) void control.prepare();
+    });
     void readNotifications().catch(() => {});
   });
   window.addEventListener('pageshow', () => { for (const control of flowButtons) void control.prepare(); });
