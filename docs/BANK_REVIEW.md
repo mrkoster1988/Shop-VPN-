@@ -21,7 +21,7 @@
 
 ## Фактические реквизиты и дата редакции
 
-Новый комплект документов собирает `app/legal_documents.py`. Согласованный исполнитель — **ИП Костеров Алексей Алексеевич (SOO Pushok)**, поддержка — **[@pushok_app](https://t.me/pushok_app)**. Для публикации обязательны имя, статус, дата редакции и хотя бы один корректный контакт поддержки:
+Новый комплект документов собирает `app/legal_documents.py`. Согласованный исполнитель — **ИП Костеров Алексей Александрович (SOO Pushok)**, поддержка — **[@mrkoster](https://t.me/mrkoster)**. Для публикации обязательны имя, статус, дата редакции и хотя бы один корректный контакт поддержки:
 
 | Переменная | Требование |
 | --- | --- |
@@ -43,9 +43,9 @@
 Файл [pushok-platega-public.env.example](pushok-platega-public.env.example) содержит только пять согласованных полей:
 
 ```dotenv
-LEGAL_ENTITY_NAME='Костеров Алексей Алексеевич (SOO Pushok)'
+LEGAL_ENTITY_NAME='Костеров Алексей Александрович (SOO Pushok)'
 LEGAL_ENTITY_STATUS='ИП'
-LEGAL_SUPPORT_TELEGRAM=pushok_app
+LEGAL_SUPPORT_TELEGRAM=mrkoster
 LEGAL_DOCUMENT_DATE=2026-12-03
 BANK_REVIEW_CODE=ПЛАТЕГА
 ```
