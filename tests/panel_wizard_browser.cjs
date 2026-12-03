@@ -57,7 +57,10 @@ fs.mkdirSync(output,{recursive:true});
  await page.setViewportSize({width:390,height:844});
  assert.ok(await page.evaluate(()=>document.getElementById('server-credentials-dialog').scrollWidth<=document.getElementById('server-credentials-dialog').clientWidth));
  await page.screenshot({path:path.join(output,'panel-credentials-mobile.png')});
- await page.locator('#server-credentials-save').click();await page.waitForFunction(()=>!document.getElementById('server-credentials-dialog').open);
+ await page.locator('#server-credentials-save').click();
+ // close() removes open before the queued close event clears credential fields.
+ await page.waitForFunction(()=>!document.getElementById('server-credentials-dialog').open &&
+   document.getElementById('server-credentials-token').value==='',null,{timeout:5000});
  assert.equal(await page.locator('#server-credentials-token').inputValue(),'');
  assert.equal(writes.length,2);assert.deepEqual(Object.keys(writes[1].body).sort(),['token','version']);
  assert.deepEqual(errors,[]);
