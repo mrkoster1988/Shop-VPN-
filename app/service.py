@@ -395,10 +395,13 @@ async def disable_subscription_peers(sub):
 async def tick():
     now = int(time.time())
     enqueue_free_renewals(now)
-    # An abandoned creation cannot have exposed a payment URL. Give any
-    # in-flight request time to finish persisting it before expiring the order.
+    # Legacy link requests are idempotent and expire. A new transaction POST
+    # can have succeeded even if its response was lost: keep that order until
+    # verified reconciliation instead of permitting a duplicate transaction.
     execute("""UPDATE orders SET status='canceled'
-        WHERE method='platega' AND status='pending' AND payment_id IS NULL AND created<=?""",
+        WHERE method='platega' AND status='pending' AND payment_id IS NULL AND created<=?
+        AND NOT EXISTS (SELECT 1 FROM platega_checkout_attempts a
+            WHERE a.order_id=orders.id AND a.api='transaction')""",
         (now - int(platega.LINK_LIFETIME.total_seconds()) - 3600,))
     for order in all_rows("SELECT * FROM orders WHERE status='pending' AND method IN ('yookassa','sbp','platega') AND payment_id IS NOT NULL AND next_attempt<=? ORDER BY next_attempt,created LIMIT 50", (now,)):
         execute('UPDATE orders SET next_attempt=? WHERE id=?', (now + 60, order['id']))

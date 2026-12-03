@@ -9,7 +9,7 @@ async function customerPage(options={}) {
   let timerId=0,elementId=0;
   const catalog={guest_access:true,protocols:[{id:'xui',name:'VLESS',available:true},{id:'wg',name:'WireGuard',available:true}],plans:[{id:'month',name:'Месяц',days:30,price:199,version:1}],currency:'RUB',support:'Поддержка: @support',bot_username:'',terms:'Условия',payment_mode:'manual'};
   const subscription={id:'sub-a',protocol:'xui',state:'active',expires:Math.floor(clock.now/1000)+3600};
-  const state={customer:{id:1,email:'buyer@example.com',subscriptions:[subscription],orders:[]},devices:[],catalog,config:{protocol:'xui',config:'vless://private-secret@vpn.example'},copied:[],opened:[],telegramOpened:[]};
+  const state={customer:{id:1,email:'buyer@example.com',subscriptions:[subscription],orders:[]},devices:[],catalog,config:{protocol:'xui',config:'vless://private-secret@vpn.example'},copied:[],opened:[],telegramOpened:[],storage:new Map(Object.entries(options.storage||{}))};
   const telegram={initData:'',openLink:(...args)=>state.telegramOpened.push(args)};
   if(options.anonymous)state.customer=null;
   function element(id) {
@@ -27,6 +27,7 @@ async function customerPage(options={}) {
     if(url==='/shop/api/catalog')body=state.catalog;
     else if(url==='/shop/api/me'){body=state.customer||{detail:'Войдите'};ok=!!state.customer;status=ok?200:401;}
     else if(url==='/shop/api/auth/logout'){state.customer=null;body={ok:true};}
+    else if(url==='/shop/api/support/tickets?page=1&page_size=30')body={cases:[]};
     else if(url==='/shop/api/guest/browser')body=JSON.parse(opts.body).activate ? {status:'pending',expires_at:Math.floor(clock.now/1000)+7*86400} : (state.guest || {status:'available'});
     else if(url.endsWith('/devices'))body={devices:state.devices,max_extra:4};
     else if(url.endsWith('/config'))body=state.config;
@@ -34,9 +35,10 @@ async function customerPage(options={}) {
     return {ok,status,json:async()=>body};
   };
   const context=vm.createContext({document:{addEventListener(){},getElementById:element,querySelector:()=>({content:'/shop'}),querySelectorAll:()=>[],createElement:tag=>element('created-'+tag+'-'+(++elementId))},
-    fetch,AbortController,URL,URLSearchParams,FormData:class {constructor(form){this.fields=form.fields;}get(name){return this.fields[name];}},crypto:require('node:crypto').webcrypto,Date:class extends Date { static now(){return clock.now;} },
+    fetch,AbortController,URL,URLSearchParams,FormData:class {constructor(form){this.fields=form.fields;}get(name){return this.fields[name];}[Symbol.iterator](){return Object.entries(this.fields)[Symbol.iterator]();}},crypto:require('node:crypto').webcrypto,Date:class extends Date { static now(){return clock.now;} },
+    sessionStorage:{getItem:key=>state.storage.get(key)||null,setItem:(key,value)=>state.storage.set(key,String(value)),removeItem:key=>state.storage.delete(key)},
     navigator:{platform:'Linux x86_64',userAgent:'Android',clipboard:{writeText:async value=>state.copied.push(value)}},
-    window:{confirm:()=>true,open:(...args)=>state.opened.push(args),...(options.telegram?{Telegram:{WebApp:telegram}}:{})},location:{assign:url=>state.opened.push([url]),search:options.search || '',origin:options.origin || 'https://shop.example'},history:{replaceState(){}},
+    window:{confirm:()=>true,open:(...args)=>state.opened.push(args),...(options.telegram?{Telegram:{WebApp:telegram}}:{})},location:{assign:url=>state.opened.push([url]),search:options.search || '',hash:options.hash || '',origin:options.origin || 'https://shop.example'},history:{replaceState(){}},
     setTimeout:(fn,delay)=>{const id=++timerId;timers.set(id,{fn,delay});return id;},clearTimeout:id=>timers.delete(id),setInterval:fn=>{intervals.push(fn);return intervals.length;}});
   vm.runInContext(fs.readFileSync('app/static/flow-links.js','utf8'),context);
   vm.runInContext(fs.readFileSync('app/static/app.js','utf8'),context);
@@ -785,6 +787,81 @@ test('ссылка уведомления открывает кабинет то
  assert.equal(anonymous.element('auth-dialog').open,true);
  const unknown=await customerPage({search:'?view=untrusted'});
  assert.equal(unknown.element('account-dialog').open,false);
+});
+
+test('support deep link opens the authenticated support pane without checkout',async()=>{
+ const p=await customerPage({hash:'#support-panel'});
+ assert.equal(p.element('account-dialog').open,true);
+ assert.equal(p.element('auth-dialog').open,false);
+ assert.equal(p.element('support-panel').dataset.accountActive,'true');
+ assert.equal(p.element('subscriptions-pane').dataset.accountActive,'false');
+ assert.equal(p.calls.some(call=>call.url==='/shop/api/orders'),false);
+});
+
+test('support deep link waits for login and keeps the selected destination',async()=>{
+ const p=await customerPage({hash:'#support-panel',anonymous:true});
+ assert.equal(p.element('account-dialog').open,false);
+ assert.equal(p.element('auth-dialog').open,true);
+ assert.equal(p.run('supportIntent'),true);
+ p.respond('/shop/api/auth/login',{ok:true});
+ p.state.customer={id:1,email:'buyer@example.com',subscriptions:[],orders:[]};
+ await p.element('auth-form').onsubmit({preventDefault(){},target:{fields:{email:'buyer@example.com',password:'synthetic-password'}}});
+ assert.equal(p.element('auth-dialog').open,false);
+ assert.equal(p.element('account-dialog').open,true);
+ assert.equal(p.element('support-panel').dataset.accountActive,'true');
+ assert.equal(p.run('supportIntent'),false);
+ assert.equal(p.calls.some(call=>call.url==='/shop/api/orders'),false);
+});
+
+test('support hash navigation rechecks the session and expires safely',async()=>{
+ const p=await customerPage();
+ p.run("location.hash='#support-panel'");await p.run('syncShopRoute()');
+ assert.equal(p.element('account-dialog').open,true);
+ assert.equal(p.element('support-panel').dataset.accountActive,'true');
+ p.element('account-dialog').close();p.state.customer=null;
+ await p.run('syncShopRoute()');
+ assert.equal(p.element('account-dialog').open,false);
+ assert.equal(p.element('auth-dialog').open,true);
+ assert.equal(p.run('supportIntent'),true);
+ p.run("location.hash='#plans'");await p.run('syncShopRoute()');
+ assert.equal(p.run('supportIntent'),false);
+});
+
+test('support destination survives MTProxy login return for fifteen minutes',async()=>{
+ const p=await customerPage({hash:'#support-panel',anonymous:true});
+ p.respond('/shop/api/auth/mtproxy/start',{ok:true});
+ await p.run('startMtproxyLogin()');
+ assert.equal(p.state.opened[0][0],'/?shop_login=1#login');
+ assert.deepEqual(Object.keys(JSON.parse(p.state.storage.get('shop-support-return'))),['at']);
+ const resumed=await customerPage({search:'?view=account',storage:Object.fromEntries(p.state.storage)});
+ assert.equal(resumed.element('support-panel').dataset.accountActive,'true');
+ assert.equal(resumed.element('account-dialog').open,true);
+ assert.equal(resumed.state.storage.has('shop-support-return'),false);
+ const stale=await customerPage({search:'?view=account',storage:{'shop-support-return':JSON.stringify({at:1})}});
+ assert.equal(stale.run('supportIntent'),false);
+ assert.equal(stale.state.storage.has('shop-support-return'),false);
+});
+
+test('payment email follows server requirement, receipt mode and free checkout',async()=>{
+ const p=await customerPage();
+ for(const scenario of [
+  {mode:'platega',payment:true,receipts:false,price:199,visible:true},
+  {mode:'platega',payment:false,receipts:false,price:199,visible:false},
+  {mode:'sbp',payment:false,receipts:true,price:199,visible:true},
+  {mode:'platega',payment:true,receipts:true,price:0,visible:false},
+  {mode:'stars',payment:false,receipts:false,price:199,visible:false}
+ ]){
+  Object.assign(p.state.catalog,{payment_mode:scenario.mode,payment_email_required:scenario.payment,receipts:scenario.receipts});
+  p.state.catalog.plans[0].price=scenario.price;
+  await p.run("beginCheckout('month')");
+  assert.equal(p.element('receipt-label').hidden,!scenario.visible);
+  const input=p.element('receipt-label-input');
+  assert.equal(input.required,scenario.visible);
+  assert.equal(input.value,'buyer@example.com');
+  assert.equal(p.element('receipt-title').textContent,scenario.mode==='platega'?'Email для оплаты':'Email для чека');
+  assert.equal(input.attrs['aria-describedby'],scenario.mode==='platega'?'receipt-help':undefined);
+  p.element('checkout-dialog').close();
+ }
 });
 
 test('WireGuard trial access offers a link for Flow with no VLESS rotation option', async () => {

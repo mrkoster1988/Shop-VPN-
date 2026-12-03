@@ -42,7 +42,7 @@ async function fixture(browser, options = {}) {
   await page.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url()), p = options.rootPath ? '/shop' + url.pathname : url.pathname, method = req.method();
     if (url.origin !== origin) { state.unexpected.push(url.href); return route.abort(); }
-    if (p === '/shop/vpn') return route.fulfill({contentType: 'text/html', body: fs.readFileSync(path.join(root, 'app/static/vpn-miniapp.html'), 'utf8').replaceAll('__BASE_PATH__', base)});
+    if (p === '/shop/vpn') return route.fulfill({contentType: 'text/html', body: fs.readFileSync(path.join(root, 'app/static/vpn-miniapp.html'), 'utf8').replaceAll('__BASE_PATH__', base).replaceAll('__BANK_REVIEW_MARKER__', '')});
     if (p.startsWith('/shop/static/')) {
       if (p.endsWith('telegram-web-app.baa788a6f686.js')) return route.fulfill({contentType: 'text/javascript', body: ''});
       const rel = p.slice('/shop/static/'.length), local = path.join(root, 'app/static', rel);
@@ -107,6 +107,19 @@ async function noOverflow(page, label) {
   const result = await page.evaluate(() => ({width: innerWidth, doc: document.documentElement.scrollWidth, offenders: [...document.querySelectorAll('body *')].map(node => {const r = node.getBoundingClientRect(); return {tag: node.tagName, id: node.id, cls: typeof node.className === 'string' ? node.className : '', left: r.left, right: r.right, width: r.width};}).filter(r => r.width && (r.left < -1 || r.right > innerWidth + 1)).slice(0, 8)}));
   assert.equal(result.doc <= result.width, true, label + ': ' + JSON.stringify(result));
 }
+async function helpDocuments(page, base = '/shop') {
+  await page.getByLabel('Помощь и документы', {exact: true}).click();
+  const menu = page.locator('#top-help .help-documents');
+  for (const [name, path] of [['Политика конфиденциальности', 'privacy'], ['Пользовательское соглашение', 'terms'], ['Помощь и поддержка', 'support']]) {
+    const link = menu.getByRole('link', {name, exact: true});
+    assert.equal(await link.isVisible(), true);
+    assert.equal(await link.getAttribute('href'), base + '/vpn/legal/' + path);
+    assert.equal(await link.getAttribute('target'), '_blank');
+    assert.equal(await link.getAttribute('rel'), 'noopener noreferrer');
+    assert.ok((await link.boundingBox()).height >= 44, 'Document link has a touch target');
+  }
+  await noOverflow(page, 'Top help documents');
+}
 
 (async () => {
   const installedChromium = chromium.executablePath();
@@ -120,6 +133,9 @@ async function noOverflow(page, label) {
         await page.locator('.subscription-card').waitFor();
         assert.equal(await page.locator('.tariff-picker').count(), 0);
         assert.equal(await page.locator('#app-documents').isVisible(), false);
+        await helpDocuments(page);
+        await page.screenshot({path: path.join(output, 'vpn-subscriptions-help-320.png'), fullPage: true});
+        await page.getByLabel('Помощь и документы', {exact: true}).click();
         assert.equal(await page.getByRole('link', {name: 'Скачать Pushok Flow для Android'}).count(), 1);
         assert.equal(await page.getByRole('button', {name: 'iPhone — в разработке'}).isDisabled(), true);
         await page.getByRole('button', {name: 'Продлить подписку', exact: true}).click();
@@ -340,6 +356,8 @@ async function noOverflow(page, label) {
         assert.equal(await page.locator('#sheet').isVisible(), false);
         assert.equal(await page.locator('a[href*="pv1."]').count(), 0);
         assert.equal(await page.locator('.legal-links a').first().getAttribute('href'), '/vpn/legal/terms');
+        await helpDocuments(page, '');
+        await page.getByLabel('Помощь и документы', {exact: true}).click();
         await noOverflow(page, 'Flow on Shop subdomain @ 320');
         assert.deepEqual(state.errors, []); assert.deepEqual(state.unexpected, []); checked.push('root-path-existing-flow-link');
       } finally {await page.close();}
@@ -417,7 +435,7 @@ async function noOverflow(page, label) {
     }
     {
       const {page, state} = await fixture(browser, {noTelegram: true, launchHash: true});
-      try {assert.equal(state.calls.some(call => call.p.endsWith('/auth/vpn-miniapp')), false); assert.equal(await page.locator('#workspace').isVisible(), false); assert.equal(await page.locator('.legal-links a').count(), 3); assert.equal(page.url().includes('tgWebAppData'), false); await page.screenshot({path: path.join(output, 'vpn-open-in-telegram.png'), fullPage: true}); assert.deepEqual(state.errors, []); checked.push('outside-telegram');} finally {await page.close();}
+      try {assert.equal(state.calls.some(call => call.p.endsWith('/auth/vpn-miniapp')), false); assert.equal(await page.locator('#workspace').isVisible(), false); assert.equal(await page.locator('.legal-links a').count(), 3); assert.equal(page.url().includes('tgWebAppData'), false); await helpDocuments(page); await page.screenshot({path: path.join(output, 'vpn-open-in-telegram.png'), fullPage: true}); assert.deepEqual(state.errors, []); checked.push('outside-telegram-with-documents');} finally {await page.close();}
     }
     {
       const {page, state} = await fixture(browser);

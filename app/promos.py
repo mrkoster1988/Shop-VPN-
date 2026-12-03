@@ -102,8 +102,11 @@ def quote_locked(conn,data,user):
             raise HTTPException(409,'Этот код уже использован аккаунтом. Откройте заказ в истории.')
         discount=base*coupon['percent']//100
     amount=max(0,base-discount)
-    if amount and payment_policy.method_for(user, conn) == 'platega' and not platega.MIN_RUB <= amount <= platega.MAX_RUB:
-        raise HTTPException(422,'Сумма оплаты через Platega должна быть от 1 до 10 000 ₽.')
+    if base and payment_policy.method_for(user, conn) == 'platega':
+        if base > platega.MAX_RUB:
+            raise HTTPException(422,'Стоимость тарифа для Platega не должна превышать 10 000 ₽.')
+        if amount and not platega.MIN_RUB <= amount <= platega.MAX_RUB:
+            raise HTTPException(422,'Сумма оплаты через Platega должна быть от 1 до 10 000 ₽.')
     result={'plan':plan['id'],'plan_name':plan['name'],'days':plan['days'],'device_limit':plan['device_limit'],
         'free_traffic_gb':plan['free_traffic_gb'] if plan['is_free'] else 0,
         'free_auto_renew':int(plan['free_auto_renew']) if plan['is_free'] else 0,
@@ -168,13 +171,22 @@ def make_order(data,user,method,email,*,order_id=None,channel='shop'):
                 issuer = vpn_sales.bot_id()
             previous = conn.execute("""SELECT * FROM orders WHERE user_id=? AND protocol=? AND plan=? AND method=? AND currency=?
                 AND plan_version=? AND promo_id IS NULL AND kind='purchase' AND status='pending'
-                AND (created>? OR (method='platega' AND payment_id IS NOT NULL))
+                AND (created>? OR (method='platega' AND (payment_id IS NOT NULL OR EXISTS(
+                    SELECT 1 FROM platega_checkout_attempts a WHERE a.order_id=orders.id AND a.api='transaction'))))
                 AND EXISTS(SELECT 1 FROM vpn_miniapp_orders v WHERE v.order_id=orders.id)=?
                 AND (? IS NULL OR EXISTS(SELECT 1 FROM vpn_miniapp_orders v
                     WHERE v.order_id=orders.id AND v.bot_id=?))
                 ORDER BY created DESC,id LIMIT 1""",
                 (user['id'],data.protocol,data.plan,method,result['currency'],data.plan_version,retry_start,int(channel=='vpn'),issuer,issuer)).fetchone()
             if previous:return dict(previous)
+        if method == 'platega':
+            unresolved = conn.execute("""SELECT o.id FROM orders o
+                JOIN platega_checkout_attempts a ON a.order_id=o.id
+                WHERE o.user_id=? AND o.method='platega' AND o.status='pending'
+                AND o.payment_id IS NULL AND a.api='transaction' LIMIT 1""",
+                (user['id'],)).fetchone()
+            if unresolved:
+                raise HTTPException(409, 'Проверяем ранее созданный платёж. Перед новой оплатой обратитесь в поддержку и укажите заказ ' + unresolved['id'] + '.')
         runtime_settings.require_sale(conn,user,data.protocol)
         if method=='free':
             active=conn.execute("SELECT 1 FROM subscriptions WHERE user_id=? AND protocol=? AND state='active' AND expires>?",

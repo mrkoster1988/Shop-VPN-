@@ -2,6 +2,7 @@
 import time
 from fastapi import HTTPException
 from pydantic import BaseModel,Field
+from . import legal_documents
 from .db import db
 
 class SettingsUpdate(BaseModel):
@@ -20,7 +21,8 @@ def get():
 
 
 def terms():
-    return get()['terms_text']
+    documents = legal_documents.build()
+    return documents['terms'] if documents['ready'] else get()['terms_text']
 
 
 def terms_configured():
@@ -29,8 +31,9 @@ def terms_configured():
 
 def public():
     row=get()
-    return {'support':row['support_text'] or 'Напишите администратору магазина.',
-            'terms':row['terms_text'] or 'Условия продажи ещё не заполнены владельцем магазина.'}
+    documents = legal_documents.build()
+    return {'support': documents['support'] if documents['ready'] else row['support_text'] or 'Напишите администратору магазина.',
+            'terms': documents['terms'] if documents['ready'] else row['terms_text'] or 'Условия продажи ещё не заполнены владельцем магазина.'}
 
 
 def update(data):

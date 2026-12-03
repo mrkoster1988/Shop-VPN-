@@ -342,6 +342,7 @@ def html_page(name, *, staff_cookie=False):
         marker = '__BASE_PATH__/static/' + asset + '"'
         html = html.replace(marker, marker[:-1] + '?v=' + fingerprint + '"')
     html = html.replace('__BANK_REVIEW_LINK__', '<a class="text-link" href="__BASE_PATH__/bank-review">Тарифы и оплата</a>' if bank_review.enabled() else '')
+    html = html.replace('__BANK_REVIEW_MARKER__', bank_review.review_marker())
     headers = {'Cache-Control': 'no-cache'}
     if name == 'admin.html':
         html = html.replace('__STAFF_SESSION__', '1' if staff_cookie else '0')
@@ -584,6 +585,7 @@ def catalog_for_user(customer, *, telegram=False):
             'guest_access':c.SECURE_COOKIE, 'mtproxy_login':mtproxy_web_login.enabled(), 'trial':trials.offer(customer), **payment, 'bot_username': c.BOT_USERNAME if c.BOT_TOKEN else None,
             'support': public_settings['support'],
             'receipts': not tg and payment['payment_mode'] in ('yookassa','sbp') and os.getenv('YOOKASSA_RECEIPTS') == 'true',
+            'payment_email_required': payment['payment_mode'] == 'platega' and platega.requires_customer_email(customer),
             'terms': public_settings['terms']}
 
 @app.get('/api/support/tickets')
@@ -920,6 +922,11 @@ async def purchase_for_user(data, user, *, order_id=None, cabinet_checkout=False
         if method in ('stars', 'platega') and not data.accept_terms:
             raise HTTPException(422, 'Подтвердите согласие с условиями продажи')
         email = email_address(data.receipt_email) if data.receipt_email else user['email']
+        if not is_free and method == 'platega':
+            try:
+                platega.customer_email(user, email)
+            except platega.InvalidCustomerEmail:
+                raise HTTPException(422, 'Укажите корректный email для оплаты') from None
         if not is_free and method in ('yookassa', 'sbp') and os.getenv('YOOKASSA_RECEIPTS') == 'true' and not email:
             raise HTTPException(422, 'Укажите email для чека')
         order = promos.make_order(data,user,method,email,order_id=order_id)
@@ -947,6 +954,13 @@ async def purchase_for_user(data, user, *, order_id=None, cabinet_checkout=False
                     payment_url = result.get('confirmation', {}).get('confirmation_url')
                 execute('UPDATE orders SET payment_id=?,payment_url=? WHERE id=?',
                         (payment_id, payment_url, order['id']))
+            except platega.InvalidCustomerEmail:
+                raise HTTPException(422, 'Укажите корректный email для оплаты') from None
+            except platega.CreationRejected:
+                raise HTTPException(502, 'Платёжная система отклонила создание счёта. Заказ отменён. Обратитесь в поддержку.') from None
+            except platega.CreationUncertain as exc:
+                pending_id = exc.order_id or order['id']
+                raise HTTPException(409, 'Проверяем создание платежа. Заказ ' + pending_id + ' сохранён; его состояние доступно в истории заказов. Если ссылка не появилась, обратитесь в поддержку.') from None
             except Exception as exc:
                 logging.warning('Payment creation order=%s error=%s', order['id'], type(exc).__name__)
                 raise HTTPException(502, 'Не удалось создать оплату. Повторите запрос: заказ сохранён.')
@@ -1483,6 +1497,7 @@ async def create_plan(data: PlanCreate):
     async with service.lock:
         with db() as conn:
             conn.execute('BEGIN IMMEDIATE')
+            payment_policy.require_plan_price(conn, data.price)
             if conn.execute('SELECT 1 FROM plans WHERE id=?', (data.id,)).fetchone():
                 raise HTTPException(409, 'Тариф с таким кодом уже существует. Обновите список тарифов.')
             position = conn.execute('SELECT coalesce(max(position),-1)+1 FROM plans').fetchone()[0]
@@ -1498,6 +1513,7 @@ async def update_plan(plan_id: str, data: PlanUpdate):
     async with service.lock:
         with db() as conn:
             conn.execute('BEGIN IMMEDIATE')
+            payment_policy.require_plan_price(conn, data.price)
             row = conn.execute('SELECT * FROM plans WHERE id=?', (plan_id,)).fetchone()
             if row is None:
                 raise HTTPException(404, 'Тариф не найден')
@@ -1832,13 +1848,7 @@ async def vpn_public_config():
     return {'name': 'Pushok VPN', 'bot_username': vpn_miniapp.bot_username(),
             'bot_url': 'https://t.me/' + vpn_miniapp.bot_username(),
             **shop_settings.public(),
-            'privacy': os.getenv('VPN_MINIAPP_PRIVACY_TEXT', '').strip() or (
-                'Для входа используются Telegram ID, имя и доступная фотография профиля. '
-                'Данные заказов и подписок связаны с вашим аккаунтом Pushok. '
-                'Подтверждение телефона добровольное: номер проверяется при передаче контакта '
-                'боту, в профиле сохраняется только факт подтверждения. '
-                'Имя, аватар и число приглашений появляются в рейтинге только с вашего согласия. '
-                'По вопросам обработки данных и удаления аккаунта обратитесь в поддержку.')}
+            'privacy': bank_review.privacy_text()}
 
 
 @app.get('/api/vpn-miniapp/catalog')
@@ -1856,17 +1866,20 @@ async def vpn_catalog(user=Depends(vpn_miniapp.current_user)):
 @app.get('/vpn/legal/{document}')
 async def vpn_legal(document: Literal['terms', 'privacy', 'support']):
     from html import escape
-    settings = await vpn_public_config()
-    title = {'terms': 'Условия продажи', 'privacy': 'Конфиденциальность', 'support': 'Поддержка'}[document]
+    # Public documents remain reachable without a Telegram session, including
+    # while bot checkout is temporarily disabled during provider approval.
+    settings = {**shop_settings.public(), 'privacy': bank_review.privacy_text()}
+    title = {'terms': 'Пользовательское соглашение', 'privacy': 'Политика конфиденциальности', 'support': 'Поддержка'}[document]
     base = escape(c.BASE_PATH, quote=True)
     nav = ' · '.join(f'<a href="{base}/vpn/legal/{key}">{label}</a>' for key, label in
-                     [('terms', 'Условия'), ('privacy', 'Конфиденциальность'), ('support', 'Поддержка')])
+                     [('terms', 'Пользовательское соглашение'), ('privacy', 'Политика конфиденциальности'), ('support', 'Поддержка')])
+    actions = bank_review.support_actions() if document == 'support' else ''
     return HTMLResponse(f'''<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{title} · Pushok VPN</title>
 <link rel="stylesheet" href="{base}/static/vpn-miniapp.css"></head><body class="vpn-miniapp">
 <main class="app-frame"><p><a href="{base}/vpn">← Pushok VPN</a></p><h1>{title}</h1>
 <article class="card" style="white-space:pre-wrap;overflow-wrap:anywhere">{escape(settings[document])}</article>
-<footer class="legal-links">{nav}</footer></main></body></html>''', headers={'Cache-Control': 'no-store'})
+{actions}<footer class="legal-links">{nav}</footer>{bank_review.review_marker()}</main></body></html>''', headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
 
 
 def vpn_order_view(order):
