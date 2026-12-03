@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
-from urllib.parse import urlsplit, quote
+from urllib.parse import urlsplit, quote, quote_from_bytes
 import qrcode
 from fastapi import FastAPI, Depends, HTTPException, Request, Query, Path as APIPath, BackgroundTasks
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -355,8 +355,15 @@ async def index():
 
 @app.get('/vpn')
 @app.get('/vpn/')
-async def vpn_page():
+async def vpn_page(request: Request):
     vpn_miniapp.require_enabled()
+    if (c.PUBLIC_URL == 'https://shop.pushok.shop'
+            and request.headers.get('host', '').lower() in ('pushok.shop', 'pushok.shop:443')):
+        # The old /shop proxy strips its prefix. Leave the fragment to the browser
+        # so a Telegram launch still arrives at the canonical Mini App intact.
+        query = quote_from_bytes(request.scope['query_string'], safe="!$&'()*+,;=:@/?%")
+        return RedirectResponse(vpn_miniapp.url() + ('?' + query if query else ''),
+                                status_code=307, headers={'Cache-Control': 'no-store'})
     return html_page('vpn-miniapp.html')
 
 @app.get('/admin')
