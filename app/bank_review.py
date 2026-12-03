@@ -69,15 +69,15 @@ def support():
 
 @router.get('/legal/prices')
 def prices():
-    plans = all_rows('SELECT id,name,days,price,stars,is_free,device_limit FROM plans WHERE enabled=1 ORDER BY position,id')
+    plans = all_rows('SELECT id,name,days,price,stars,is_free FROM plans WHERE enabled=1 ORDER BY position,id')
     cards = []
     for plan in plans:
         if plan['is_free']:
             continue
-        devices = f'<p>Профилей устройств по тарифу: {int(plan["device_limit"])}.</p>' if plan['device_limit'] else ''
-        cards.append(f'<article><h2>{escape(str(plan["name"]))}</h2><p>VPN-доступ на {int(plan["days"])} дн.</p><p class="price">{int(plan["price"])} ₽</p>{devices}<p>В Telegram: {int(plan["stars"])} Stars.</p></article>')
+        cards.append(f'<article><h2>{escape(str(plan["name"]))}</h2><p>VPN-доступ на {int(plan["days"])} дн.</p><p class="price">{int(plan["price"])} ₽</p><p>В Telegram: {int(plan["stars"])} Stars.</p></article>')
     return page('Тарифы и цены', '<p>Оплата VPN-доступа на указанный срок. Итоговая стоимость и параметры выбранного тарифа подтверждаются перед оплатой. Доступ активируется после подтверждения платежа.</p>'
                 + ''.join(cards or ['<p>Платные тарифы пока не опубликованы.</p>'])
+                + '<p>Число дополнительных профилей зависит от выбранного способа подключения и показывается при оформлении.</p>'
                 + '<p>Для нового платного периода оформляется отдельный заказ. Автоматических повторных платных списаний нет.</p>'
                 + link('/', 'Открыть магазин'))
 
