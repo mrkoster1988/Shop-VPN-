@@ -33,8 +33,12 @@ def merchant_configured():
     return bool(c.SECURE_COOKIE and os.getenv('YOOKASSA_SHOP_ID') and os.getenv('YOOKASSA_SECRET'))
 
 
+def selected_web_mode(policy):
+    return c.PAYMENT_MODE if policy['web_mode'] == 'inherit' else policy['web_mode']
+
+
 def effective_mode(policy):
-    mode=c.PAYMENT_MODE if policy['web_mode']=='inherit' else policy['web_mode']
+    mode = selected_web_mode(policy)
     if mode not in METHODS:raise HTTPException(503,'Способ оплаты не настроен')
     return mode
 
@@ -129,13 +133,21 @@ def require_new(conn,user,method,expected_version=None):
 
 def catalog(user, *, telegram=False):
     with db() as conn:
-        p=read(conn);method='stars' if telegram or uses_stars(user) else effective_mode(p)
-        enabled=p['stars_enabled' if method=='stars' else 'web_enabled']
-        if bank_review.enabled() and method != 'stars':enabled=False
-        if method == 'platega' and not platega.configured():enabled=False
-        if method in ('yookassa','sbp') and p['web_mode']!='inherit' and not merchant_configured():enabled=False
-        return {'payment_mode':method,'payment_available':enabled,'payment_policy_version':p['version'],
-                'payment_notice':DEFAULT_NOTICE}
+        policy = read(conn)
+    method = 'stars' if telegram or uses_stars(user) else effective_mode(policy)
+    web_enabled = policy['web_enabled'] and not bank_review.enabled()
+    platega_ready = selected_web_mode(policy) == 'platega' and platega.configured()
+    web_platega_status = 'pending'
+    if platega_ready:
+        web_platega_status = 'configured' if web_enabled else 'paused'
+
+    enabled = policy['stars_enabled'] if method == 'stars' else web_enabled
+    if method == 'platega' and not platega_ready:
+        enabled = False
+    if method in ('yookassa', 'sbp') and policy['web_mode'] != 'inherit' and not merchant_configured():
+        enabled = False
+    return {'payment_mode': method, 'payment_available': enabled, 'payment_policy_version': policy['version'],
+            'payment_notice': DEFAULT_NOTICE, 'web_platega_status': web_platega_status}
 
 
 def manual_instructions():

@@ -26,6 +26,33 @@ def choice(client):
             'quote_currency': catalog['currency'], 'payment_policy_version': catalog['payment_policy_version']}
 
 
+@pytest.mark.parametrize(
+    'web_mode, inherited_mode, keys_ready, web_enabled, review, expected', [
+        ('inherit', 'manual', False, True, False, 'pending'),
+        ('manual', 'manual', True, True, False, 'pending'),
+        ('platega', 'manual', False, True, False, 'pending'),
+        ('inherit', 'platega', True, True, False, 'configured'),
+        ('platega', 'manual', True, False, False, 'paused'),
+        ('platega', 'manual', True, True, True, 'paused'),
+    ],
+)
+def test_miniapp_shows_web_provider_separately_from_telegram_checkout(
+        client, monkeypatch, web_mode, inherited_mode, keys_ready, web_enabled, review, expected):
+    enter(client, monkeypatch)
+    monkeypatch.setattr(c, 'PAYMENT_MODE', inherited_mode)
+    monkeypatch.setattr('app.platega.configured', lambda: keys_ready)
+    monkeypatch.setenv('BANK_REVIEW_MODE', 'true' if review else 'false')
+    execute("INSERT OR REPLACE INTO shop_payment_policy "
+            "(id,web_mode,web_enabled,stars_enabled,manual_text,version,updated) "
+            "VALUES (1,?,?,1,'',1,0)", (web_mode, int(web_enabled)))
+
+    response = client.get('/api/vpn-miniapp/catalog')
+    assert response.status_code == 200
+    catalog = response.json()
+    assert catalog['web_platega_status'] == expected
+    assert (catalog['payment_mode'], catalog['currency'], catalog['payment_available']) == ('stars', 'XTR', True)
+
+
 def test_checkout_uses_dedicated_invoice_and_server_verified_receipt(client, monkeypatch):
     enter(client, monkeypatch)
     calls = []

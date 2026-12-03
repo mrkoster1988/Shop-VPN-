@@ -26,6 +26,7 @@ async function fixture(browser, options = {}) {
     qr_enabled: Boolean(options.manual), version: 1};
   if (options.referral) { state.referrals.can_bind = true; state.referrals.can_share = false; state.referrals.balance_days = 0; state.subscriptions = []; }
   if (options.subscriptions) state.subscriptions = options.subscriptions;
+  if (options.webPlategaStatus) state.catalog.web_platega_status = options.webPlategaStatus;
 
   page.on('pageerror', error => state.errors.push(error.message));
   await page.addInitScript(({launch, noTelegram}) => {
@@ -131,6 +132,38 @@ async function helpDocuments(page, base = '/shop') {
   const browser = await chromium.launch({headless: true, args: ['--no-sandbox'], ...(executablePath ? {executablePath} : {})});
   const checked = [];
   try {
+    for (const [status, caption, method, paymentName] of [
+      ['pending', 'Ожидает подключения', 'platega', 'Platega'],
+      ['paused', 'Приём платежей приостановлен', 'stars', 'Telegram Stars'],
+      ['configured', 'Настроено в магазине', 'manual', 'Ручная оплата'],
+      [undefined, 'Статус уточняется', 'sbp', 'СБП'],
+      ['future', 'Статус уточняется', 'legacy', null]
+    ]) {
+      const {page, state} = await fixture(browser, {width: 320, webPlategaStatus: status, order: {
+        id: 'order-test', plan_name: 'Месяц', amount: 140, currency: method === 'stars' ? 'XTR' : 'RUB',
+        method, status: 'pending', created: now
+      }});
+      try {
+        for (const route of ['plans', 'payments']) {
+          await screen(page, route);
+          const panel = page.locator('#workspace aside').filter({hasText: 'СБП через Platega в веб-магазине'});
+          assert.equal(await panel.getByText(caption, {exact: true}).isVisible(), true);
+          assert.equal(await panel.locator('a, button, input, [tabindex]').count(), 0);
+          await noOverflow(page, route + ' with web payment status');
+        }
+        const card = page.locator('#workspace article');
+        if (paymentName) assert.equal(await card.getByText(paymentName, {exact: true}).isVisible(), true);
+        assert.equal(await card.getByText('Platega', {exact: true}).count(), Number(method === 'platega'));
+        await card.getByRole('button').click();
+        const dialog = page.getByRole('dialog');
+        await dialog.getByText('Заказ order-test', {exact: true}).waitFor();
+        if (paymentName) assert.equal(await dialog.getByText(paymentName, {exact: true}).isVisible(), true);
+        assert.equal(await dialog.getByText('Platega', {exact: true}).count(), Number(method === 'platega'));
+        assert.equal(await dialog.getByRole('button', {name: /оплатить/i}).count(), 0);
+        assert.deepEqual(state.unexpected, []); assert.deepEqual(state.errors, []);
+      } finally {await page.close();}
+    }
+    checked.push('web-platega-status-and-order-methods');
     {
       const {page, state} = await fixture(browser, {order: {
         id: 'order-test', protocol: 'wg', plan_name: 'Месяц', amount: 140, currency: 'XTR', method: 'stars',
@@ -240,6 +273,11 @@ async function helpDocuments(page, base = '/shop') {
         await dialog.getByText(until, {exact: true}).waitFor();
         await dialog.getByText('Три месяца', {exact: true}).waitFor();
         await dialog.getByText('390 ★', {exact: true}).waitFor();
+        state.catalog.web_platega_status = 'configured';
+        await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+        await page.locator('#web-platega-status').filter({hasText: 'Настроено в магазине'}).waitFor();
+        assert.equal(await choices.last().isChecked(), true);
+        assert.equal(await dialog.isVisible(), true);
         await dialog.getByRole('button', {name: 'Закрыть', exact: true}).click();
         await screen(page, 'subscriptions');
         await page.locator('.subscription-mail').click();
