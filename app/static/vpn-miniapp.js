@@ -23,6 +23,7 @@
   let ready = false, generation = 0, renderId = 0, sheetId = 0, accountReadId = 0, authBusy = false;
   let route = 'home', selectedProtocol = '', toastTimer, pollTimer, connectionExpiry, connectionId = null;
   let leadersCache = null, noticeCache = null, pendingOrder = null, verificationBusy = false, invoiceOpen = false;
+  let orderReadId = 0, acceptedOrderReadId = 0;
   const referralIntents = new Map();
   const pendingControllers = new Set();
   const flowButtons = new Set();
@@ -612,12 +613,14 @@
     } else if (polls >= 36 && order.status !== 'active') status.textContent = 'Заказ сохранён в истории оплат. Нажмите «Проверить статус» позже.';
   }
   async function refreshOrder(context, id, polls = 0, resume = false) {
+    const readId = ++orderReadId;
     const next = await api('/orders/' + encodeURIComponent(id));
-    if (!alive(context)) return;
+    if (!alive(context) || readId < acceptedOrderReadId) return;
+    acceptedOrderReadId = readId;
     try {
       if (resume || next.status === 'active' || next.status === 'paid') await refreshVisibleAccess();
     } finally {
-      if (alive(context)) renderOrder(context, next, polls);
+      if (alive(context) && readId === acceptedOrderReadId) renderOrder(context, next, polls);
     }
   }
   function payInvoice(url) {
