@@ -210,6 +210,109 @@ def test_additive_sqlite_columns_do_not_hide_historical_row_changes(tmp_path):
     assert tampered['projected_table_digests']['plans']!=before['table_digests']['plans']
 
 
+@pytest.fixture
+def platega_migration_snapshot(tmp_path,monkeypatch):
+    """The old disposable fixture has meta values and no Platega payments."""
+    from app import platega
+    spec=importlib.util.spec_from_file_location('platega_staging_data',Path(__file__).with_name('staging_data.py'))
+    data=importlib.util.module_from_spec(spec);spec.loader.exec_module(data)
+    database=tmp_path/'platega-migration.db'
+    with sqlite3.connect(database) as conn:
+        conn.executescript('''
+            CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);
+            INSERT INTO meta VALUES('docker_staging_sentinel','opaque-existing-value');
+            INSERT INTO meta VALUES('old_setting','preserve-every-value');
+            INSERT INTO meta VALUES('optional_setting',NULL);
+            CREATE TABLE orders(id TEXT PRIMARY KEY,method TEXT,status TEXT,payment_id TEXT,created INTEGER);
+            INSERT INTO orders VALUES('manual-order','manual','active',NULL,123);
+            CREATE TABLE sessions(token TEXT PRIMARY KEY);
+            INSERT INTO sessions VALUES('fixture-session');
+            CREATE TABLE tickets(token TEXT PRIMARY KEY);
+            INSERT INTO tickets VALUES('fixture-ticket');
+        ''')
+    before=data.snapshot(str(database))
+    with sqlite3.connect(database) as conn:platega.install(conn)
+    stage=s.Staging(type('Args',(),{})())
+    monkeypatch.setattr(stage,'snapshot',lambda:data.snapshot(str(database)))
+    def projected(command,payload=None):
+        assert command=='snapshot_projected'
+        return data.snapshot(str(database),projected_columns=payload['columns'])
+    monkeypatch.setattr(stage,'data',projected)
+    return stage,before,database,data
+
+
+def test_platega_migration_accepts_only_its_exact_new_meta_marker(platega_migration_snapshot):
+    from app import platega
+    stage,before,database,data=platega_migration_snapshot
+    current=stage.compare(before,cleared=False)
+    assert current['table_digests']['meta']!=before['table_digests']['meta']
+    assert current['platega_migration_meta']['remaining_digest']==before['table_digests']['meta']
+    assert set(current['table_digests'])-set(before['table_digests'])=={s.PLATEGA_ATTEMPTS}
+    assert current['counts']['meta']==before['counts']['meta']+1
+    assert 'opaque-existing-value' not in json.dumps(current)
+    with sqlite3.connect(database) as conn:
+        assert conn.execute('SELECT value FROM meta WHERE key=?',('platega_transactions_v1',)).fetchone()==('1',)
+        platega.install(conn)
+    assert data.snapshot(str(database))['table_digests']==current['table_digests']
+    stage.compare(current,cleared=False)
+
+
+@pytest.mark.parametrize('mutation',[
+    "UPDATE meta SET value='changed' WHERE key='docker_staging_sentinel'",
+    "UPDATE meta SET value='' WHERE key='optional_setting'",
+    "DELETE FROM meta WHERE key='old_setting'",
+    "INSERT INTO meta VALUES('unrelated_new_key','1')",
+])
+def test_platega_marker_never_hides_other_meta_row_changes(platega_migration_snapshot,mutation):
+    stage,before,database,_=platega_migration_snapshot
+    with sqlite3.connect(database) as conn:conn.execute(mutation)
+    with pytest.raises(s.StageError,match='changed=meta'):
+        stage.compare(before,cleared=False)
+
+
+@pytest.mark.parametrize('mutation',[
+    "UPDATE meta SET value='2' WHERE key='platega_transactions_v1'",
+    "DELETE FROM meta WHERE key='platega_transactions_v1'",
+    "INSERT INTO platega_checkout_attempts(order_id,api,state,attempted_at) VALUES ('manual-order','link','legacy',123)",
+    "ALTER TABLE platega_checkout_attempts ADD COLUMN unreviewed TEXT",
+])
+def test_platega_initial_fixture_requires_exact_marker_schema_and_no_attempts(platega_migration_snapshot,mutation):
+    stage,before,database,_=platega_migration_snapshot
+    with sqlite3.connect(database) as conn:conn.execute(mutation)
+    with pytest.raises(s.StageError,match='Unexpected initial Platega attempts'):
+        stage.compare(before,cleared=False)
+
+
+@pytest.mark.parametrize('restore',[False,True])
+@pytest.mark.parametrize('mutation,table',[
+    ("UPDATE meta SET value='2' WHERE key='platega_transactions_v1'",'meta'),
+    ("UPDATE meta SET value='changed' WHERE key='old_setting'",'meta'),
+    ("UPDATE platega_checkout_attempts SET attempted_at=124",'platega_checkout_attempts'),
+])
+def test_existing_platega_marker_and_attempts_remain_strictly_protected(
+        platega_migration_snapshot,mutation,table,restore):
+    stage,_,database,data=platega_migration_snapshot
+    with sqlite3.connect(database) as conn:
+        conn.execute("INSERT INTO platega_checkout_attempts(order_id,api,state,attempted_at) VALUES ('manual-order','link','legacy',123)")
+    before=data.snapshot(str(database))
+    def compare():
+        if restore:
+            current=data.snapshot(str(database));current['counts'].update(sessions=0,tickets=0)
+            return stage.compare_restored(before,current)
+        return stage.compare(before,cleared=False)
+    compare()
+    with sqlite3.connect(database) as conn:conn.execute(mutation)
+    with pytest.raises(s.StageError,match='changed='+table):compare()
+
+
+def test_platega_exception_does_not_allow_unreviewed_tables(platega_migration_snapshot):
+    stage,before,database,_=platega_migration_snapshot
+    with sqlite3.connect(database) as conn:
+        conn.execute('CREATE TABLE platega_unreviewed(id INTEGER PRIMARY KEY)')
+    with pytest.raises(s.StageError,match='added=.*platega_unreviewed'):
+        stage.compare(before,cleared=False)
+
+
 @pytest.mark.parametrize('table',['vpn_renewal_choices','wg_client_platform'])
 def test_upgrade_keeps_new_vpn_tables_empty(monkeypatch,table):
     stage=s.Staging(type('Args',(),{})())

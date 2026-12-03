@@ -55,6 +55,40 @@ WG_FLEET_INITIAL_RESILIENCE_DIGEST=hashlib.sha256(json.dumps(
 VPN_ANNOUNCEMENT='vpn_miniapp_announcement'
 VPN_ANNOUNCEMENT_DEFAULT_DIGEST=hashlib.sha256(json.dumps([json.dumps((1,0,''))]).encode()).hexdigest()
 TRANSIENT_LOGIN_TABLES=('shop_id_requests','shop_id_sessions','mtproxy_web_requests','shop_web_checkout_sessions')
+PLATEGA_ATTEMPTS='platega_checkout_attempts'
+PLATEGA_ATTEMPT_COLUMNS=['order_id','api','state','user_email','transaction_id','payment_url','attempted_at']
+PLATEGA_MIGRATION_META_DIGEST=hashlib.sha256(json.dumps(
+    [json.dumps(('platega_transactions_v1','1'),ensure_ascii=True)],sort_keys=True).encode()).hexdigest()
+
+
+def check_new_platega_attempts(snapshot,added):
+    if PLATEGA_ATTEMPTS in added:
+        # This disposable v0.021/v0.024 fixture contains no Platega orders.
+        # Real newer installations may backfill legacy link attempts; that
+        # production migration is covered separately by adapter tests.
+        marker=snapshot.get('platega_migration_meta') or {}
+        check(snapshot['counts'].get(PLATEGA_ATTEMPTS)==0 and
+              snapshot.get('table_columns',{}).get(PLATEGA_ATTEMPTS)==PLATEGA_ATTEMPT_COLUMNS and
+              marker.get('marker_count')==1 and marker.get('marker_digest')==PLATEGA_MIGRATION_META_DIGEST,
+              'Unexpected initial Platega attempts during fixture migration')
+
+
+def reviewed_platega_meta_addition(expected,current,added):
+    before=expected.get('platega_migration_meta') or {}
+    after=current.get('platega_migration_meta') or {}
+    original=expected.get('table_digests',{}).get('meta')
+    count=expected.get('counts',{}).get('meta')
+    # Permit one exact new marker only when installing its new table. Every
+    # other row, including additional keys and changed historical values,
+    # must reproduce the complete old meta digest without exceptions.
+    return (PLATEGA_ATTEMPTS in added and original is not None and type(count) is int
+            and expected.get('table_columns',{}).get('meta')==['key','value']
+            and current.get('table_columns',{}).get('meta')==['key','value']
+            and before.get('marker_count')==0 and after.get('marker_count')==1
+            and after.get('marker_digest')==PLATEGA_MIGRATION_META_DIGEST
+            and before.get('remaining_digest')==original
+            and after.get('remaining_digest')==original
+            and current.get('counts',{}).get('meta')==count+1)
 
 
 def check_new_announcement(snapshot,added):
@@ -200,9 +234,9 @@ class Staging:
         # Unit fixtures with matching schemas can compare their complete rows.
         # Real historical migrations provide column metadata so that additive
         # columns do not obscure changes to pre-upgrade values.
-        historical=(self.data('snapshot_projected',
-                    {'columns':expected['table_columns']})['projected_table_digests']
-                    if 'table_columns' in expected else new)
+        projected=(self.data('snapshot_projected',{'columns':expected['table_columns']})
+                   if 'table_columns' in expected else current)
+        historical=projected['projected_table_digests'] if 'table_columns' in expected else new
         changed=[name for name in set(old)&set(new)
                  if old[name]!=historical.get(name)]
         missing=sorted(set(old)-set(new))
@@ -231,8 +265,12 @@ class Staging:
                      'wg_observer_installations','wg_observer_jobs','vpn_miniapp_orders',
                      'vpn_miniapp_payment_incidents','vpn_miniapp_profiles','vpn_miniapp_proofs',
                      'vpn_miniapp_notice_reads'}
-        allowed_new|=WG_FLEET_NEW_TABLES|{VPN_ANNOUNCEMENT}
+        allowed_new|=WG_FLEET_NEW_TABLES|{VPN_ANNOUNCEMENT,PLATEGA_ATTEMPTS}
         added=sorted(set(new)-set(old))
+        check_new_platega_attempts(current,added)
+        if ('meta' in changed and reviewed_platega_meta_addition(expected,projected,added)
+                and new.get('meta')==projected.get('table_digests',{}).get('meta')):
+            changed.remove('meta')
         check_new_wg_fleet_tables(current,added)
         check_new_announcement(current,added)
         for table in ('cabinet_vpn_limits','cabinet_vpn_notices','cabinet_vpn_invoices','wg_reset_batches','vpn_access_changes','vpn_renewal_choices','wg_client_platform','wg_observed_peers','wg_peer_owners','wg_daily_usage'):

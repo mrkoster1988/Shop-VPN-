@@ -57,13 +57,23 @@ def snapshot(database=None, projected_columns=None):
         conn.execute('BEGIN')
         if conn.execute('PRAGMA integrity_check').fetchall()!=[('ok',)] or conn.execute('PRAGMA foreign_key_check').fetchone():raise ValueError('Invalid staging database')
         records={};business={};counts={};tables=[]
-        table_columns={};projected_table_digests={}
+        table_columns={};projected_table_digests={};platega_migration_meta=None
         for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"):
             tables.append(name)
             quoted='"'+name.replace('"','""')+'"'
             columns=[item[1] for item in conn.execute('PRAGMA table_info('+quoted+')')]
             table_columns[name]=columns
             rows=conn.execute('SELECT * FROM '+quoted).fetchall();counts[name]=len(rows)
+            if name=='meta' and columns==['key','value']:
+                marker=[row for row in rows if row[0]=='platega_transactions_v1']
+                remaining=[row for row in rows if row[0]!='platega_transactions_v1']
+                def rows_digest(items):
+                    serialized=sorted(json.dumps(row,ensure_ascii=True) for row in items)
+                    return hashlib.sha256(json.dumps(serialized,sort_keys=True).encode()).hexdigest()
+                # Only digests leave the container, including for unexpected
+                # marker values. No existing meta values are disclosed.
+                platega_migration_meta={'marker_count':len(marker),'marker_digest':rows_digest(marker),
+                                        'remaining_digest':rows_digest(remaining)}
             if projected_columns is not None and name in projected_columns:
                 original=projected_columns[name]
                 if (type(original) is not list or not original or
@@ -91,6 +101,7 @@ def snapshot(database=None, projected_columns=None):
             for name,rows in records.items()}
         observable={name:rows for name,rows in records.items() if name!='admin_audit'}
         return {'table_digests':table_digests,'table_columns':table_columns,
+            'platega_migration_meta':platega_migration_meta,
             'projected_table_digests':projected_table_digests,'digest':hashlib.sha256(json.dumps(observable,sort_keys=True).encode()).hexdigest(),
             'full_digest':hashlib.sha256(json.dumps(records,sort_keys=True).encode()).hexdigest(),
             'business_digest':hashlib.sha256(json.dumps(business,sort_keys=True).encode()).hexdigest(),'counts':counts,'tables':tables,
