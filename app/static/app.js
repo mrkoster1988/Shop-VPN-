@@ -11,6 +11,7 @@ let checkoutQuote=null,quoteRequest=0,promoIntent='',checkoutPolicyVersion=null;
 let referralIntents=new Map();
 let adsPolicy=null,adsPage=1,adsRequest=0,adsMutation=0,adsIntent=new Map();
 let passwordOperation=null, logoutPending=false, supportRequest=0, selectedSupportCase=null;
+let supportIntent=location.hash==='#support-panel', shopReady=false;
 let paymentOrder=null,paymentRequest=0,paymentBusy=false;
 let paidRenewal = new URLSearchParams(location.search).get('renew') === 'wg';
 let catalog, me, protocol = 'wg', selectedPlan, checkoutTrial=null, register = false, toastTimer;
@@ -345,7 +346,12 @@ async function beginCheckout(id) {
   checkoutPolicyVersion=Number.isSafeInteger(catalog.payment_policy_version)?catalog.payment_policy_version:null;
   $('checkout-submit').textContent=selectedPlan.price===0?'Получить бесплатно →':catalog.payment_mode==='sbp'?'Создать счёт СБП →':catalog.payment_mode==='platega'?'Создать счёт Platega →':'Оформить заказ →';
   $('terms-text').textContent=catalog.terms; $('accept-terms').checked=false; $('accept-terms').required=selectedPlan.price!==0 && ['stars','platega'].includes(catalog.payment_mode);
-  $('receipt-label').hidden = selectedPlan.price===0 || !catalog.receipts; $('receipt-label').querySelector('input').required = selectedPlan.price!==0 && catalog.receipts;
+  const paymentEmailRequired = selectedPlan.price!==0 && !!(catalog.receipts || catalog.payment_email_required);
+  $('receipt-label').hidden = !paymentEmailRequired; $('receipt-label').querySelector('input').required = paymentEmailRequired;
+  $('receipt-title').textContent = catalog.payment_mode==='platega' ? 'Email для оплаты' : 'Email для чека';
+  $('receipt-help').hidden = catalog.payment_mode!=='platega';
+  if(catalog.payment_mode==='platega')$('receipt-label').querySelector('input').setAttribute('aria-describedby','receipt-help');
+  else $('receipt-label').querySelector('input').removeAttribute('aria-describedby');
   $('receipt-label').querySelector('input').value = me.email || '';
   show('checkout-dialog');
 }
@@ -488,7 +494,7 @@ function finishPushokIdentity(){
    if(epoch!==sessionEpoch)return;
    if(result.ok!==true)throw new Error('Вход не подтверждён');
    $('pushok-id-dialog').close();clearPushokIdentity();$('auth-dialog').close();
-   await refreshMe();if(epoch===sessionEpoch&&me&&!logoutPending){show('account-dialog');toast('Pushok ID связан с вашим аккаунтом Shop.');}
+   await refreshMe();if(epoch===sessionEpoch&&me&&!logoutPending){if(!showSupportIntent())show('account-dialog');toast('Pushok ID связан с вашим аккаунтом Shop.');}
   }catch(e){if(identityCurrent(seq,epoch))$('pushok-id-status').textContent=e.message;}
   finally{if(identityCurrent(seq,epoch))identityControls(false);pushokIdFinish=null;}
  })();
@@ -542,7 +548,7 @@ function authFeedback(text) {
 $('auth-dialog').addEventListener('close',()=>authFeedback(''));
 $('auth-form').onsubmit = async event => {
   event.preventDefault(); if(logoutPending || passwordOperation)return; const b=$('auth-submit'); if(b.disabled)return; b.disabled=true;authFeedback(register?'Создаём аккаунт…':'Проверяем вход…');
-  try { const form=new FormData(event.target); await api('/api/auth/'+(register?'register':'login'),Object.fromEntries(form)); sessionEpoch++; $('auth-form').reset(); $('auth-dialog').close(); await refreshMe(); if(selectedPlan) await beginCheckout(selectedPlan.id); else {setShopAccountPane(defaultAccountPane());show('account-dialog');} }
+  try { const form=new FormData(event.target); await api('/api/auth/'+(register?'register':'login'),Object.fromEntries(form)); sessionEpoch++; $('auth-form').reset(); $('auth-dialog').close(); await refreshMe(); if(!showSupportIntent()){if(selectedPlan) await beginCheckout(selectedPlan.id); else {setShopAccountPane(defaultAccountPane());show('account-dialog');}} }
   catch(e) { if($('auth-dialog').open)authFeedback(e.message);else toast(e.message); } finally { b.disabled=false; }
 };
 $('checkout-form').onsubmit = async event => {
@@ -720,6 +726,7 @@ function renderTrial() {
 async function startMtproxyLogin() {
   await api('/api/auth/mtproxy/start', {});
   if (paidRenewal) { try { sessionStorage.setItem('shop-paid-wg-return', JSON.stringify({plan:selectedPlan?.id || '',at:Date.now()})); } catch {} }
+  if (supportIntent) { try { sessionStorage.setItem('shop-support-return', JSON.stringify({at:Date.now()})); } catch {} }
   location.assign('/?shop_login=1#login');
 }
 $('auth-mtproxy').onclick=async()=>{
@@ -988,8 +995,13 @@ $('logout').onclick = async () => {
 };
 (async () => {
   try {
-    let resumed = null;
+    let resumed = null, resumedSupport = false;
     if (new URLSearchParams(location.search).get('view') === 'account') {
+      try {
+        const saved = JSON.parse(sessionStorage.getItem('shop-support-return'));
+        sessionStorage.removeItem('shop-support-return');
+        if (saved && Date.now()-saved.at >= 0 && Date.now()-saved.at < 15*60*1000) resumedSupport=true;
+      } catch {}
       try {
         const saved = JSON.parse(sessionStorage.getItem('shop-paid-wg-return'));
         sessionStorage.removeItem('shop-paid-wg-return');
@@ -1013,6 +1025,8 @@ $('logout').onclick = async () => {
       setupMiniappNavigation();
     }
     await refreshMe();
+    if(resumedSupport)supportIntent=true;
+    shopReady=true;
     // Переход из уведомления не даёт прав: вход уже проверен выше.
     if (paidRenewal) {
       $('plans').scrollIntoView({block:'start'});
@@ -1026,6 +1040,7 @@ $('logout').onclick = async () => {
     }
     if(/^[a-f0-9]{24}$/.test(new URLSearchParams(location.search).get('ref') || '')) {if(me)setShopAccountPane('referrals-panel');show(me?'account-dialog':'auth-dialog');toast('Примите приглашение в кабинете до первого заказа или пробника.');}
     if(new URLSearchParams(location.search).has('payment')) { if(me)setShopAccountPane('orders');history.replaceState(null,'',basePath+'/'); show(me?'account-dialog':'auth-dialog'); }
+    showSupportIntent();
     setInterval(async()=>{ if(me && ( $('account-dialog').open || $('checkout-dialog').open || $('config-dialog').open || $('devices-dialog').open )) { try { await refreshMe(); await refreshPaymentOrder(true); } catch {} } },15000);
   } catch(e) { toast(e.message); }
 })();
@@ -1131,6 +1146,12 @@ function defaultAccountPane(){
   const params=new URLSearchParams(location.search);
   return params.has('payment')?'orders':/^[a-f0-9]{24}$/.test(params.get('ref')||'')?'referrals-panel':'subscriptions';
 }
+function showSupportIntent(){
+  if(!supportIntent || !shopReady || logoutPending)return false;
+  if(me){setShopAccountPane('support-panel');show('account-dialog');supportIntent=false;}
+  else show('auth-dialog');
+  return true;
+}
 function setShopAccountPane(name, focus = false) {
   const chosen = Object.hasOwn(SHOP_ACCOUNT_PANES, name) && (name!=='referrals-panel'||me?.referrals) ? name : 'subscriptions';
   for (const [key, id] of Object.entries(SHOP_ACCOUNT_PANES)) {
@@ -1170,9 +1191,13 @@ document.querySelectorAll('a[data-shop-route]').forEach(link => {
   link.addEventListener('click', () => setShopMobileActive(link.dataset.shopRoute));
 });
 $('account-dialog').addEventListener('close',()=>{if(!$('account-dialog').open)setShopMobileActive(shopCurrentRoute);});
-function syncShopRoute(){
+async function syncShopRoute(){
   const hash=(location.hash||'').slice(1);
   const route=hash==='how'?'plans':hash;
+  supportIntent=hash==='support-panel';
+  if(supportIntent && shopReady && !logoutPending){
+    try {await refreshMe();showSupportIntent();} catch(e) {toast(e.message);}
+  }
   if(['home','plans','help'].includes(route))setShopMobileActive(route);
 }
 window.addEventListener?.('hashchange',syncShopRoute);

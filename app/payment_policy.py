@@ -63,6 +63,11 @@ def get():
     with db() as conn:return view(conn)
 
 
+def require_plan_price(conn, price):
+    if price > platega.MAX_RUB and (bank_review.enabled() or effective_mode(read(conn)) == 'platega'):
+        raise HTTPException(422, 'Стоимость тарифа для Platega не должна превышать 10 000 ₽.')
+
+
 def update(data):
     with db() as conn:
         conn.execute('BEGIN IMMEDIATE')
@@ -74,6 +79,10 @@ def update(data):
             raise HTTPException(409,'Для включения ЮKassa/СБП требуется HTTPS и настроенные реквизиты продавца.')
         if values['web_enabled'] and mode == 'platega' and not platega.configured():
             raise HTTPException(409,'Для Platega нужны HTTPS, Merchant ID и API-ключ.')
+        if values['web_enabled'] and mode == 'platega' and conn.execute(
+                'SELECT 1 FROM plans WHERE enabled=1 AND is_free=0 AND price>? LIMIT 1',
+                (platega.MAX_RUB,)).fetchone():
+            raise HTTPException(409, 'Для Platega стоимость каждого опубликованного тарифа должна быть не выше 10 000 ₽.')
         if (mode!=effective_mode(old) or values['manual_text']!=old['manual_text']) and open_web_orders(conn):
             raise HTTPException(409,'Сначала завершите незакрытые рублёвые счета. Их условия нельзя менять.')
         if any(old[k]!=v for k,v in values.items()):

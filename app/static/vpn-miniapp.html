@@ -22,7 +22,17 @@
       <button id="refresh" type="button" class="icon-button" aria-label="Обновить данные" hidden>↻</button>
       <a id="notification-shortcut" class="icon-button" href="#/notifications" aria-label="Уведомления" hidden><span id="unread-count" class="unread-count" hidden></span></a>
       <a id="profile-shortcut" class="profile-shortcut" href="#/profile" aria-label="Открыть профиль" hidden></a>
-      <details class="top-help" id="top-help"><summary aria-label="Подсказка">?</summary><div class="help-popup"><p id="screen-hint">Подписки Pushok в Telegram.</p><a href="__BASE_PATH__/vpn/legal/support" target="_blank" rel="noopener noreferrer">Помощь и поддержка</a></div></details>
+      <details class="top-help" id="top-help">
+        <summary aria-label="Помощь и документы">?</summary>
+        <div class="help-popup">
+          <p id="screen-hint">Подписки Pushok в Telegram.</p>
+          <nav class="help-documents" aria-label="Документы и поддержка">
+            <a href="__BASE_PATH__/vpn/legal/privacy" target="_blank" rel="noopener noreferrer">Политика конфиденциальности</a>
+            <a href="__BASE_PATH__/vpn/legal/terms" target="_blank" rel="noopener noreferrer">Пользовательское соглашение</a>
+            <a href="__BASE_PATH__/vpn/legal/support" target="_blank" rel="noopener noreferrer">Помощь и поддержка</a>
+          </nav>
+        </div>
+      </details>
     </header>
     <main id="screen" tabindex="-1">
       <section id="entry" class="entry-card" aria-labelledby="entry-title">
@@ -35,7 +45,7 @@
       </section>
       <div id="workspace" hidden></div>
     </main>
-    <footer id="app-documents" class="legal-links" aria-label="Документы и поддержка"><a href="__BASE_PATH__/vpn/legal/terms" target="_blank" rel="noopener noreferrer">Условия продажи</a><a href="__BASE_PATH__/vpn/legal/privacy" target="_blank" rel="noopener noreferrer">Конфиденциальность</a><a href="__BASE_PATH__/vpn/legal/support" target="_blank" rel="noopener noreferrer">Поддержка</a></footer>
+    <footer id="app-documents" class="legal-links" aria-label="Документы и поддержка"><a href="__BASE_PATH__/vpn/legal/terms" target="_blank" rel="noopener noreferrer">Условия продажи</a><a href="__BASE_PATH__/vpn/legal/privacy" target="_blank" rel="noopener noreferrer">Конфиденциальность</a><a href="__BASE_PATH__/vpn/legal/support" target="_blank" rel="noopener noreferrer">Поддержка</a>__BANK_REVIEW_MARKER__</footer>
   </div>
   <nav id="bottom-nav" class="bottom-nav" aria-label="Основные разделы" hidden></nav>
   <template id="verified-mark"><svg viewBox="0 0 24 24" aria-hidden="true">

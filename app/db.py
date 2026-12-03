@@ -573,6 +573,8 @@ def init_db():
 
         from . import cabinet_notices
         cabinet_notices.install(conn)
+        from . import platega
+        platega.install(conn)
         from . import vpn_portal, vpn_sales
         vpn_portal.install(conn)
         vpn_sales.install(conn)

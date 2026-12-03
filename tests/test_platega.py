@@ -21,13 +21,24 @@ def merchant(client, monkeypatch):
     return client
 
 
-def test_shop_platega_checkout_and_issuance(merchant, monkeypatch):
+def test_legacy_link_checkout_retry_and_issuance(merchant, monkeypatch):
     link_id, tx_id = str(uuid4()), str(uuid4())
     checkout_url = 'https://pay.example/pay'
     order_id = None
     attempts = []
     payment = {'id': tx_id, 'status': 'PENDING',
                'paymentDetails': {'amount': '199.00', 'currency': 'RUB'}}
+
+    original_create = platega.create
+
+    async def legacy_create(order):
+        # A pre-migration, interrupted link creation retains its original API.
+        execute('''INSERT OR IGNORE INTO platega_checkout_attempts
+            (order_id,api,state,attempted_at) VALUES (?,'link','legacy',?)''',
+            (order['id'], order['created']))
+        return await original_create(order)
+
+    monkeypatch.setattr(platega, 'create', legacy_create)
 
     def gateway(request):
         nonlocal order_id

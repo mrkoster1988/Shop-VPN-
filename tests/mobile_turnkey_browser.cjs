@@ -16,7 +16,7 @@ const assets=new Set(['app.js','admin.js','wg-fleet.js','wg-fleet.css','flow-lin
 async function staticResponse(route,url){
  const p=url.pathname;
  if(p===base+'/'||p===base+'/admin'){
-  await route.fulfill({contentType:'text/html',body:fs.readFileSync(root+'/app/static/'+(p.endsWith('/admin')?'admin.html':'index.html'),'utf8').replaceAll('__BASE_PATH__',base)});return true;
+  await route.fulfill({contentType:'text/html',body:fs.readFileSync(root+'/app/static/'+(p.endsWith('/admin')?'admin.html':'index.html'),'utf8').replaceAll('__BASE_PATH__',base).replaceAll('__BANK_REVIEW_LINK__','').replaceAll('__BANK_REVIEW_MARKER__','')});return true;
  }
  if(p.startsWith(base+'/static/')&&assets.has(p.split('/').at(-1))){
   const file=p.split('/').at(-1),types={js:'text/javascript',css:'text/css',svg:'image/svg+xml',webp:'image/webp'};
